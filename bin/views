@@ -1,0 +1,55 @@
+#!/bin/sh
+# Publish only complete sets of Turlo-generated modules. Refuse local changes.
+set -eu
+export LC_ALL=C
+framework=$1
+compiler=$2
+fail() { echo "turlo views: $*" >&2; exit 1; }
+app=$(sed -n 's/^namespace *= *"\([a-z][a-z0-9_]*\)" *$/\1/p' terlan.toml)
+case "$app" in ''|*[!a-z0-9_]*) [ ! -d views ] && exit 0; fail 'expected a single application namespace' ;; esac
+out=src/$app/turlo_views
+[ -d views ] || [ -f "$out/.turlo.sha256" ] || exit 0
+for path in views src "src/$app" "$out" _build; do
+    [ ! -L "$path" ] || fail "refusing symlink $path"
+done
+[ -d "src/$app" ] || fail "missing src/$app"
+[ -z "$(find views -type l -print -quit 2>/dev/null)" ] || fail "refusing symbolic links in views"
+mkdir -p _build
+lock=_build/.turlo-views
+mkdir "$lock" || fail 'another view generator is running'
+cleanup() {
+    if [ -d "$lock/previous" ] && [ ! -e "$out" ]; then mv -T "$lock/previous" "$out" || return; fi
+    rm -r -- "$lock"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+inventory() {
+    (cd "$1" && find . -mindepth 1 ! -name .turlo.sha256 -type f -print0 | sort -z | xargs -0 -r sha256sum)
+}
+if [ -e "$out" ]; then
+    [ -f "$out/.turlo.sha256" ] && [ -z "$(find "$out" -mindepth 1 ! -type f -print -quit)" ] || fail "unmanaged $out"
+    inventory "$out" >"$lock/before"
+    cmp -s "$lock/before" "$out/.turlo.sha256" || fail "refusing to replace edited files in $out"
+fi
+mkdir "$lock/next"
+names=
+for input in views/*.terl; do
+    [ -f "$input" ] || continue
+    name=${input##*/}
+    name=${name%.terl}
+    case "$name" in ''|Endpoints|Router|EndpointFunctions|[!A-Z]*|*[!A-Za-z0-9_]*) fail "invalid view name $name" ;; esac
+    names=$names$name,
+done
+if [ -n "$names" ]; then
+    "$compiler" run "$framework/scripts/Views.terls" --out-dir "$lock/run" -- "$app" "$lock/next" "$names"
+fi
+inventory "$lock/next" >"$lock/next/.turlo.sha256"
+if [ -d "$out" ]; then
+    cmp -s "$lock/next/.turlo.sha256" "$out/.turlo.sha256" && exit 0
+    mv -T "$out" "$lock/previous"
+fi
+if [ -s "$lock/next/.turlo.sha256" ]; then
+    mv -T "$lock/next" "$out"
+else
+    if [ -d "$lock/previous" ]; then rm -r -- "$lock/previous"; fi
+fi

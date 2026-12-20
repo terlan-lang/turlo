@@ -1,0 +1,116 @@
+/** Typed PostgreSQL projections. A model supplies its own closed set of field descriptors. */
+module turlo.orm.Projections.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Row.
+import std.data.Json.
+
+/** A custom projection supplied only a driver row decoder for a joined snapshot. */
+pub type MissingSnapshotDecoder.
+
+/** A nonempty selection and its decoder. Field identifies the model and T is
+ * the value returned for each matching row. Construct it with a generated column.
+ */
+pub struct Projection[Field, T] {
+    #fields: List[Field],
+    #read: (Row) -> Result[T, Error],
+    #snapshot: (Json) -> Result[T, Error],
+}.
+
+/** Build a decoder from the descriptors supplied by the component selections. */
+combine[Field, T](fields: List[Field], read: (Row) -> Result[T, Error], snapshot: (Json) -> Result[T, Error]): Projection[Field, T] ->
+    Projection { #fields: fields, #read: read, #snapshot: snapshot }.
+
+/** Associate one model field with its typed row decoder. No storage access occurs. */
+pub constructor Projection[Field, T] {
+    /** Select one field for direct reads. Joined values require the snapshot overload. */
+    (field: Field, read: (Row) -> Result[T, Error]): Projection[Field, T] ->
+        let fields = [field];
+        combine[Field, T](fields, read, (data: Json) -> Err(Error(MissingSnapshotDecoder, "Joined projections require a snapshot decoder")));
+    /** Supply equivalent decoders for a driver row and a nested join result. */
+    (field: Field, read: (Row) -> Result[T, Error], snapshot: (Json) -> Result[T, Error]): Projection[Field, T] ->
+        let fields = [field];
+        combine[Field, T](fields, read, snapshot)
+}.
+
+/** Decode one row, returning any missing or incorrectly typed field as an error. */
+pub (projection: Projection[Field, T]) read(row: Row): Result[T, Error] ->
+    let decode = projection.#read;
+    decode(row).
+
+/** Decode the selected fields from a matched join target. */
+pub (projection: Projection[Field, T]) read_snapshot(data: Json): Result[T, Error] ->
+    let decode = projection.#snapshot;
+    decode(data).
+
+/** Preserve the first occurrence of each requested field. */
+pub distinct[Field](fields: List[Field]): List[Field] ->
+    case fields {
+        [] -> [];
+        [head | tail] -> [head | distinct[Field]([item | item <- tail, item != head])]
+    }.
+
+/** Return the selected descriptors once each, in declaration order, for the mapper. */
+pub (projection: Projection[Field, T]) fields(): List[Field] ->
+    distinct[Field](projection.#fields).
+
+/** Read the two values from the same row and preserve the first driver error. */
+read_pair[Source, T, U](row: Source, left: (Source) -> Result[T, Error], right: (Source) -> Result[U, Error]): Result[{T, U}, Error] ->
+    when {
+        Ok(first) <- left(row);
+        Ok(second) <- right(row)
+    } else { Err(reason) -> Err(reason) };
+    Ok({first, second}).
+
+/** Combine columns of the same model into a typed pair. A failed decode
+ * aborts the row. Chaining adds a new value to the right of the previous pair.
+ */
+pub (left: Projection[Field, T]) and_select[U](right: Projection[Field, U]): Projection[Field, {T, U}] ->
+    let fields = left.#fields.concat(right.#fields);
+    combine[Field, {T, U}](fields,
+        (row: Row) -> read_pair[Row, T, U](row, left.#read, right.#read),
+        (data: Json) -> read_pair[Json, T, U](data, left.#snapshot, right.#snapshot)).
+
+/** Transform only successfully decoded rows. */
+read_as[Source, T, U](row: Source, read: (Source) -> Result[T, Error], transform: (T) -> U): Result[U, Error] ->
+    when { Ok(value) <- read(row) } else { Err(reason) -> Err(reason) };
+    Ok(transform(value)).
+
+/** Transform a decoded value into an application-defined type without requesting
+ * additional columns. The transform runs only after a successful decode.
+ */
+pub (projection: Projection[Field, T]) map[U](transform: (T) -> U): Projection[Field, U] ->
+    combine[Field, U](projection.#fields,
+        (row: Row) -> read_as[Row, T, U](row, projection.#read, transform),
+        (data: Json) -> read_as[Json, T, U](data, projection.#snapshot, transform)).
+
+/** Restore query order from the mapper's reverse-ordered result rows. */
+decode_rows[Field, T](projection: Projection[Field, T], rows: List[Row], values: List[T]): Result[List[T], Error] ->
+    case rows {
+        [] -> Ok(values);
+        [row | rest] -> when { Ok(value) <- projection.read(row) } else { Err(reason) -> Err(reason) };
+            decode_rows[Field, T](projection, rest, [value | values])
+    }.
+
+/** Decode a reverse-ordered PostgreSQL result in linear time. An empty result
+ * yields an empty list. Any decoding failure discards the entire result.
+ */
+pub (projection: Projection[Field, T]) read_reversed(rows: List[Row]): Result[List[T], Error] ->
+    decode_rows[Field, T](projection, rows, []).
+
+/** Restore the outer order and stop on the first failed field or flag. */
+matches[Field, T](projection: Projection[Field, T], rows: List[Row], items: List[{T, Bool}]): Result[List[{T, Bool}], Error] ->
+    case rows {
+        [] -> Ok(items);
+        [row | rest] -> when {
+            Ok(item) <- projection.read(row);
+            Ok(matched) <- row.bool("__matched")
+        } else { Err(reason) -> Err(reason) };
+            matches[Field, T](projection, rest, [{item, matched} | items])
+    }.
+
+/** Decode a reverse-ordered projection paired with a generated SQL truth test. */
+pub (projection: Projection[Field, T]) read_matches(rows: List[Row]): Result[List[{T, Bool}], Error] ->
+    matches[Field, T](projection, rows, []).

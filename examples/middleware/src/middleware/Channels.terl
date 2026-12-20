@@ -1,0 +1,44 @@
+module middleware.Channels.
+
+import std.core.Option.{Some, None}.
+import std.data.Json.
+import std.http.{Request, Sse, WebSocket}.
+import std.service.Context.
+import std.vm.Process.
+
+/** Ordinary application values supply channel-specific dependencies. */
+pub struct Feed { label: String }.
+pub struct Socket { label: String }.
+
+payload(request: Request, label: String, message: String): String ->
+    let actor = case Context.current() { Some(context) -> context.actor_id; None -> None };
+    Process.sleep(Process.timer(20));
+    case request.context() {
+        Some(context) -> Json.encode({label: label, message: message,
+            request_id: context.request_id, route: context.route_id,
+            cancelled: Context.cancelled(),
+            ambient: case Context.current() {
+                Some(active) -> active.request_id == context.request_id
+                    and active.route_id == context.route_id and active.deadline == context.deadline
+                    and active.actor_id != None and active.actor_id == actor;
+                None -> false
+            },
+            topic: case request.param("topic") { Some(topic) -> topic; None -> "" },
+            has_deadline: case context.deadline { Some(_) -> true; None -> false }}).to_string();
+        None -> Json.encode({error: "missing_context"}).to_string()
+    }.
+
+pub impl Sse.Handler for Feed {
+    (feed: Feed) endpoint(request: Request): Sse.Endpoint ->
+        Sse.endpoint(max_pending_events = 1, max_event_bytes = 65_536)
+            .producer(() -> Some(Sse.data(payload(request, feed.label, "event")))).
+}.
+
+cancelled(_reason: String): Unit -> Unit.
+
+pub impl WebSocket.Handler for Socket {
+    (socket: Socket) endpoint(request: Request): WebSocket.Endpoint ->
+        WebSocket.endpoint(max_pending_frames = 2, max_frame_bytes = 65_536)
+            .paired_callbacks("ready", "first", "second", "left",
+                (message: String) -> payload(request, socket.label, message), cancelled).
+}.

@@ -1,0 +1,58 @@
+#!/usr/bin/env -S terlc run
+/** Check tuple results on the default database, an explicit pool and a borrowed transaction. */
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.io.Console.println.
+import std.system.Environment.
+
+type Unexpected.
+type Profile = {Option[Json], String}.
+
+/** Deliberately put the aliases in a different order from their spelling. */
+stock(project: String): Result[List[{String, Option[String], Int}], Error] ->
+    sql[{String, Option[String], Int}] {
+        SELECT code AS sku, product_description AS description, quantity AS available
+        FROM products WHERE project = ${project} ORDER BY code
+    }.
+
+/** Preserve the outer optional row separately from its nullable document. */
+profile(pool: Pool, code: String): Result[Option[Profile], Error] ->
+    pool.sql[Profile] {
+        SELECT notes, code FROM profiles WHERE project = 'documents' AND code = ${code} LIMIT 1
+    }.
+
+/** Use both text positions to detect accidental sorting by output name. */
+locked(connection: Connection): Result[Unit, Error] ->
+    when {
+        Ok(Some({"west", "a", Some("")})) <- connection.sql[{String, String, Option[String]}] {
+            SELECT warehouse, code, product_description FROM products
+            WHERE project = 'gamma' AND code = 'a' LIMIT 1 FOR UPDATE
+        }
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Incorrect tuple in transaction")) };
+    Ok(Unit).
+
+verify(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok([{"a", Some(""), 5}, {"b", None, 5}, {"c", None, 5}, {"d", None, 6}]) <- stock("gamma");
+        Ok([]) <- stock("absent");
+        Ok(Some({Some(note), "a"})) <- profile(pool, "a");
+        Ok(title) <- note.get("title");
+        Ok("Shelf") <- title.as_string();
+        Ok(Some({None, "b"})) <- profile(pool, "b");
+        Ok(Some({Some(value), "c"})) <- profile(pool, "c");
+        true <- value.is_null();
+        Ok(None) <- profile(pool, "missing");
+        Ok(_) <- transaction[Unit](pool, locked)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+assert(verify());
+println("Typed tuple order, nullable values, JSON, empty results and borrowed locks passed").

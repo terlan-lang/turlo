@@ -1,0 +1,53 @@
+#!/bin/sh
+# Stage and validate the whole history before publishing a forward migration.
+set -eu
+compiler=$1
+tool=$2
+name=$3
+script=$4
+directory=${5-db/migrations}
+[ -f terlan.toml ] && { [ "$script" = --package ] || [ -f "$script" ]; } && [ -n "$directory" ] || {
+    echo 'turlo: expected an application and an existing schema script or --package' >&2
+    exit 2
+}
+case "$script" in --package) ;; -*) script=./$script ;; esac
+case "$directory" in -*) directory=./$directory ;; esac
+mkdir -p -- "$directory"
+stage=$(mktemp -d "$directory/.turlo-schema.XXXXXXXX")
+trap 'rm -r -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+# Validate the name before running user code. Allocate the final version
+# only after the script finishes, against the history then on disk.
+"$tool" new "$name" "$stage/check" >/dev/null
+for old in "$directory"/*.sql; do
+    [ -f "$old" ] || continue
+    case "${old##*/}" in
+        ??????????????_"$name".sql) echo "turlo: migration $name already exists" >&2; exit 1 ;;
+    esac
+done
+if [ "$script" = --package ]; then
+    TERLC="$compiler" "$(dirname "$0")/turlo" command package:migration "$name" >"$stage/output"
+else
+    "$compiler" run "$script" --out-dir _build/turlo-schema >"$stage/output"
+fi
+[ "$(head -n 1 "$stage/output")" = '-- +terlan Up' ] || {
+    echo 'turlo: expected one migration from Schema.emit' >&2
+    exit 1
+}
+exec 9<"$directory"
+flock -x 9
+mkdir "$stage/new"
+for old in "$directory"/*.sql; do
+    [ -f "$old" ] || continue
+    case "${old##*/}" in
+        ??????????????_"$name".sql) echo "turlo: migration $name already exists" >&2; exit 1 ;;
+    esac
+    cp -- "$old" "$stage/new/"
+done
+"$tool" new "$name" "$stage/new" >/dev/null
+set -- "$stage"/new/??????????????_"$name".sql
+file=${1##*/}
+cp -- "$stage/output" "$stage/new/$file"
+"$tool" validate "$stage/new" >/dev/null
+ln -- "$stage/new/$file" "$directory/$file"
+echo "created migration $directory/$file"

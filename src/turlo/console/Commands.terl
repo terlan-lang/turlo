@@ -1,0 +1,204 @@
+/** Declare positional arguments and long options once for parsing and help. */
+module turlo.console.Commands.
+
+import std.collections.{List, Map}.
+import std.core.{Error, Int, Option, Result, String}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.data.Json.JsonEncodable.
+import std.io.Console.{eprintln, println}.
+
+/** The command declares duplicate or invalid parameter names. */
+pub type InvalidSignature.
+/** A caller supplied missing, repeated, unknown or ill-typed arguments. */
+pub type InvalidArguments.
+
+/** One required positional string. */
+type Positional.
+/** A trailing positional value that may be absent. */
+type OptionalText.
+/** An optional integer parameter. */
+type Numeric.
+/** A presence-only flag. */
+type Switch.
+/** Parameter categories understood by the parser. */
+type Kind = Positional | OptionalText | Numeric | Switch.
+/** One declared input, in the order used to print help. */
+type Parameter = {name: String, kind: Kind, fallback: Int}.
+
+/** Ordered command parameters and their one-line purpose. */
+pub struct Signature { #summary: String, #parameters: List[Parameter] }.
+
+/** Begin a command with no parameters. */
+pub constructor Signature {
+    /** Describe the operation without repeating the command name. */
+    (summary: String): Signature -> Signature { #summary: summary, #parameters: [] }
+}.
+
+/** Append a declaration without changing the original signature. */
+append(signature: Signature, name: String, kind: Kind, fallback: Int): Signature ->
+    Signature { #summary: signature.#summary,
+        #parameters: signature.#parameters.concat([{name: name, kind: kind, fallback: fallback}]) }.
+
+/** Require one positional text value. An explicit empty argument is preserved. */
+pub (signature: Signature) argument(name: String): Signature ->
+    append(signature, name, Positional, 0).
+
+/** Accept a trailing positional argument. Omission yields None and an explicit
+ * empty value yields Some(""). Required arguments must precede optional ones. */
+pub (signature: Signature) optional_argument(name: String): Signature ->
+    append(signature, name, OptionalText, 0).
+
+/** Accept --name N or --name=N. Use the supplied default when omitted. */
+pub (signature: Signature) integer(name: String, fallback: Int): Signature ->
+    append(signature, name, Numeric, fallback).
+
+/** Declare a boolean option. It defaults to false and takes no value. */
+pub (signature: Signature) flag(name: String): Signature ->
+    append(signature, name, Switch, 0).
+
+/** One parsed command line. Values retain their declared types. */
+pub struct Input {
+    #text: Map[String, String],
+    #numbers: Map[String, Int],
+    #switches: Map[String, Bool],
+}.
+
+/** Read a positional value or None for an omitted or undeclared argument. */
+pub (input: Input) text(name: String): Option[String] -> input.#text.get(name).
+
+/** Read a declared integer including its default, or None for another name. */
+pub (input: Input) number(name: String): Option[Int] -> input.#numbers.get(name).
+
+/** Test whether the caller supplied the named switch. */
+pub (input: Input) enabled(name: String): Bool -> input.#switches.contains_key(name).
+
+/** Show optional syntax and integer defaults next to the relevant option. */
+display(parameter: Parameter): String ->
+    case parameter.kind {
+        Positional -> "<" + parameter.name + ">";
+        OptionalText -> "[<" + parameter.name + ">]";
+        Numeric -> "[--" + parameter.name + " INT=" + parameter.fallback.to_string() + "]";
+        Switch -> "[--" + parameter.name + "]"
+    }.
+
+/** Render the summary and argument syntax from the parsing declaration. */
+pub (signature: Signature) help(): String ->
+    let parts = [display(item) | item <- signature.#parameters];
+    String.join([signature.#summary | parts], " ").
+
+/** Check both positional and named declarations for a repeated name. */
+contains(items: List[Parameter], name: String): Bool ->
+    case items {
+        [] -> false;
+        [item | rest] -> item.name == name or contains(rest, name)
+    }.
+
+/** Check declarations independently of which arguments are supplied. */
+validate(items: List[Parameter], optional: Bool): Result[Bool, Error] ->
+    when { [item | rest] <- items } else { _ -> Ok(true) };
+    let name = item.name;
+    if {
+        name == "" or name == "help" or name.starts_with("-") or name.contains("=")
+            or name.contains(" ") or name.contains("\n") or name.contains("\t") or name.contains("\r") ->
+            Err(Error(InvalidSignature, "Invalid command parameter " + name));
+        contains(rest, name) -> Err(Error(InvalidSignature, "Duplicate command parameter " + name));
+        optional and item.kind == Positional -> Err(Error(InvalidSignature, "Required argument after optional argument " + name));
+        _ -> validate(rest, optional or item.kind == OptionalText)
+    }.
+
+/** Locate a long option by its full name. Positional names never become options. */
+option(items: List[Parameter], name: String): Option[Parameter] ->
+    when { [item | rest] <- items } else { _ -> None };
+    if {
+        item.name == name and item.kind != Positional and item.kind != OptionalText -> Some(item);
+        _ -> option(rest, name)
+    }.
+
+/** Install omitted numeric defaults after duplicate detection. */
+defaults(items: List[Parameter], values: Map[String, Int]): Map[String, Int] ->
+    when { [item | rest] <- items } else { _ -> values };
+    when { true <- item.kind == Numeric and not values.contains_key(item.name) }
+    else { _ -> defaults(rest, values) };
+    let updated = values;
+    updated.put(item.name, item.fallback);
+    defaults(rest, updated).
+
+/** Normalize inline and separate option values to one argument stream. */
+split_option(token: String, rest: List[String]): {String, List[String]} ->
+    case token.split_once("=") {
+        None -> {token, rest};
+        Some({key, value}) -> {key, [value | rest]}
+    }.
+
+/** Parse in order. A standalone double dash makes all subsequent words positional. */
+read(items: List[Parameter], positions: List[Parameter], words: List[String], options: Bool, input: Input): Result[Input, Error] ->
+    when { [word | rest] <- words } else {
+        _ -> case positions {
+            [item | remaining] -> if {
+                item.kind == OptionalText -> read(items, remaining, [], false, input);
+                _ -> Err(Error(InvalidArguments, "Missing argument " + item.name))
+            };
+            [] -> Ok(Input { #text: input.#text, #numbers: defaults(items, input.#numbers), #switches: input.#switches })
+        }
+    };
+    if {
+        options and word == "--" -> read(items, positions, rest, false, input);
+        options and word.starts_with("--") ->
+            let token = case word.split_once("--") { Some({_, text}) -> text; None -> word };
+            let {name, values} = split_option(token, rest);
+            when { Some(item) <- option(items, name) }
+            else { _ -> Err(Error(InvalidArguments, "Unknown option --" + name)) };
+            if {
+                input.#numbers.contains_key(name) or input.#switches.contains_key(name) ->
+                    Err(Error(InvalidArguments, "Repeated option --" + name));
+                item.kind == Switch ->
+                    when { false <- token.contains("=") } else { _ -> Err(Error(InvalidArguments, "Unexpected value for --" + name)) };
+                    let switches = input.#switches;
+                    switches.put(name, true);
+                    read(items, positions, rest, true, Input { #text: input.#text, #numbers: input.#numbers, #switches: switches });
+                _ ->
+                    when { [value | remaining] <- values; Some(number) <- Int.from_string(value) }
+                    else { _ -> Err(Error(InvalidArguments, "Expected integer for --" + name)) };
+                    let numbers = input.#numbers;
+                    numbers.put(name, number);
+                    read(items, positions, remaining, true, Input { #text: input.#text, #numbers: numbers, #switches: input.#switches })
+            };
+        _ ->
+            when { [position | remaining] <- positions } else { _ -> Err(Error(InvalidArguments, "Unexpected argument")) };
+            let texts = input.#text;
+            texts.put(position.name, word);
+            read(items, remaining, rest, options, Input { #text: texts, #numbers: input.#numbers, #switches: input.#switches })
+    }.
+
+/** Parse without invoking the command or performing console I/O. */
+pub (signature: Signature) parse(words: List[String]): Result[Input, Error] ->
+    let items = signature.#parameters;
+    when { Ok(_) <- validate(items, false) } else { Err(error) -> Err(error) };
+    let positions = [item | item <- items, item.kind == Positional or item.kind == OptionalText];
+    let input = Input { #text: Map[String, String](), #numbers: Map[String, Int](), #switches: Map[String, Bool]() };
+    read(items, positions, words, true, input).
+
+/** Adapter accepted by Bootstrap.command. It receives the validated service
+ * value and the original arguments in order. */
+pub type Handler[S] = (S, List[String]) -> Result[Int, Error].
+
+/** Adapt a typed command to the application registry. A lone --help or -h
+ * prints help without calling the body. Usage errors print a diagnostic
+ * and return status 2. Command results and service errors pass through. */
+pub (signature: Signature) handler[S](invoke: (S, Input) -> Result[Int, Error]): Handler[S] ->
+    (services: S, words: List[String]) -> case words {
+        ["--help"] -> let _printed = println(signature.help()); Ok(0);
+        ["-h"] -> let _printed = println(signature.help()); Ok(0);
+        _ -> case signature.parse(words) {
+            Err(error) -> let _printed = eprintln(error.message + "\n" + signature.help()); Ok(2);
+            Ok(input) -> invoke(services, input)
+        }
+    }.
+
+/** Render a command result as JSON when the signature declared --json
+ * and the caller selected it. Otherwise preserve the supplied plain text.
+ * The caller controls where the result is printed. */
+pub (input: Input) output(text: String, value: JsonEncodable): String ->
+    if { input.enabled("json") -> Json.encode(value).to_string(); _ -> text }.

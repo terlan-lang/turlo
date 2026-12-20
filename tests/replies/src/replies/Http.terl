@@ -1,0 +1,101 @@
+/** Serve multiple representations using one application failure policy. */
+module replies.Http.
+
+import turlo.http.Output.JsonObject.
+import std.collections.{List, Map}.
+import std.core.Option.{None, Some}.
+import std.core.{Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.Router.
+import std.io.File.
+import turlo.http.{Responses, Requests, Failures, Output}.
+import turlo.http.Failures.FailurePolicy.
+import turlo.foundation.Extensions.{Extension, Package, Packages}.
+import turlo.observability.Logging.{Entry, LogHandler}.
+import turlo.http.Responses.{DownloadReply, Location, RedirectReply, Reply, StreamReply}.
+import turlo.http.Parameters.IntegerParameter.
+import turlo.http.Problems.{JsonProblem, FixedHeader}.
+import turlo.routing.Routes.{RouteSet, Get}.
+
+type MissingReport.
+type Busy.
+type Broken = {Atom["broken"], detail: String}.
+type Failure = MissingReport | Busy | Broken.
+type Summary = {id: Int, title: String, secret: String}.
+
+struct Capture { path: String }.
+impl Extension for Capture {
+    (sink: Capture) contribute(): Package -> Package("reports").log(sink).
+}.
+
+impl LogHandler for Capture {
+    (sink: Capture) handle(entry: Entry, next: (Entry) -> Unit): Unit ->
+        when { Some(event) <- entry.incident } else { _ -> next(entry) };
+        let _written = File.append_text(sink.path, Json.encode(event).to_string() + "\n");
+        next(entry).
+}.
+
+/** The framework reports only public metadata. Broken has no public mapping. */
+failures(_plugin: Capture): FailurePolicy[Failure] ->
+    FailurePolicy[Failure]()
+        .on((error: Failure) -> error == MissingReport,
+            JsonProblem(status = 404, code = "unknown_report", description = "Report missing", headers = []))
+        .on((error: Failure) -> error == Busy,
+            JsonProblem(status = 503, code = "busy", description = "Try later",
+                headers = [FixedHeader(name = "Retry-After", value = "30")])).
+
+/** Select the report from trusted configuration, never from a submitted path. */
+report(id: Int, file: String): Result[String, Failure] ->
+    if { id == 1 and file != "" -> Ok(file); _ -> Err(MissingReport) }.
+
+/** Send the viewer to the report's canonical route. */
+view(id: Int): Result[Location, Failure] ->
+    when { true <- id == 1; Ok(path) <- Responses.local("/reports/1") }
+    else { _ -> Err(MissingReport) };
+    Ok(path).
+
+/** Keep the text chunk order visible on the wire. */
+lines(id: Int): Result[List[String], Failure] ->
+    if { id == 1 -> Ok(["one\n", "divi\n", "三\n"]); _ -> Err(MissingReport) }.
+
+/** Include a private field so the client can check both public projections. */
+summary(id: Int): Result[Summary, Failure] ->
+    case id {
+        1 -> Ok({id: 1, title: "Quarterly", secret: "private-value"});
+        2 -> Err(MissingReport);
+        3 -> Err(Busy);
+        _ -> Err(Broken("private-diagnostic"))
+    }.
+
+/** Declare each public representation once. */
+representations(): Reply[Summary] ->
+    let fields = JsonObject[Summary]().integer("id", (row: Summary) -> row.id)
+        .text("title", (row: Summary) -> row.title);
+    Reply(fields).with_text((row: Summary) -> row.title).
+
+/** Select a report using the same positive identifier on every route. */
+identifier(): Requests.Contract[Int] -> Requests.path("id", IntegerParameter(1)).
+
+/** Build the route shape and schemas without a runtime log destination. */
+pub routes(): RouteSet -> declare("", failures(Capture(path = ""))).
+
+/** Share the exact public contract between offline and configured routes. */
+declare(file: String, policy: FailurePolicy[Failure]): RouteSet ->
+    RouteSet()
+        .add(Responses.managed(Get, "/reports/:id", "downloadReport", identifier, () -> DownloadReply(), policy,
+            (id: Int) -> report(id, file)))
+        .add(Responses.managed(Get, "/view/:id", "viewReport", identifier, () -> RedirectReply(), policy, view))
+        .add(Responses.managed(Get, "/lines/:id", "reportLines", identifier, () -> StreamReply(), policy, lines))
+        .add(Responses.managed(Get, "/summary/:id", "summary", identifier, representations, policy, summary)).
+
+/** Expose the typed actions on an ordinary Terlan router. */
+pub router(): Router -> routes().mount(Router()).
+
+/** Admit one report and one incident log from the test environment. */
+pub configure_router(environment: Map[String, String]): Router ->
+    let path = case environment.get("TURLO_REPORT_FILE") { Some(value) -> value; None -> "" };
+    let log = case environment.get("TURLO_INCIDENT_LOG") { Some(value) -> value; None -> "" };
+    let services = Packages().errors(Capture(path = log), failures);
+    when { Ok(policy) <- services.resolve_failures(environment) } else { _ -> Router() };
+    declare(path, policy).mount(Router()).

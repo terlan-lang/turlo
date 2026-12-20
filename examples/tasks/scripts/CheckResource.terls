@@ -1,0 +1,59 @@
+#!/usr/bin/env -S terlc run
+import std.collections.Map.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.http.{Request, Router}.
+import std.io.Console.println.
+import tasks.Configuration.
+import tasks.Access.ProjectAccess.
+import tasks.Records.{TaskKey, TaskRecord}.
+import tasks.TaskRow.TaskRow.
+import tasks.Resource.{TaskResource, routes}.
+import turlo.orm.Records.{Loaded, UpdateError, MissingRecord, RevisionConflict}.
+import turlo.routing.Routes.RouteSet.
+import turlo.testing.TestClient.TestClient.
+
+type Fake.
+type Failed.
+record(key: TaskKey, title: String, revision: Int): TaskRecord ->
+    Loaded(key = key, value = TaskRow(id = key.id, project = key.project, title = title, revision = revision), revision = revision).
+impl TaskResource for Fake {
+    (provider: Fake) load(key: TaskKey): Result[Option[TaskRecord], Error] ->
+        if { key.id == 1 -> Ok(Some(record(key, "Before", 2))); key.id == 2 -> Ok(None); _ -> Err(Error(Failed, "private failure")) }.
+    (provider: Fake) rename(key: TaskKey, revision: Int, title: String): Result[TaskRecord, UpdateError] ->
+        if { key.id == 2 -> Err(MissingRecord); key.id != 1 -> Err(Error(Failed, "private failure"));
+            revision != 2 -> Err(RevisionConflict); _ -> Ok(record(key, title, 3)) }.
+}.
+let settings = Configuration.parse(Some(Hash.sha256("resource-token")), Some("alpha"), None);
+let mounted = RouteSet().group("/projects/:project", routes(ProjectAccess(settings = settings.access), Fake));
+let parameters = Map({"project", "alpha"}, {"id", "1"});
+assert(mounted.url("projects.tasks.show", parameters) == Ok("/projects/alpha/tasks/1"));
+assert(mounted.url("projects.tasks.edit", parameters) == Ok("/projects/alpha/tasks/1"));
+let client = TestClient(mounted.mount(Router()));
+let headers = [{"authorization", "Bearer resource-token"}];
+let detail = client.send(Request(path = "/projects/alpha/tasks/1", headers = headers));
+assert(detail.status_code() == 200);
+assert(detail.body_text() == Some(Json.encode({id: 1, project: "alpha", title: "Before", revision: 2}).to_string()));
+assert(client.send(Request(path = "/projects/alpha/tasks/2", headers = headers)).status_code() == 404);
+assert(client.send(Request(path = "/projects/alpha/tasks/invalid", headers = headers)).status_code() == 422);
+let failed = client.send(Request(path = "/projects/alpha/tasks/3", headers = headers));
+assert(failed.status_code() == 503 and failed.body_text() == Some(Json.encode({error: "storage_unavailable"}).to_string()));
+let saved = client.send(Request(method = "PATCH", path = "/projects/alpha/tasks/1", headers = headers, body = "{\"title\":\" After \",\"revision\":2}"));
+assert(saved.status_code() == 200);
+assert(saved.body_text() == Some(Json.encode({id: 1, project: "alpha", title: "After", revision: 3}).to_string()));
+let stale = client.send(Request(method = "PATCH", path = "/projects/alpha/tasks/1", headers = headers, body = "{\"title\":\"After\",\"revision\":1}"));
+assert(stale.status_code() == 409 and stale.body_text() == Some(Json.encode({error: "revision_conflict"}).to_string()));
+assert(client.send(Request(method = "PATCH", path = "/projects/alpha/tasks/2", headers = headers, body = "{\"title\":\"After\",\"revision\":2}")).status_code() == 404);
+let write_failure = client.send(Request(method = "PATCH", path = "/projects/alpha/tasks/3", headers = headers, body = "{\"title\":\"After\",\"revision\":2}"));
+assert(write_failure.status_code() == 503 and write_failure.body_text() == Some(Json.encode({error: "storage_unavailable"}).to_string()));
+assert(client.send(Request(method = "PATCH", path = "/projects/alpha/tasks/1", headers = headers, body = "bad")).status_code() == 400);
+assert(client.send(Request(method = "PATCH", path = "/projects/alpha/tasks/invalid", body = "bad")).status_code() == 401);
+assert(client.send(Request(method = "PATCH", path = "/projects/other/tasks/invalid", headers = headers, body = "bad")).status_code() == 403);
+assert(client.send(Request(method = "PATCH", path = "/projects/alpha/tasks/1", headers = headers, body = "{\"title\":\"   \",\"revision\":2}")).status_code() == 422);
+let invalid_bodies = ["{\"title\":\"After\"}", "{\"title\":\"After\",\"revision\":0}", "{\"title\":\"After\",\"revision\":-1}", "{\"title\":\"After\",\"revision\":9223372036854775807}", "{\"title\":\"After\",\"revision\":\"2\"}", "{\"title\":\"After\",\"revision\":null}", "{\"title\":\"After\",\"revision\":true}", "{\"title\":\"After\",\"revision\":2.5}"];
+let invalid_responses = [client.send(Request(method = "PATCH", path = "/projects/alpha/tasks/1", headers = headers, body = body)).status_code() | body <- invalid_bodies];
+assert(invalid_responses == [422, 422, 422, 422, 422, 422, 422, 422]);
+println("Task resource detail, edits, conflict responses, validation, authorization precedence, and storage failures passed").

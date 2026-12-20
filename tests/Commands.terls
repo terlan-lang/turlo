@@ -1,0 +1,64 @@
+#!/usr/bin/env -S terlc run
+/** Validate typed CLI parsing and registration on a real application plan. */
+import turlo.foundation.Application.Bootstrap.
+import std.collections.Map.
+import std.core.{Error, Int, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import turlo.foundation.Application.
+import turlo.console.Commands.{Signature, Input, InvalidArguments, InvalidSignature}.
+import turlo.routing.Routes.RouteSet.
+
+settings(_values: Map[String, String]): Result[Int, Error] -> Ok(10).
+provide(value: Int): Result[Int, Error] -> Ok(value).
+routes(_value: Int): RouteSet -> RouteSet().
+execute(value: Int, args: Input): Result[Int, Error] ->
+    assert(args.text("name") == Some("two words"));
+    assert(args.enabled("dry-run"));
+    when { Some(count) <- args.number("count") } else { _ -> Ok(90) };
+    Ok(value + count).
+
+run(): Bool ->
+    let signature = Signature("Seed samples").argument("name").integer("count", 4).flag("dry-run");
+    assert(signature.help() == "Seed samples <name> [--count INT=4] [--dry-run]");
+    let trailing = signature.optional_argument("start");
+    assert(trailing.help() == "Seed samples <name> [--count INT=4] [--dry-run] [<start>]");
+    when {
+        Ok(absent) <- trailing.parse(["alpha"]);
+        Ok(present) <- trailing.parse(["alpha", "", "--count", "3"]);
+        Err(_) <- trailing.parse(["alpha", "--start", "2"]);
+        Err(_) <- trailing.argument("later").parse(["alpha", "b", "c"])
+    } else { _ -> false };
+    assert(absent.text("start") == None and absent.number("count") == Some(4));
+    assert(present.text("start") == Some("") and present.number("count") == Some(3));
+    let plan = Bootstrap(settings, provide, routes).command("seed", signature.handler(execute));
+    when {
+        Ok(app) <- plan.boot(Map[String, String]());
+        Ok(empty) <- signature.parse([""]);
+        Ok(literal) <- signature.parse(["--count=-3", "--", "--dry-run"]);
+        Err(duplicate) <- signature.flag("count").parse(["example"]);
+        Err(missing) <- signature.parse([]);
+        Err(unknown) <- signature.parse(["example", "--other"]);
+        Err(unicode) <- signature.parse(["example", "--café"]);
+        Err(repeated) <- signature.parse(["--dry-run", "--dry-run", "example"]);
+        Err(bad) <- signature.parse(["example", "--count=abc"]);
+        Err(extra) <- signature.parse(["example", "extra"]);
+        Err(flag_value) <- signature.parse(["example", "--dry-run=false"])
+    } else { _ -> false };
+    assert(empty.number("count") == Some(4) and empty.text("name") == Some("") and not empty.enabled("dry-run"));
+    assert(literal.text("name") == Some("--dry-run") and literal.number("count") == Some(-3));
+    assert(duplicate == Error(InvalidSignature, "Duplicate command parameter count"));
+    assert(missing == Error(InvalidArguments, "Missing argument name"));
+    assert(unknown == Error(InvalidArguments, "Unknown option --other"));
+    assert(unicode == Error(InvalidArguments, "Unknown option --café"));
+    assert(repeated == Error(InvalidArguments, "Repeated option --dry-run"));
+    assert(bad == Error(InvalidArguments, "Expected integer for --count"));
+    assert(extra == Error(InvalidArguments, "Unexpected argument"));
+    assert(flag_value == Error(InvalidArguments, "Unexpected value for --dry-run"));
+    assert(app.dispatch("seed", ["--help"]) == Ok(0));
+    assert(app.dispatch("seed", ["--count"]) == Ok(2));
+    app.dispatch("seed", ["--dry-run", "two words", "--count", "5"]) == Ok(15).
+
+assert(run());
+println("Typed command registration, help and usage diagnostics passed").

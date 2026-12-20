@@ -1,0 +1,13 @@
+[package]
+name = "turlo-flags"
+version = "0.1.0"
+license = "MIT"
+repository = "https://github.com/terlan-lang/turlo"
+namespace = "turlo_flags"
+
+[build]
+source_roots = ["src"]
+artifact = "library"
+
+[dependencies]
+turlo = { path = "../.." }

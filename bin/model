@@ -1,0 +1,172 @@
+#!/bin/sh
+set -eu
+framework=$1
+compiler=$2
+shift 2
+usage() {
+    echo 'Usage: turlo model generate|check [APP.Model TABLE SCOPE KEY FIELDS [--columns FIELD=COLUMN,...] [--embed NAME=FIELD+FIELD,...] [--codec FIELD=Codec,...] [--write FIELDS|--write-selected] [--public FIELDS] [--rules FIELD=RULE,...] [--belongs-to FIELD=Model,...]]'
+    echo 'Without a mapping, read db/models followed by db/resources/*.model.'
+}
+model_error() { echo "turlo model: $*" >&2; exit 1; }
+case "${1-}" in
+    --help|-h) usage; exit 0 ;;
+    generate|check) ;;
+    *) usage >&2; exit 2 ;;
+esac
+export LC_ALL=C
+if [ "$#" -eq 1 ]; then
+    action=$1
+    count=0
+    for file in db/models db/resources/*.model; do
+        [ -f "$file" ] || continue
+        set -f
+        while IFS= read -r mapping || [ -n "$mapping" ]; do
+            # Split words only. Never evaluate commands or expand paths in a mapping.
+            set -- $mapping
+            case "${1-}" in ''|'#'*) continue ;; esac
+            "$framework/bin/model" "$framework" "$compiler" "$action" "$@" </dev/null
+            count=$((count + 1))
+        done < "$file"
+        set +f
+    done
+    [ "$count" -gt 0 ] || model_error "no mappings in db/models or db/resources"
+    if [ -d db/resources ]; then "$framework/bin/resource" "$framework" "$compiler" "$action"; fi
+    exit 0
+fi
+[ "$#" -ge 6 ] || { usage >&2; exit 2; }
+write=''
+public=''
+rules=''
+relation=''
+columns=''
+embeds=''
+codecs=''
+parse_options() {
+    selected=$6
+    shift 6
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = --write-selected ]; then
+            [ -z "$write" ] || model_error "duplicate --write"
+            write=$selected
+            shift
+            continue
+        fi
+        [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+        case "$1" in
+            --codec)
+                [ -z "$codecs" ] || model_error "duplicate --codec"
+                codecs=$2
+                case "$codecs" in ''|,*|*,|*,,*|*[!a-zA-Z0-9_,=]*) model_error "invalid codec mapping" ;; esac ;;
+            --embed)
+                [ -z "$embeds" ] || model_error "duplicate --embed"
+                embeds=$2
+                case "$embeds" in ''|,*|*,|*,,*|*[!a-z0-9_,=+]*) model_error "invalid embedded value" ;; esac ;;
+            --columns)
+                [ -z "$columns" ] || model_error "duplicate --columns"
+                columns=$2
+                case "$columns" in ''|,*|*,|*,,*|*[!a-z0-9_,=]*) model_error "invalid column mapping" ;; esac ;;
+            --rules)
+                [ -z "$rules" ] || model_error "duplicate --rules"
+                rules=$2
+                case "$rules" in ''|,*|*,|*,,*|*[!a-z0-9_,=:-]*) model_error "invalid write rules" ;; esac ;;
+            --public)
+                [ -z "$public" ] || model_error "duplicate --public"
+                public=$2
+                case "$public" in ''|,*|*,|*,,*|*[!a-z0-9_,]*) model_error "invalid public fields" ;; esac ;;
+            --write)
+                [ -z "$write" ] || model_error "duplicate --write"
+                write=$2
+                case "$write" in ''|,*|*,|*,,*|*[!a-z0-9_,]*) model_error "invalid writable fields" ;; esac ;;
+            --belongs-to)
+                [ -z "$relation" ] || model_error "duplicate --belongs-to"
+                relation=$2
+                case "$relation" in ""|,*|*,|*,,*|*[!a-zA-Z0-9_,=]*) model_error "invalid related model" ;; esac ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        shift 2
+    done
+}
+parse_options "$@"
+case "$2" in *[!a-zA-Z0-9._]*) model_error "invalid module" ;; esac
+app=${2%%.*}
+model=${2#*.}
+case "$app" in [!a-z]*|*[!a-z0-9_]*|'') model_error "invalid application name" ;; esac
+case "$model" in [!A-Z]*|*[!A-Za-z0-9_]*|'') model_error "expected APP.Model" ;; esac
+case "$6" in ''|,*|*,|*,,*|*[!a-z0-9_,]*) model_error "invalid field list" ;; esac
+IFS=,
+seen=,
+physical=,
+for entry in $columns; do
+    case "$entry" in *=*=*) model_error "invalid column mapping" ;; *=*) ;; *) model_error "expected FIELD=COLUMN" ;; esac
+    field=${entry%%=*}
+    target=${entry#*=}
+    case "$field" in [!a-z]*|*[!a-z0-9_]*|'') model_error "invalid mapped field" ;; esac
+    case ",$4,$5,$6," in *,"$field",*) ;; *) model_error "mapped field $field must be selected" ;; esac
+    case "$target" in [!a-z]*|*[!a-z0-9_]*|'') model_error "invalid column name" ;; esac
+    [ "${#target}" -le 63 ] || model_error "column name is too long"
+    case "$seen" in *,"$field",*) model_error "duplicate mapped field $field" ;; esac
+    case ",$4,$5,$6,revision,$physical" in *,"$target",*) model_error "duplicate mapped column $target" ;; esac
+    seen=$seen$field,
+    physical=$physical$target,
+done
+seen=,
+for entry in $relation; do
+    case "$entry" in *=*) ;; *) model_error "expected FIELD=Model" ;; esac
+    column=${entry%%=*}
+    case "$column" in [!a-z]*|*[!a-z0-9_]*|'') model_error "invalid foreign key field" ;; esac
+    case "${entry#*=}" in [!A-Z]*|*[!A-Za-z0-9_]*|'') model_error "invalid related model" ;; esac
+    case ",$6," in *,"$column",*) ;; *) model_error "select the foreign key field first" ;; esac
+    case "$seen" in *,"$column",*) model_error "duplicate relationship $column" ;; esac
+    seen=$seen$column,
+done
+seen=,
+for column in "$3" "$4" "$5" $6; do
+    case "$column" in [!a-z]*|*[!a-z0-9_]*|'') model_error "invalid identifier" ;; esac
+    [ "${#column}" -le 56 ] || model_error "identifier is too long"
+done
+for column in "$4" "$5" $6 revision; do
+    case "$seen" in *,"$column",*) model_error "duplicate field $column" ;; esac
+    seen=$seen$column,
+done
+seen=,
+for column in $public; do
+    case ",$4,$5,$6,revision," in *,"$column",*) ;; *) model_error "public field $column must be selected" ;; esac
+    case "$seen" in *,"$column",*) model_error "duplicate public field $column" ;; esac
+    seen=$seen$column,
+done
+seen=,
+for column in $write; do
+    case ",$6," in *,"$column",*) ;; *) model_error "write field $column must be a selected non-key column" ;; esac
+    case "$seen" in *,"$column",*) model_error "duplicate writable field $column" ;; esac
+    seen=$seen$column,
+done
+seen=,
+for entry in $rules; do
+    [ -n "$public" ] || model_error "write rules require a public projection"
+    column=${entry%%=*}
+    case ",$write," in *,"$column",*) ;; *) model_error "rule requires a writable field $column" ;; esac
+    case "$seen" in *,"$column",*) model_error "duplicate rule for $column" ;; esac
+    case "$entry" in *=*=*) model_error "invalid write rule" ;; *=nonblank|*=min:*) ;; *) model_error "expected FIELD=nonblank or FIELD=min:INTEGER" ;; esac
+    seen=$seen$column,
+done
+unset IFS
+[ -f terlan.toml ] && [ -d "src/$app" ] && [ -f db/schema.snapshot.json ] ||
+    model_error 'run in the application after turlo migrate snapshot'
+target=src/$app/$model.terl
+mkdir -p _build
+stage=$(mktemp -d "_build/.turlo-model.XXXXXXXX")
+trap 'rm -r -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+"$compiler" run "$framework/scripts/Model.terls" --out-dir _build/model-cli -- \
+    "$framework/templates/model/Mapper.terl.in" "$stage/source" "$2" "$3" "$4" "$5" "$6" \
+    "$write" "$framework/templates/model/Writes.terl.in" "$relation" "$framework/templates/model/BelongsTo.terl.in" "$public" "$framework/templates/model/Detail.terl.in" "$framework/templates/model/Actions.terl.in" "$rules" "$framework/templates/model/Cursor.terl.in" "$framework/templates/model/Relations.terl.in" "$columns" "$framework/templates/model/Upsert.terl.in" "$framework/templates/model/OneToOne.terl.in" "$framework/templates/model/ManyToMany.terl.in" "$framework/templates/model/Subject.terl.in" "$framework/templates/model/Nested.terl.in" "$framework/templates/model/SubjectLinks.terl.in" "$framework/templates/model/Vectors.terl.in" "$embeds" "$codecs" "$framework/templates/model/Codec.terl.in"
+cat "$stage/source" "$stage/source.probe" > "$stage/$model.terl"
+"$compiler" check "$stage/$model.terl"
+if [ "$1" = check ]; then
+    cmp -s "$stage/source" "$target" || model_error "$target is missing or out of date"
+elif [ -e "$target" ] || [ -L "$target" ]; then
+    cmp -s "$stage/source" "$target" || model_error "refusing to overwrite $target"
+else
+    ln "$stage/source" "$target"
+fi
+echo "Verified $target"

@@ -1,0 +1,19 @@
+/** Echo the filter in one row so the test can compare the escaped input and server output. */
+pub struct Book { title: String }.
+
+/** Expose only the library selected by the server route. */
+books(term: String): Live.Source[Book] ->
+    Source(read = (_request: Request, key: String) -> if {
+        key == "library" -> Some({1, [Book(title = term)]});
+        _ -> None
+    }, identify = (_row: Book) -> "entry").
+
+template BookList {
+    term: String,
+    results: Live[List[Book]] = Live(books(term)),
+} -> html {
+    <section ng-app>
+        <input type="search" ng-model="term">
+        <ul><li ng-repeat="book in results">{book.title}</li></ul>
+    </section>
+}.

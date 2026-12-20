@@ -1,0 +1,562 @@
+#!/usr/bin/env -S terlc run
+/** Check generated models against the inventory fixture in a disposable database. */
+import inventory.{Database, Http, Product, Warehouse}.
+import std.collections.Map.
+import std.crypto.Hash.
+import turlo.testing.TestClient.TestClient.
+import turlo.database.PostgresSessions.{Session, StorageUnconfigured, PooledSession}.
+import turlo.orm.Records.UpdateError.
+import std.http.Request.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.Records.related_many.
+import inventory.Product.{NewProduct, ProductChange, ProductDescending}.
+import inventory.Warehouse.{NewWarehouse, WarehouseChange}.
+import turlo.orm.Records.{Loaded, MissingRecord, RevisionConflict}.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, execute, query_one, transaction}.
+import std.io.Console.println.
+import std.system.Environment.
+
+/** A deliberate rollback can be distinguished from unexpected driver failures. */
+type RollBack.
+
+/** The mapper must read the uncommitted quantity using the caller's connection. */
+uncommitted(connection: Connection): Result[Unit, Error] ->
+    when {
+        Ok(1) <- execute(connection, "UPDATE products SET quantity = 77 WHERE project = $1 AND code = $2",
+            [Json.string("alpha"), Json.string("Sam's bolt")]);
+        Ok(Some(row)) <- Product.bind(connection, "alpha").find("Sam's bolt");
+        true <- row.value.quantity == 77
+    } else { _ -> Err(Error(RollBack, "uncommitted read failed")) };
+    Err(Error(RollBack, "observed uncommitted write")).
+
+/** Distinguish SQL NULL from empty text, preserve exact keys and isolate scopes. */
+verify(pool: Pool): Bool ->
+    let products = Product.bind(pool, "alpha");
+    when {
+        Ok(Some(alpha)) <- products.find("Sam's bolt");
+        Ok(Some(beta)) <- Product.bind(pool, "beta").find("Sam's bolt");
+        Ok(None) <- Product.bind(pool, "other").find("Sam's bolt");
+        Ok(None) <- products.find("x' OR true --");
+        Ok(Some(place)) <- Warehouse.bind(pool, "alpha").find(alpha.value.warehouse);
+        Err(reason) <- transaction[Unit](pool, uncommitted);
+        Ok(Some(reread)) <- products.find("Sam's bolt")
+    } else { _ -> false };
+    alpha.key.project == "alpha" and alpha.key.code == "Sam's bolt" and alpha.revision == 1
+        and alpha.value.description == None and alpha.value.quantity == 0
+        and beta.value.description == Some("") and beta.value.quantity == 9
+        and place.value.label == "North" and reason.code == RollBack
+        and reason.message == "observed uncommitted write" and reread.value.quantity == 0.
+
+/** Stored column names, nullable writes and instants stay independent of the public projection. */
+timestamps(pool: Pool): Bool ->
+    let places = Warehouse.bind(pool, "time-test");
+    when {
+        Ok([first, second]) <- Warehouse.create_many_in(PooledSession(pool), "time-test",
+            [NewWarehouse("x", "East"), NewWarehouse("y", "West")]);
+        true <- first.key.tenant == "time-test" and first.key.depot == "x";
+        true <- first.value.created_at == first.value.updated_at;
+        true <- first.value.created_at.length() == 27 and first.value.created_at.ends_with("Z");
+        true <- second.value.label == "West";
+        Ok(edited) <- first.update(WarehouseChange().set_label("East's dock"), places);
+        true <- edited.value.updated_at != first.value.updated_at and edited.value.created_at == first.value.created_at;
+        Err(RevisionConflict) <- first.update(WarehouseChange().set_label("Old"), places);
+        Ok(Some(saved)) <- places.reload(first);
+        true <- saved == edited;
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- places.query().filter(Warehouse.contains_label("'s")).filter(Warehouse.by_updated_at(edited.value.updated_at)).fetch(page);
+        [only] <- result.body().data;
+        Ok(Some(db)) <- query_one(pool, "SELECT display_name, updated_at > created_at AS changed FROM warehouses WHERE project = 'time-test' AND code = 'x'", []);
+        Ok(true) <- db.bool("changed");
+        Ok("East's dock") <- db.string("display_name")
+    } else { _ -> false };
+    let body = Warehouse.public_json(edited);
+    only == edited and not body.to_string().contains("display_name")
+        and not body.to_string().contains("project") and body.to_string().contains(edited.value.updated_at).
+
+/** Count successful bulk statements on this database, excluding the counter query. */
+bulk_calls(pool: Pool): Int ->
+    when {
+        Ok(Some(row)) <- query_one(pool, "SELECT coalesce(sum(calls), 0)::bigint AS n FROM pg_stat_statements WHERE query LIKE $1",
+            [Json.string("%MERGE INTO public.products%")]);
+        Ok(n) <- row.int("n")
+    } else { _ -> -1 };
+    n.
+
+/** Different assignments share one statement. Omission, null and explicit values stay distinct. */
+bulk(pool: Pool): Bool ->
+    let storage = PooledSession(pool);
+    let project = "bulk-create";
+    let products = Product.bind(pool, project);
+    let before = bulk_calls(pool);
+    when {
+        true <- before >= 0;
+        Ok(_) <- Warehouse.create_many_in(storage, project, [NewWarehouse("main", "Central"), NewWarehouse("west", "West")]);
+        Ok([]) <- Product.create_many_in(Session(url = None), project, []);
+        Ok([z, x, y]) <- Product.create_many_in(storage, project, [
+            NewProduct("z", "west"), NewProduct("x", "main").with_description(None),
+            NewProduct("y's", "west").with_quantity(7).with_description(Some("Sam's"))]);
+        true <- bulk_calls(pool) == before + 1;
+        true <- z.key.code == "z" and z.value.description == Some("Unclassified");
+        true <- x.key.code == "x" and x.value.description == None and x.value.quantity == 0;
+        true <- y.key.code == "y's" and y.value.description == Some("Sam's") and y.value.quantity == 7;
+        Err(_) <- Product.create_many_in(storage, project, [NewProduct("discard", "main"), NewProduct("x", "main")]);
+        Ok(None) <- products.find("discard");
+        Ok(Some(current)) <- products.reload(y)
+    } else { _ -> false };
+    current == y.
+
+/** The database supplies omitted fields. A nullable setter can explicitly clear a default. */
+create_rows(pool: Pool): Bool ->
+    let products = Product.bind(pool, "alpha");
+    let other = Product.bind(pool, "beta");
+    let input = NewProduct(code = "m6", warehouse = "main");
+    when {
+        Ok(first) <- products.create(input);
+        Ok(second) <- other.create(input.with_description(None).with_quantity(3).with_quantity(4));
+        Err(_) <- products.create(input);
+        Err(_) <- products.create(NewProduct("bad", "main").with_quantity(-1));
+        Ok(None) <- products.find("bad")
+    } else { _ -> false };
+    first.value.quantity == 0 and first.value.description == Some("Unclassified")
+        and first.revision == 1 and first.key.project == "alpha"
+        and second.value.description == None and second.value.quantity == 4 and second.key.project == "beta".
+
+/** Two independent readers share a revision. Only the first edit may commit. */
+edit_rows(pool: Pool): Bool ->
+    let products = Product.bind(pool, "alpha");
+    let other = Product.bind(pool, "beta");
+    let edit = ProductChange().set_quantity(6);
+    when {
+        Ok(Some(first)) <- products.find("m6");
+        Ok(Some(second)) <- products.find("m6");
+        Err(_) <- first.update(ProductChange(), products);
+        Err(MissingRecord) <- first.update(edit, other);
+        Err(MissingRecord) <- first.delete(other);
+        Ok(updated) <- first.update(edit, products);
+        Ok(Some(fresh)) <- products.reload(second);
+        true <- fresh == updated and second.revision == 1;
+        Ok(None) <- other.reload(second);
+        Err(RevisionConflict) <- second.update(edit, products);
+        Err(RevisionConflict) <- second.delete(products);
+        Ok(cleared) <- updated.update(ProductChange().set_description(None), products);
+        Ok(named) <- cleared.update(ProductChange().set_description(Some("Sam's bolt")), products);
+        Ok(deleted) <- named.delete(products);
+        Ok(None) <- products.reload(named);
+        Err(MissingRecord) <- named.delete(products);
+        Err(MissingRecord) <- named.update(edit, products);
+        Ok(None) <- products.find("m6");
+        Ok(Some(beta)) <- other.find("m6")
+    } else { _ -> false };
+    first.value.quantity == 0 and updated.value.quantity == 6 and updated.revision == 2
+        and updated.value.description == Some("Unclassified") and cleared.value.description == None
+        and deleted.value.description == Some("Sam's bolt") and deleted.revision == 4
+        and beta.revision == 1 and beta.value.quantity == 4.
+
+/** Force a foreign-key failure after a successful insert and edit in the same transaction. */
+failed_batch(connection: Connection): Result[Unit, Error] ->
+    let places = Warehouse.bind(connection, "alpha");
+    when {
+        Ok(place) <- places.create(NewWarehouse("new", "Initial"));
+        Ok(edited) <- place.update(WarehouseChange().set_label("Edited"), places);
+        true <- edited.value.label == "Edited";
+        Err(_) <- Product.bind(connection, "alpha").create(NewProduct("broken", "missing"))
+    } else { _ -> Err(Error(RollBack, "unexpected batch result")) };
+    Err(Error(RollBack, "foreign key rejected")).
+
+/** A failure after a generated write must undo the entire batch. */
+rollback(pool: Pool): Bool ->
+    when {
+        Err(reason) <- transaction[Unit](pool, failed_batch);
+        Ok(None) <- Warehouse.bind(pool, "alpha").find("new")
+    } else { _ -> false };
+    reason.message == "foreign key rejected".
+
+/** Check stable key ordering, immutable filters, SQL NULL and out-of-range totals. */
+listing(pool: Pool): Bool ->
+    let all = Product.bind(pool, "gamma").query();
+    let selected = all.filter(Product.by_quantity(5)).filter(Product.by_description(None));
+    when {
+        Ok(first) <- Pagination(default_size = 1).read(Request());
+        Ok(second) <- Pagination(default_size = 1).read(Request(query_string = "page=2"));
+        Ok(third) <- Pagination(default_size = 1).read(Request(query_string = "page=3"));
+        Ok(start) <- selected.fetch(first);
+        Ok(end) <- selected.fetch(second);
+        Ok(empty) <- selected.fetch(third);
+        Ok(last) <- all.order_by(ProductDescending).fetch(first);
+        Ok(none) <- all.filter(Product.by_warehouse("x' OR true --")).fetch(first);
+        [b] <- start.body().data;
+        [c] <- end.body().data;
+        [d] <- last.body().data
+    } else { _ -> false };
+    b.key.code == "b" and c.key.code == "c" and d.key.code == "d"
+        and start.body().total == 2 and start.body().has_more and not end.body().has_more
+        and empty.body().data.is_empty() and empty.body().total == 2
+        and last.body().total == 4 and none.body().total == 0.
+
+/** Grouped alternatives cannot escape the scope or a preceding filter. */
+grouped(pool: Pool): Bool ->
+    let all = Product.bind(pool, "gamma").query();
+    let quantity = Product.by_quantity(5);
+    let extra = Product.by_code("d");
+    let absent = Product.by_description(None);
+    let left = quantity.or_where(extra).and_where(absent);
+    let right = quantity.or_where(extra.and_where(absent));
+    let outside = Product.by_code("a").or_where(Product.by_project("beta"));
+    let literal = Product.contains_code("' OR true --").or_where(Product.by_code("b"));
+    when {
+        Ok(page) <- Pagination().read(Request());
+        true <- left.same_as(Product.by_quantity(5).or_where(Product.by_code("d")).and_where(absent));
+        false <- left.same_as(right);
+        false <- left.same_as(Product.by_quantity(6).or_where(extra).and_where(absent));
+        Ok(narrow) <- all.filter(left).fetch(page);
+        [b, c, d] <- narrow.body().data;
+        Ok(wide) <- all.filter(right).fetch(page);
+        Ok(scoped) <- all.filter(outside).fetch(page);
+        [only] <- scoped.body().data;
+        Ok(bound) <- all.filter(literal).fetch(page);
+        [second] <- bound.body().data;
+        Ok(empty) <- all.filter(Product.by_warehouse("west")).filter(literal).fetch(page)
+    } else { _ -> false };
+    b.key.code == "b" and c.key.code == "c" and d.key.code == "d"
+        and narrow.body().total == 3 and wide.body().total == 4
+        and scoped.body().total == 1 and only.key.code == "a" and only.key.project == "gamma"
+        and second.key.code == "b" and empty.body().total == 0.
+
+/** Keep mixed directions and a unique tie-breaker across an offset boundary. */
+ordered_pages(pool: Pool): Bool ->
+    let all = Product.bind(pool, "gamma").query();
+    let sorted = all.order_by_quantity().order_by_warehouse(descending = true).order_by(ProductDescending);
+    when {
+        Ok(first) <- Pagination(default_size = 2).read(Request());
+        Ok(second) <- Pagination(default_size = 2).read(Request(query_string = "page=2"));
+        Ok(third) <- Pagination(default_size = 2).read(Request(query_string = "page=3"));
+        Ok(start) <- sorted.simple(first);
+        Ok(end) <- sorted.simple(second);
+        Ok(empty) <- sorted.simple(third);
+        [a, c] <- start.data;
+        [b, d] <- end.data;
+        Ok(counted) <- sorted.fetch(second);
+        Ok(plain) <- all.simple(first);
+        Ok(filtered) <- sorted.filter(Product.by_quantity(5)).simple(second);
+        Ok(nullable) <- all.order_by_description(true).simple(first);
+        Ok(replaced) <- all.order_by_quantity(true).order_by_quantity().simple(first)
+    } else { _ -> false };
+    a.key.code == "a" and c.key.code == "c" and b.key.code == "b" and d.key.code == "d"
+        and start.has_more and not end.has_more and end.page == 2 and end.per_page == 2
+        and empty.data == [] and not empty.has_more and empty.page == 3
+        and counted.body().data == end.data and counted.body().total == 4
+        and plain.data == [a, b] and filtered.data == [b] and not filtered.has_more
+        and nullable.data == [b, c] and replaced.data == [a, b].
+
+/** Count reads of a mapped table on the disposable server, including individual lookups. */
+table_reads(pool: Pool, table: String): Int ->
+    when {
+        Ok(Some(row)) <- query_one(pool, "SELECT coalesce(sum(calls), 0)::bigint AS n FROM pg_stat_statements WHERE query LIKE $1",
+            [Json.string("%FROM public." + table + "%")]);
+        Ok(n) <- row.int("n")
+    } else { _ -> -1 };
+    n.
+
+/** Count all warehouse reads recorded for this test database. */
+reads(pool: Pool): Int -> table_reads(pool, "warehouses").
+
+/** One ordered parent read and one batch per populated link, even when both share a table. */
+combined(pool: Pool): Bool ->
+    let parents = table_reads(pool, "products");
+    let before = reads(pool);
+    let query = Product.bind(pool, "gamma").query().filter(Product.by_quantity(5))
+        .order_by(ProductDescending).include_all();
+    when {
+        true <- parents >= 0 and before >= 0;
+        Ok(page) <- Pagination(default_size = 3).read(Request());
+        Ok(next) <- Pagination(default_size = 3).read(Request(query_string = "page=2"));
+        true <- table_reads(pool, "products") == parents and reads(pool) == before;
+        Ok(full) <- query.fetch(page);
+        [c, b, a] <- full.body().data;
+        Some(main) <- c.warehouse;
+        Some(west) <- c.backup;
+        true <- main.value.label == "Central" and west.value.label == "Annex";
+        true <- b.warehouse == c.warehouse and b.backup == c.backup and a.warehouse == c.backup and a.backup == None;
+        true <- c.record.key.code == "c" and b.record.key.code == "b" and a.record.key.code == "a";
+        true <- table_reads(pool, "products") == parents + 1 and reads(pool) == before + 2;
+        Ok(empty) <- query.fetch(next);
+        true <- empty.body().data.is_empty() and empty.body().total == 3;
+        true <- table_reads(pool, "products") == parents + 2 and reads(pool) == before + 2;
+        Ok(single) <- Product.bind(pool, "gamma").query().filter(Product.by_code("a")).include_all().fetch(page);
+        [only] <- single.body().data
+    } else { _ -> false };
+    only.backup == None and only.warehouse == Some(west)
+        and table_reads(pool, "products") == parents + 3 and reads(pool) == before + 3.
+
+/** Eager pages preserve sorting, repeated links and totals without per-product queries. */
+paired(pool: Pool): Bool ->
+    let parents = table_reads(pool, "products");
+    let before = reads(pool);
+    let selected = Product.bind(pool, "gamma").query().filter(Product.by_quantity(5))
+        .order_by(ProductDescending).with_warehouse();
+    when {
+        true <- parents >= 0 and before >= 0;
+        Ok(page) <- Pagination(default_size = 3).read(Request());
+        Ok(next) <- Pagination(default_size = 3).read(Request(query_string = "page=2"));
+        true <- table_reads(pool, "products") == parents and reads(pool) == before;
+        Ok(full) <- selected.fetch(page);
+        [c, b, a] <- full.body().data;
+        Some(first) <- c.warehouse;
+        Some(second) <- b.warehouse;
+        Some(third) <- a.warehouse;
+        true <- table_reads(pool, "products") == parents + 1 and reads(pool) == before + 1;
+        Ok(empty) <- selected.fetch(next)
+    } else { _ -> false };
+    c.record.key.code == "c" and b.record.key.code == "b" and a.record.key.code == "a"
+        and first.value.label == "Central" and second == first and third.value.label == "Annex"
+        and full.body().total == 3 and empty.body().total == 3 and empty.body().data.is_empty()
+        and table_reads(pool, "products") == parents + 2 and reads(pool) == before + 1.
+
+/** Both inverse links use a single query with stable parent slots and child order. */
+inverse(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma");
+    let main = {tenant: "gamma", depot: "main"};
+    let west = {tenant: "gamma", depot: "west"};
+    let foreign = {tenant: "alpha", depot: "main"};
+    let before = table_reads(pool, "products");
+    when {
+        true <- before >= 0;
+        Ok([]) <- products.for_warehouse([]);
+        true <- table_reads(pool, "products") == before;
+        Ok([[b, c], [], [a, d], repeated, []]) <- products.for_warehouse(
+            [main, foreign, west, main, {tenant: "gamma", depot: "missing"}]);
+        true <- table_reads(pool, "products") == before + 1;
+        Ok([[], backups, []]) <- products.for_backup([main, west, foreign])
+    } else { _ -> false };
+    a.key.code == "a" and b.key.code == "b" and c.key.code == "c" and d.key.code == "d"
+        and repeated == [b, c] and backups == [b, c] and table_reads(pool, "products") == before + 2.
+
+/** A second link can target the same mapper. Null slots never cause a lookup. */
+backups(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma");
+    let before = reads(pool);
+    when {
+        Ok(page) <- Pagination(default_size = 3).read(Request());
+        Ok(result) <- products.query().with_backup().fetch(page);
+        [a, b, c] <- result.body().data;
+        None <- a.backup;
+        Some(annex) <- b.backup;
+        true <- c.backup == b.backup and annex.value.label == "Annex";
+        true <- reads(pool) == before + 1;
+        Ok([None, None]) <- products.load_backup([a.record, a.record]);
+        true <- reads(pool) == before + 1;
+        Ok(Some(foreign)) <- Product.bind(pool, "alpha").find("Sam's bolt");
+        Ok([Some(first), None, None, Some(last)]) <- products.load_backup([b.record, a.record, foreign, b.record])
+    } else { _ -> false };
+    first == annex and last == annex and reads(pool) == before + 2.
+
+/** The same warehouse code in a different project cannot satisfy this relationship. */
+eager(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma");
+    let places = Warehouse.bind(pool, "gamma");
+    when {
+        Ok(page) <- Pagination(default_size = 3).read(Request());
+        Ok(result) <- products.query().fetch(page);
+        Ok(Some(foreign)) <- Product.bind(pool, "alpha").find("Sam's bolt");
+        [a, b, c] <- result.body().data
+    } else { _ -> false };
+    let before = reads(pool);
+    when {
+        true <- before >= 0;
+        Ok([]) <- products.load_warehouse([]);
+        true <- reads(pool) == before;
+        Ok([Some(one)]) <- products.load_warehouse([a]);
+        true <- reads(pool) == before + 1;
+        Ok([Some(west), Some(main), Some(again)]) <- products.load_warehouse([a, b, c]);
+        true <- reads(pool) == before + 2;
+        Ok([None, Some(_)]) <- products.load_warehouse([foreign, b]);
+        true <- reads(pool) == before + 3;
+        Ok([None, None, Some(local)]) <- related_many([{tenant: "gamma", depot: "missing"},
+            {tenant: "alpha", depot: "main"}, {tenant: "gamma", depot: "main"}], places)
+    } else { _ -> false };
+    one.value.label == "Annex" and west.value.label == "Annex" and main.value.label == "Central"
+        and again.value.label == "Central" and local.value.label == "Central" and reads(pool) == before + 4.
+
+/** A failure after a successful update must roll back even when PostgreSQL itself
+ * has not aborted the transaction.
+ */
+abort_edit(connection: Connection): Result[Unit, UpdateError] ->
+    when { Ok(1) <- execute(connection,
+        "UPDATE products SET quantity = 77 WHERE project = 'beta' AND code = 'm6'", []) }
+    else { _ -> Err(Error(RollBack, "missing edit fixture")) };
+    Err(Error(RollBack, "abort after update")).
+
+/** Reuse the same session API as tasks with a string key and a nullable field. */
+session_edits(url: String): Bool ->
+    let storage = Session(url = Some(url));
+    let key = {project: "beta", code: "m6"};
+    let edit = ProductChange().set_quantity(8);
+    when {
+        Err(absent) <- Product.find_in(Session(url = None), key);
+        true <- absent.code == StorageUnconfigured;
+        Ok(Some(first)) <- Product.find_in(storage, key);
+        true <- Product.public_json(first).to_string() == Json.encode({code: "m6", description: Json.null(), quantity: 4, revision: 1}).to_string();
+        Ok(properties) <- Product.public_schema().get("properties");
+        Ok(description) <- properties.get("description");
+        true <- description.to_string() == Json.encode({"type": ["string", "null"]}).to_string();
+        false <- properties.to_string().contains("warehouse");
+        false <- properties.to_string().contains("project");
+        Err(Error {code: RollBack, message: "abort after update"}) <- storage.edit[Unit](Database.connect_default, abort_edit);
+        Ok(Some(unchanged)) <- Product.find_in(storage, key);
+        true <- unchanged == first and unchanged.value.quantity == 4;
+        Ok(updated) <- Product.update_in(storage, key, first.revision, edit);
+        Err(RevisionConflict) <- Product.update_in(storage, key, first.revision, edit);
+        Err(RevisionConflict) <- Product.delete_in(storage, key, first.revision);
+        Err(MissingRecord) <- Product.delete_in(storage, {project: "alpha", code: "m6"}, updated.revision);
+        Ok(removed) <- Product.delete_in(storage, key, updated.revision);
+        Ok(None) <- Product.find_in(storage, key)
+    } else { _ -> false };
+    updated.value.quantity == 8 and removed == updated.
+
+/** The same public fields appear on the wire and in the offline contract.
+ * The beta project has the same code, but this token must never read it.
+ */
+http_detail(url: String): Bool ->
+    let path = "/projects/alpha/products/Sam%27s%20bolt";
+    let headers = [{"authorization", "Bearer inventory-test"}];
+    let client = TestClient(Http.configure_router(Map({"TERLAN_DATABASE_URL", url},
+        {"TURLO_INVENTORY_PROJECT", "alpha"}, {"TURLO_INVENTORY_TOKEN_SHA256", Hash.sha256("inventory-test")})));
+    let found = client.send(Request(path = path, headers = headers));
+    when {
+        Ok(paths) <- Http.openapi().get("paths");
+        Ok(item) <- paths.get("/projects/{project}/products/{code}");
+        Ok(operation) <- item.get("get");
+        Ok(id) <- operation.get("operationId");
+        Ok(responses) <- operation.get("responses");
+        Ok(success) <- responses.get("200");
+        Ok(content) <- success.get("content");
+        Ok(media) <- content.get("application/json");
+        Ok(schema) <- media.get("schema")
+    } else { _ -> false };
+    id.as_string() == Ok("showProduct") and schema.to_string() == Product.public_schema().to_string()
+        and found.status_code() == 200
+        and found.body_text() == Some(Json.encode({code: "Sam's bolt", description: Json.null(), quantity: 0, revision: 1}).to_string())
+        and client.send(Request(path = path)).status_code() == 401
+        and client.send(Request(path = "/projects/beta/products/Sam%27s%20bolt", headers = headers)).status_code() == 403
+        and client.send(Request(path = "/projects/alpha/products/missing", headers = headers)).status_code() == 404
+        and TestClient(Http.router()).send(Request(path = path, headers = headers)).status_code() == 503.
+
+/** The collection reuses the public projection and authorizes before validating the page. */
+http_index(url: String): Bool ->
+    let path = "/projects/alpha/products";
+    let headers = [{"authorization", "Bearer inventory-test"}];
+    let client = TestClient(Http.configure_router(Map({"TERLAN_DATABASE_URL", url},
+        {"TURLO_INVENTORY_PROJECT", "alpha"}, {"TURLO_INVENTORY_TOKEN_SHA256", Hash.sha256("inventory-test")})));
+    let first = client.send(Request(path = path, query_string = "per_page=1", headers = headers));
+    let beyond = client.send(Request(path = path, query_string = "page=2", headers = headers));
+    let item = Json.encode({code: "Sam's bolt", description: Json.null(), quantity: 0, revision: 1});
+    when {
+        Ok(paths) <- Http.openapi().get("paths");
+        Ok(collection) <- paths.get("/projects/{project}/products");
+        Ok(operation) <- collection.get("get");
+        Ok(responses) <- operation.get("responses");
+        Ok(success) <- responses.get("200");
+        Ok(content) <- success.get("content");
+        Ok(media) <- content.get("application/json");
+        Ok(schema) <- media.get("schema");
+        Ok(properties) <- schema.get("properties");
+        Ok(data) <- properties.get("data");
+        Ok(items) <- data.get("items")
+    } else { _ -> false };
+    items.to_string() == Product.public_schema().to_string()
+        and first.status_code() == 200 and first.body_text() == Some(Json.encode({
+            data: [item], page: 1, per_page: 1, total: 1, last_page: 1, has_more: false}).to_string())
+        and beyond.body_text() == Some(Json.encode({
+            data: Json.array(), page: 2, per_page: 20, total: 1, last_page: 1, has_more: false}).to_string())
+        and client.send(Request(path = path, query_string = "page=0")).status_code() == 401
+        and client.send(Request(path = "/projects/beta/products", query_string = "page=0", headers = headers)).status_code() == 403
+        and client.send(Request(path = path, query_string = "per_page=101", headers = headers)).status_code() == 422.
+
+/** Traverse two full pages in key order. Preserve empty strings and explicit nulls. */
+http_pages(url: String): Bool ->
+    let path = "/projects/gamma/products";
+    let headers = [{"authorization", "Bearer inventory-test"}];
+    let client = TestClient(Http.configure_router(Map({"TERLAN_DATABASE_URL", url},
+        {"TURLO_INVENTORY_PROJECT", "gamma"}, {"TURLO_INVENTORY_TOKEN_SHA256", Hash.sha256("inventory-test")})));
+    let first = client.send(Request(path = path, query_string = "per_page=2", headers = headers));
+    let last = client.send(Request(path = path, query_string = "page=2&per_page=2", headers = headers));
+    let a = Json.encode({code: "a", description: "", quantity: 5, revision: 1});
+    let b = Json.encode({code: "b", description: Json.null(), quantity: 5, revision: 1});
+    let c = Json.encode({code: "c", description: Json.null(), quantity: 5, revision: 1});
+    let d = Json.encode({code: "d", description: Json.null(), quantity: 6, revision: 1});
+    first.body_text() == Some(Json.encode({data: [a, b], page: 1, per_page: 2, total: 4, last_page: 2, has_more: true}).to_string())
+        and last.body_text() == Some(Json.encode({data: [c, d], page: 2, per_page: 2, total: 4, last_page: 2, has_more: false}).to_string()).
+
+/** Check revision protection, defaults, explicit nulls, and protected columns through HTTP. */
+http_writes(url: String): Bool ->
+    let root = "/projects/alpha/products";
+    let path = root + "/nut";
+    let headers = [{"authorization", "Bearer inventory-test"}];
+    let client = TestClient(Http.configure_router(Map({"TERLAN_DATABASE_URL", url},
+        {"TURLO_INVENTORY_PROJECT", "alpha"}, {"TURLO_INVENTORY_TOKEN_SHA256", Hash.sha256("inventory-test")})));
+    let create = Json.encode({code: "nut", warehouse: "main"}).to_string();
+    let revision = Json.encode({revision: 1}).to_string();
+    let edit = Json.encode({revision: 1, quantity: 3, description: Json.null()}).to_string();
+    let expected = Json.encode({code: "nut", quantity: 3, revision: 2, description: Json.null()}).to_string();
+    assert(client.send(Request(method = "POST", path = root, body = "{")).status_code() == 401);
+    assert(client.send(Request(method = "POST", path = "/projects/beta/products", headers = headers, body = "{")).status_code() == 403);
+    assert(client.send(Request(method = "POST", path = root, headers = headers, body = "{")).status_code() == 400);
+    let invalid = ["[]", "{}", Json.encode({code: "nut"}).to_string(), Json.encode({code: "", warehouse: "main"}).to_string(),
+        Json.encode({code: "nut", warehouse: "main", product_description: "hidden"}).to_string(),
+        Json.encode({code: "nut", warehouse: "main", project: "beta"}).to_string(),
+        Json.encode({code: "nut", warehouse: "main", revision: 9}).to_string(),
+        Json.encode({code: "nut", warehouse: "main", quantity: "3"}).to_string(),
+        Json.encode({code: "nut", warehouse: "main", quantity: -1}).to_string()];
+    assert([client.send(Request(method = "POST", path = root, headers = headers, body = body)).status_code() | body <- invalid]
+        == [422 | _ <- invalid]);
+    let created = client.send(Request(method = "POST", path = root, headers = headers, body = create));
+    assert(created.status_code() == 201);
+    assert(created.body_text() == Some(Json.encode({code: "nut", description: "Unclassified", quantity: 0, revision: 1}).to_string()));
+    let changes = [revision, Json.encode({quantity: 2}).to_string(), Json.encode({revision: 0, quantity: 2}).to_string(),
+        Json.encode({revision: 1, code: "other"}).to_string(), Json.encode({revision: 1, quantity: Json.null()}).to_string(),
+        Json.encode({revision: 1, quantity: -1}).to_string()];
+    assert([client.send(Request(method = "PATCH", path = path, headers = headers, body = body)).status_code() | body <- changes]
+        == [422 | _ <- changes]);
+    let updated = client.send(Request(method = "PATCH", path = path, headers = headers, body = edit));
+    assert(updated.status_code() == 200 and updated.body_text() == Some(expected));
+    assert(client.send(Request(method = "PATCH", path = path, headers = headers, body = edit)).status_code() == 409);
+    assert(client.send(Request(method = "DELETE", path = path, headers = headers, body = edit)).status_code() == 422);
+    assert(client.send(Request(method = "DELETE", path = path, headers = headers, body = revision)).status_code() == 409);
+    assert(client.send(Request(path = path, headers = headers)).body_text() == Some(expected));
+    let removed = client.send(Request(method = "DELETE", path = path, headers = headers, body = Json.encode({revision: 2}).to_string()));
+    assert(removed.status_code() == 200 and removed.body_text() == Some(expected));
+    client.send(Request(method = "DELETE", path = path, headers = headers, body = revision)).status_code() == 404
+        and client.send(Request(method = "PATCH", path = path, headers = headers, body = edit)).status_code() == 404.
+
+/** Use only the package-selected pool. */
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- Database.connect_default(url)
+    } else { _ -> false };
+    assert(http_detail(url));
+    assert(http_index(url));
+    assert(http_pages(url));
+    assert(http_writes(url));
+    assert(verify(pool));
+    assert(timestamps(pool));
+    assert(listing(pool));
+    assert(grouped(pool));
+    assert(ordered_pages(pool));
+    assert(eager(pool));
+    assert(paired(pool));
+    assert(combined(pool));
+    assert(backups(pool));
+    assert(inverse(pool));
+    assert(bulk(pool));
+    assert(create_rows(pool));
+    assert(edit_rows(pool));
+    assert(rollback(pool));
+    session_edits(url).
+
+assert(run());
+println("Inventory pages, bounded relationships, scoped CRUD, collection and detail projections, session edits and rollback passed").

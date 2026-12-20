@@ -1,0 +1,44 @@
+
+/** Decode a stored __MEMBER__ value in a full row or scalar projection. */
+read_codec___MEMBER__(row: Row): Result[__VALUE_TYPE__, Error] ->
+    when { Ok(source) <- row.string("__MEMBER__") } else { Err(reason) -> Err(reason) };
+    decode_codec___MEMBER__(source).
+
+/** Use the same decoder for JSON row batches and pending draft assignments. */
+batch_codec___MEMBER__(raw: Json): Result[__VALUE_TYPE__, Error] ->
+    when { Ok(source) <- raw.as_string() }
+    else { _ -> Err(Error(InvalidSnapshot, "Invalid __MEMBER__ storage type")) };
+    decode_codec___MEMBER__(source).
+__CUSTOM__
+/** Decode the application value through the declared text codec. */
+decode_codec___MEMBER__(source: String): Result[__VALUE_TYPE__, Error] ->
+    __CODEC__.decode(source).
+
+/** Bind the application codec's storage representation as a text parameter. */
+encode_codec___MEMBER__(value: __VALUE_TYPE__): Json -> Json.string(__CODEC__.encode(value)).
+__ENCRYPTED__
+/** An encrypted __MEMBER__ envelope. Plaintext is available only through explicit opening. */
+pub struct __VALUE_TYPE__ { #envelope: String }.
+
+/** Bind this field to its physical table, column and authorized scope. */
+context___MEMBER__(scope: __SCOPE_TYPE__): String ->
+    "public.__TABLE__.__PHYSICAL__:" + Json.encode(scope).to_string().
+
+/** Seal __MEMBER__ before constructing a draft or change. */
+pub constructor __VALUE_TYPE__ {
+    /** Supply the scope in which the value will be read. */
+    (keys: ColumnKeys, scope: __SCOPE_TYPE__, plaintext: String): __VALUE_TYPE__ ->
+        __VALUE_TYPE__ { #envelope: keys.seal(context___MEMBER__(scope), plaintext) }
+}.
+
+/** Authenticate __MEMBER__ in this snapshot's scope. A wrong key, altered
+ * envelope or foreign scope returns UnreadableColumn. */
+pub (item: __MODEL__) open___MEMBER__(keys: ColumnKeys): Result[__OPEN_TYPE__, UnreadableColumn] ->
+    __OPEN_BODY__.
+
+/** Load the sealed value. Authentication occurs only on explicit opening. */
+decode_codec___MEMBER__(source: String): Result[__VALUE_TYPE__, Error] ->
+    Ok(__VALUE_TYPE__ { #envelope: source }).
+
+/** Keep the plaintext out of query parameters and returned snapshots. */
+encode_codec___MEMBER__(value: __VALUE_TYPE__): Json -> Json.string(value.#envelope).

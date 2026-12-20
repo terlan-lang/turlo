@@ -1,0 +1,15 @@
+#!/usr/bin/env -S terlc run
+/** Generate named cache entries, feature assignments and token-owned leases. */
+import std.io.Console.println.
+
+println("-- +terlan Up\n"
+    + "CREATE TABLE public.turlo_cache (\n"
+    + "    store text, scope text, key text, payload text NOT NULL, expires_at timestamptz NOT NULL,\n"
+    + "    forced text, PRIMARY KEY(store,scope,key)\n"
+    + ");\n"
+    + "CREATE INDEX turlo_cache_expiry ON public.turlo_cache(store,expires_at) WHERE scope='';\n"
+    + "CREATE TABLE public.turlo_locks (\n"
+    + "    store text, name text, owner uuid NOT NULL, expires_at timestamptz NOT NULL,\n"
+    + "    PRIMARY KEY(store,name)\n"
+    + ");\n"
+    + "CREATE INDEX turlo_lock_expiry ON public.turlo_locks(store,expires_at);").

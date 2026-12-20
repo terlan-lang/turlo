@@ -1,0 +1,135 @@
+module tasks.Approvals.
+
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Pool, Row}.
+import turlo.workflows.Workflows.
+import turlo.workflows.Workflows.{WorkflowCancelled, WorkflowCompleted, Definition, Event, InvalidCheckpoint, Journal,
+    Run, SleepingUntil, State, WaitingFor, Wake}.
+
+pub type Approval.
+pub struct Approvals { pool: Pool }.
+type MissingApproval.
+
+pub impl Definition for Approval {
+    (program: Approval) version(): Int -> 1.
+    (program: Approval) resume(run: Run, now_ms: Int): Result[State, Error] ->
+        case run.state {
+            WaitingFor("approve") ->
+                when { Some(wake) <- now_ms.checked_add(60_000) }
+                else { None -> Err(Error(InvalidCheckpoint, "Timer overflow")) };
+                Ok(SleepingUntil(wake));
+            SleepingUntil(_) -> Ok(WorkflowCompleted);
+            _ -> Err(Error(InvalidCheckpoint, "Unknown approval step"))
+        }.
+}.
+
+status(state: State): String ->
+    case state {
+        WaitingFor(_) -> "waiting";
+        SleepingUntil(_) -> "sleeping";
+        WorkflowCompleted -> "completed";
+        WorkflowCancelled -> "cancelled"
+    }.
+
+/** A stale writer loses the unique revision before any completion effects.
+ * The database clock also gates timer completion at the write boundary.
+ * Each accepted step follows the prior revision's span, starting a fresh
+ * trace for new runs or journals predating tracing. Completion links its
+ * outbox event in the same statement so rollback removes the whole step.
+ */
+pub impl Journal for Approvals {
+    (store: Approvals) append_run(run: Run): Result[Bool, Error] ->
+        let signal = case run.state { WaitingFor(name) -> name; _ -> "" };
+        let wake = case run.state { SleepingUntil(at) -> at; _ -> 0 };
+        let sql = "WITH saved AS (INSERT INTO approval_journal (run_id, version, revision, state, signal, wake_ms) "
+            + "SELECT $1::bigint, $2::integer, $3::bigint, $4::text, $5::text, $6::bigint "
+            + "WHERE ($3 = 1 AND $4 = 'waiting') OR EXISTS (SELECT 1 FROM approval_journal "
+            + "WHERE run_id = $1 AND version = $2 AND revision = $3 - 1 AND state IN ('waiting','sleeping') "
+            + "AND ($4 = 'cancelled' OR (state = 'waiting' AND $4 = 'sleeping') "
+            + "OR (state = 'sleeping' AND $4 = 'completed' AND wake_ms <= floor(extract(epoch FROM clock_timestamp()) * 1000)))) "
+            + "ON CONFLICT (run_id, revision) DO NOTHING RETURNING run_id, state, revision), "
+            + "step AS (INSERT INTO task_spans(trace_id,parent_span_id,operation,run_id,revision) "
+            + "SELECT coalesce(p.trace_id,replace(gen_random_uuid()::text,'-','')),p.span_id,'workflow.' || s.state,s.run_id,s.revision "
+            + "FROM saved s LEFT JOIN task_spans p ON p.run_id=s.run_id AND p.revision=s.revision-1 RETURNING trace_id,span_id), "
+            + "created AS (INSERT INTO tasks (project, title) SELECT 'approvals', 'Approved request ' || run_id::text "
+            + "FROM saved WHERE state = 'completed' RETURNING id), "
+            + "queued AS (INSERT INTO task_outbox (task_id, kind, message_version) SELECT id, 'task.created', 1 FROM created RETURNING task_id), "
+            + "sent AS (INSERT INTO task_spans(trace_id,parent_span_id,operation,task_id) "
+            + "SELECT trace_id,span_id,'queue.enqueue',task_id FROM step CROSS JOIN queued) "
+            + "SELECT EXISTS (SELECT 1 FROM saved) AS appended";
+        when {
+            Ok(row) <- store.pool.query_one(sql, [Json.int(run.id), Json.int(run.version), Json.int(run.revision),
+                Json.encode(status(run.state)), Json.encode(signal), Json.int(wake)])
+        } else { Err(reason) -> Err(reason) };
+        case row {
+            Some(result) -> result.bool("appended");
+            None -> Err(Error(InvalidCheckpoint, "Missing journal result"))
+        }.
+}.
+
+pub (store: Approvals) start(id: Int): Result[Run, Error] ->
+    Workflows.start(id, WaitingFor("approve"), Approval, store).
+
+decode(row: Row): Result[Run, Error] ->
+    when {
+        Ok(id) <- row.int("run_id");
+        Ok(version) <- row.int("version");
+        Ok(revision) <- row.int("revision");
+        Ok(label) <- row.string("state");
+        Ok(signal) <- row.string("signal");
+        Ok(wake) <- row.int("wake_ms")
+    } else { Err(reason) -> Err(reason) };
+    when { Ok(state) <- decode_state(label, signal, wake) } else { Err(reason) -> Err(reason) };
+    Ok(Run(id = id, version = version, revision = revision, state = state)).
+
+advance_row(store: Approvals, row: Row, event: Event): Result[Run, Error] ->
+    when {
+        Ok(run) <- decode(row);
+        Ok(now) <- row.int("now_ms")
+    } else { Err(reason) -> Err(reason) };
+    run.advance(event, now, Approval, store).
+
+pub (store: Approvals) send(id: Int, event: Event): Result[Run, Error] ->
+    let sql = "SELECT *, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now_ms "
+        + "FROM approval_journal WHERE run_id = $1 ORDER BY revision DESC LIMIT 1";
+    case store.pool.query_one(sql, [Json.int(id)]) {
+        Err(reason) -> Err(reason);
+        Ok(None) -> Err(Error(MissingApproval, "Unknown approval request"));
+        Ok(Some(row)) -> advance_row(store, row, event)
+    }.
+
+pub (store: Approvals) work(): Result[Option[Run], Error] ->
+    let sql = "SELECT a.*, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now_ms "
+        + "FROM approval_journal a WHERE a.version = 1 AND a.state = 'sleeping' "
+        + "AND a.wake_ms <= floor(extract(epoch FROM statement_timestamp()) * 1000) "
+        + "AND NOT EXISTS (SELECT 1 FROM approval_journal b WHERE b.run_id = a.run_id AND b.revision > a.revision) "
+        + "ORDER BY a.wake_ms, a.run_id LIMIT 1";
+    case store.pool.query_one(sql, []) {
+        Err(reason) -> Err(reason);
+        Ok(None) -> Ok(None);
+        Ok(Some(row)) -> case advance_row(store, row, Wake) {
+            Ok(done) -> Ok(Some(done));
+            Err(reason) -> Err(reason)
+        }
+    }.
+
+pub (store: Approvals) history(id: Int): Result[String, Error] ->
+    let sql = "SELECT json_agg(a ORDER BY revision)::text AS history FROM approval_journal a "
+        + "WHERE run_id = $1 HAVING count(*) > 0";
+    case store.pool.query_one(sql, [Json.int(id)]) {
+        Err(reason) -> Err(reason);
+        Ok(None) -> Err(Error(MissingApproval, "Unknown approval request"));
+        Ok(Some(row)) -> row.string("history")
+    }.
+
+decode_state(label: String, signal: String, wake: Int): Result[State, Error] ->
+    case label {
+        "waiting" -> Ok(WaitingFor(signal));
+        "sleeping" -> Ok(SleepingUntil(wake));
+        "completed" -> Ok(WorkflowCompleted);
+        "cancelled" -> Ok(WorkflowCancelled);
+        _ -> Err(Error(InvalidCheckpoint, "Unknown approval state"))
+    }.

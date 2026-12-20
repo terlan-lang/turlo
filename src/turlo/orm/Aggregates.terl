@@ -1,0 +1,219 @@
+/** Decode PostgreSQL aggregate results for generated, scoped queries. */
+module turlo.orm.Aggregates.
+
+import std.core.{Error, Int, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.Float.from_string.
+import std.db.Postgres.Row.
+import std.data.Json.
+import turlo.orm.Subqueries.Deferred.
+import turlo.orm.Subqueries.ScalarInput.
+import std.collections.List.
+import turlo.orm.Projections.Projection.
+
+/** A projected group key and the number of matching records, including null inputs. */
+pub type GroupCount[K] = {key: K, count: Int}.
+
+/** A group key, its full row count and one aggregate value. Field aggregates
+ * use Option so groups with no non-null inputs remain visible.
+ */
+pub type Summary[K, V] = {key: K, count: Int, value: V}.
+
+/** Decode groups returned in reverse result order, preserving the original failure
+ * when either the projected key or the aggregate cannot be read.
+ */
+pub summaries[Field, K, V](rows: List[Row], key: Projection[Field, K],
+    read: (Row) -> Result[V, Error]): Result[List[Summary[K, V]], Error] ->
+    collect[Field, K, V](rows, key, read, []).
+
+/** Prepend each decoded row to restore the requested order without repeated appends. */
+collect[Field, K, V](rows: List[Row], key: Projection[Field, K], read: (Row) -> Result[V, Error],
+    items: List[Summary[K, V]]): Result[List[Summary[K, V]], Error] ->
+    case rows {
+        [] -> Ok(items);
+        [row | rest] -> when {
+            Ok(label) <- key.read(row);
+            Ok(total) <- row.int("__total");
+            Ok(value) <- read(row)
+        } else { Err(reason) -> Err(reason) };
+        let item = {key: label, count: total, value: value};
+        collect[Field, K, V](rest, key, read, [item | items])
+    }.
+
+/** A scalar query returned no row or an invalid numeric representation. */
+pub type InvalidAggregateResult.
+
+/** An exact integer mean equals whole plus remainder divided by divisor.
+ * The whole part truncates toward zero. The remainder has the total's sign. */
+pub type IntegerMean = {whole: Int, remainder: Int, divisor: Int}.
+
+/** Statistics over non-null integer inputs. The total may exceed a Terlan Int.
+ * The average preserves the exact fraction even for repeating decimals. */
+pub struct IntegerSummary {
+    count: Int,
+    minimum: Int,
+    maximum: Int,
+    average: IntegerMean,
+    #digits: String,
+}.
+
+/** The exact total is outside the signed 64-bit range. */
+pub type SumOverflow.
+
+/** Read the total as a signed integer, reporting overflow without failing
+ * the database transaction. The decimal digits remain available. */
+pub (summary: IntegerSummary) total(): Result[Int, SumOverflow] ->
+    case Int.from_string(summary.#digits) { Some(value) -> Ok(value); None -> Err(SumOverflow) }.
+
+/** Return the full signed total in base ten without rounding or an exponent. */
+pub (summary: IntegerSummary) total_text(): String -> summary.#digits.
+
+/** Build an aggregate for a trusted mapped column. Widen before summing
+ * and split the average before conversion to avoid rounding or overflow. */
+pub integer_summary_sql(column: String): String ->
+    let total = "sum((" + column + ")::numeric)";
+    let count = "count(" + column + ")";
+    "CASE WHEN " + count + " > 0 THEN jsonb_build_object('count', " + count
+        + ", 'minimum', min(" + column + "), 'maximum', max(" + column + "), 'total', " + total + "::text"
+        + ", 'whole', div(" + total + ", " + count + ")::bigint, 'remainder', mod(" + total + ", " + count + ")::bigint) END".
+
+/** Read an exact scoped or grouped integer summary. Empty inputs yield None. */
+pub integer_summary(row: Row): Result[Option[IntegerSummary], Error] ->
+    when { Ok(empty) <- row.bool("__empty") } else { Err(reason) -> Err(reason) };
+    when { false <- empty } else { _ -> Ok(None) };
+    when { Ok(data) <- row.json("__value") } else { Err(reason) -> Err(reason) };
+    when {
+        Ok(n) <- data.get("count"); Ok(count) <- n.as_int(); true <- count > 0;
+        Ok(low) <- data.get("minimum"); Ok(minimum) <- low.as_int();
+        Ok(high) <- data.get("maximum"); Ok(maximum) <- high.as_int();
+        Ok(raw) <- data.get("total"); Ok(digits) <- raw.as_string();
+        Ok(q) <- data.get("whole"); Ok(whole) <- q.as_int();
+        Ok(r) <- data.get("remainder"); Ok(remainder) <- r.as_int()
+    } else { _ -> Err(Error(InvalidAggregateResult, "Invalid integer summary")) };
+    Ok(Some(IntegerSummary { count: count, minimum: minimum, maximum: maximum,
+        average: {whole: whole, remainder: remainder, divisor: count}, #digits: digits })).
+
+/** Decode an integer sum or extremum. SQL NULL denotes no non-null inputs. */
+pub integer(row: Row): Result[Option[Int], Error] ->
+    integer_at(row, "").
+
+/** Decode the integer result and null flag at the assigned grouped position. */
+pub integer_at(row: Row, suffix: String): Result[Option[Int], Error] ->
+    when { Ok(empty) <- row.bool("__empty" + suffix) } else { Err(reason) -> Err(reason) };
+    when { false <- empty } else { _ -> Ok(None) };
+    when { Ok(value) <- row.int("__value" + suffix) } else { Err(reason) -> Err(reason) };
+    Ok(Some(value)).
+
+/** Decode a text extremum, preserving an empty string separately from SQL NULL. */
+pub text(row: Row): Result[Option[String], Error] ->
+    text_at(row, "").
+
+/** Decode the text result and null flag at the assigned grouped position. */
+pub text_at(row: Row, suffix: String): Result[Option[String], Error] ->
+    when { Ok(empty) <- row.bool("__empty" + suffix) } else { Err(reason) -> Err(reason) };
+    when { false <- empty } else { _ -> Ok(None) };
+    when { Ok(value) <- row.string("__value" + suffix) } else { Err(reason) -> Err(reason) };
+    Ok(Some(value)).
+
+/** Convert the PostgreSQL numeric average to a finite Terlan Float. */
+pub average(row: Row): Result[Option[Float], Error] ->
+    average_at(row, "").
+
+/** Decode the average result and null flag at the assigned grouped position. */
+pub average_at(row: Row, suffix: String): Result[Option[Float], Error] ->
+    when { Ok(value) <- text_at(row, suffix) } else { Err(reason) -> Err(reason) };
+    case value {
+        None -> Ok(None);
+        Some(number) -> case from_string(number) {
+            Some(result) -> Ok(Some(result));
+            None -> Err(Error(InvalidAggregateResult, "Invalid PostgreSQL average"))
+        }
+    }.
+
+/** One or more grouped values. Each projected value has a dedicated null flag
+ * and retains its own database ordering expression before transport casts. */
+pub struct MetricSelection[T] {
+    #width: Int,
+    #project: (Int) -> Deferred,
+    #read: (Row, Int) -> Result[T, Error],
+    #order: (Deferred, Bool) -> Deferred,
+}.
+
+/** Decode a custom grouped expression with its declared database type.
+ * A SQL NULL produces None. A present value uses its own projection slot. */
+pub expression_metric[V](input: ScalarInput[V]): MetricSelection[Option[V]] ->
+    let read = input.read;
+    MetricSelection[Option[V]](input.plan, "", (row: Row, suffix: String) ->
+        when { Ok(empty) <- row.bool("__empty" + suffix) } else { Err(reason) -> Err(reason) };
+        when { false <- empty } else { _ -> Ok(None) };
+        when { Ok(item) <- read(row, "__value" + suffix) } else { Err(reason) -> Err(reason) };
+        Ok(Some(item))).
+
+/** Preserve the existing single-value aliases in the first position. */
+slot(index: Int): String ->
+    if { index == 0 -> ""; _ -> "_" + index.to_string() }.
+
+/** Emit each expression and its null flag using the same parameter slots. */
+project_value(source: Deferred, cast: String, suffix: String): Deferred ->
+    Deferred((params: List[Json]) ->
+        let input = source.statement(params);
+        let value = input.sql + cast;
+        {sql: ", " + value + " AS __value" + suffix + ", " + value + " IS NULL AS __empty" + suffix,
+            params: input.params}).
+
+/** Bind a generated expression to its transport cast and typed row reader. */
+pub constructor MetricSelection[T] {
+    /** Start with one value whose decoder accepts the assigned alias suffix. */
+    (source: Deferred, cast: String, read: (Row, String) -> Result[T, Error]): MetricSelection[T] ->
+        MetricSelection { #width: 1,
+            #project: (index: Int) -> project_value(source, cast, slot(index)),
+            #read: (row: Row, index: Int) -> read(row, slot(index)),
+            #order: (prior: Deferred, descending: Bool) -> prior.then_metric(source, descending) }
+}.
+
+/** Allocate the right projection's parameters after the left projection. */
+append_values(left: Deferred, right: Deferred): Deferred ->
+    Deferred((params: List[Json]) ->
+        let first = left.statement(params);
+        let last = right.statement(first.params);
+        {sql: first.sql + last.sql, params: last.params}).
+
+/** Pair two grouped results, preserving nested positions and left-to-right ordering. */
+pub (left: MetricSelection[T]) and_select[U](right: MetricSelection[U]): MetricSelection[{T, U}] ->
+    let width = left.#width;
+    let first = left.#project;
+    let last = right.#project;
+    let a = left.#read;
+    let b = right.#read;
+    let before = left.#order;
+    let right_order = right.#order;
+    MetricSelection { #width: width + right.#width,
+        #project: (index: Int) -> append_values(first(index), last(index + width)),
+        #read: (row: Row, index: Int) ->
+            when { Ok(x) <- a(row, index); Ok(y) <- b(row, index + width) } else { Err(reason) -> Err(reason) };
+            Ok({x, y}),
+        #order: (prior: Deferred, descending: Bool) -> right_order(before(prior, descending), descending) }.
+
+/** Transform decoded values while preserving the original SQL and ordering. */
+pub (selection: MetricSelection[T]) map[U](transform: (T) -> U): MetricSelection[U] ->
+    let read = selection.#read;
+    MetricSelection { #width: selection.#width, #project: selection.#project, #order: selection.#order,
+        #read: (row: Row, index: Int) ->
+            when { Ok(value) <- read(row, index) } else { Err(reason) -> Err(reason) };
+            Ok(transform(value)) }.
+
+/** Render the additional columns following the grouping key and row count. */
+pub (selection: MetricSelection[T]) columns(): Deferred ->
+    let project = selection.#project;
+    project(0).
+
+/** Decode all projected positions from a single row. */
+pub (selection: MetricSelection[T]) read(row: Row): Result[T, Error] ->
+    let decode = selection.#read;
+    decode(row, 0).
+
+/** Append the underlying expressions in selection order, with nulls last. */
+pub (selection: MetricSelection[T]) ordering(prior: Deferred, descending: Bool): Deferred ->
+    let order = selection.#order;
+    order(prior, descending).

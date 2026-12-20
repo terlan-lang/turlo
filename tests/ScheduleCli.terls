@@ -1,0 +1,23 @@
+#!/usr/bin/env -S terlc run
+import std.core.Result.Ok.
+import std.data.Json.
+import std.io.Console.println.
+import std.system.Process.
+
+check(): Bool ->
+    let cli = Process.command("../../bin/turlo").with_working_directory("examples/tasks").with_timeout_ms(180_000);
+    when {
+        Ok(invalid) <- cli.with_arguments(["schedule", "run", "extra"]).run();
+        2 <- invalid.status;
+        Ok(output) <- cli.with_arguments(["schedule", "list"]).run();
+        0 <- output.status;
+        Ok(document) <- Json.parse(output.stdout);
+        Ok(2) <- document.length();
+        Ok(hourly) <- document.at(0);
+        Ok(daily) <- document.at(1)
+    } else { _ -> false };
+    hourly.to_string() == Json.encode({minutes: 60, name: "review-pending"}).to_string()
+        and daily.to_string() == Json.encode({minutes: 1440, name: "daily-summary"}).to_string().
+
+assert(check());
+println("Scheduler CLI validation and offline schedule listing passed").

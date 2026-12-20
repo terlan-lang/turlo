@@ -1,0 +1,69 @@
+/** Keep JSON error codes, HTTP status and fixed response headers consistent with OpenAPI. */
+module turlo.http.Problems.
+
+import std.collections.List.
+import std.core.Int.
+import std.data.Json.
+import std.http.Response.
+import turlo.http.OpenApi.
+
+/** A header whose name and value are fixed for every instance of a problem, such as a bearer
+ * challenge.
+ */
+pub struct FixedHeader {
+    name: String,
+    value: String,
+}.
+
+/** A JSON failure contract. The status sets the HTTP code, the description explains it in
+ * OpenAPI and the code is the machine-readable error value.
+ */
+pub struct JsonProblem {
+    status: Int,
+    description: String,
+    code: String,
+    headers: List[FixedHeader],
+}.
+
+/** Attach the declared headers in list order and return the updated response. */
+with_headers(response: Response, headers: List[FixedHeader]): Response ->
+    case headers {
+        [] -> response;
+        [header | rest] -> with_headers(response.with_header(header.name, header.value), rest)
+    }.
+
+/** Return a JSON error containing the problem code, with the declared status and fixed
+ * headers.
+ */
+pub (problem: JsonProblem) respond(): Response ->
+    with_headers(Response().with_status(problem.status).json({error: problem.code}), problem.headers).
+
+/** Render only the declared public code as plain text while preserving fixed headers. */
+pub (problem: JsonProblem) text_response(): Response ->
+    with_headers(Response.text(problem.code, problem.status), problem.headers).
+
+/** Describe each fixed header as a string constrained to its single declared value. */
+header_schemas(schemas: Json, headers: List[FixedHeader]): Json ->
+    case headers {
+        [] -> schemas;
+        [header | rest] ->
+            header_schemas(schemas.put(header.name, {schema: OpenApi.string_enum([header.value])}), rest)
+    }.
+
+/** Build the OpenAPI response body and headers. By default the schema accepts only
+ * this problem's code. Supply additional codes for errors that share its status and envelope.
+ */
+pub (problem: JsonProblem) description_for(additional_codes: List[String] = []): Json ->
+    let codes = [problem.code | additional_codes];
+    let schema = OpenApi.object_schema(Json.encode({error: OpenApi.string_enum(codes)}), ["error"]);
+    let body = OpenApi.response(problem.description, schema);
+    case problem.headers {
+        [] -> body;
+        _ -> body.put("headers", header_schemas(Json.object(), problem.headers))
+    }.
+
+/** Return the response map with this status added or replaced. The new entry describes
+ * only this problem unless additional codes are supplied. It does not merge prior codes.
+ */
+pub (problem: JsonProblem) document(responses: Json, additional_codes: List[String] = []): Json ->
+    responses.put(problem.status.to_string(), problem.description_for(additional_codes)).

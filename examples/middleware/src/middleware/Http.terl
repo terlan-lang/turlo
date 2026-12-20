@@ -1,0 +1,262 @@
+module middleware.Http.
+
+import std.core.Option.{None, Some}.
+import std.core.Option.
+import std.core.Result.{Err, Ok}.
+import std.collections.Map.
+import std.data.Json.
+import std.http.{Request, Response, Router, Sse, WebSocket}.
+import std.http.Sse.Event.
+import std.http.Router.{Continue, Respond, MiddlewareResult}.
+import std.vm.Process.
+import std.vm.Message.
+import std.vm.Process.{Process, ActorMessage}.
+import turlo.runtime.Work.
+import turlo.foundation.Services.
+import turlo.foundation.Services.{Job, Expired}.
+import std.service.Context.
+import middleware.BrowserRoutes.
+import middleware.Updates.ProjectChannels.
+import turlo.foundation.Extensions.Packages.
+import turlo.routing.RouterFilters.Filters.
+import middleware.Configuration.
+import middleware.Submissions.
+import middleware.Channels.{Feed, Socket}.
+import middleware.Configuration.Settings.
+import middleware.Greetings.{GreetingSource, PrefixGreeting}.
+import turlo.routing.RouterFilters.RouterFilters.
+import turlo.observability.Tracing.
+import turlo.routing.Middleware.{RequestFilter, ResponseFilter}.
+import turlo.routing.Routes.{Route, RouteSet, Get, Post, Put, Patch, Delete, Head, Options}.
+
+pub struct RequiredHeader { name: String, value: String, status: Int }.
+pub struct ResponseLabel { value: String }.
+pub struct Application { settings: Settings }.
+pub type ContextInspection.
+
+/** Admission filters can inspect the same owned identity as ordinary handlers. */
+impl RequestFilter for ContextInspection {
+    (filter: ContextInspection) inspect(request: Request): MiddlewareResult ->
+        Respond(context_response(request)).
+}.
+
+no_events(): Option[Event] -> None.
+
+/** The service is explicit and statically checked; request context holds identity only. */
+pub (application: Application) greet(request: Request, source: GreetingSource): Response ->
+    case application.settings.name {
+        Err(_) -> Response().json({error: "configuration_unavailable"}).with_status(503);
+        Ok(name) -> case request.param("name") {
+            None -> Response().json({error: "missing_name"}).with_status(400);
+            Some(person) -> Response().json({application: name, message: source.greet(person)})
+        }
+    }.
+
+describe_greeting(): Json -> Json.encode({responses: {"200": {description: "Application greeting"}, "503": {description: "Invalid application configuration"}}}).
+
+pub (application: Application) routes(source: GreetingSource): RouteSet ->
+    route_set().add(Route(Get, "/greet/:name", (request: Request) -> application.greet(request, source), describe_greeting).named("greet")).
+
+pub impl RequestFilter for RequiredHeader {
+    (filter: RequiredHeader) inspect(request: Request): MiddlewareResult ->
+        if {
+            request.header(filter.name) == Some(filter.value) -> Continue;
+            _ -> Respond(Response().json({error: filter.name}).with_status(filter.status))
+        }.
+}.
+
+pub impl ResponseFilter for ResponseLabel {
+    (filter: ResponseLabel) transform(request: Request, response: Response): Response ->
+        response.with_header("X-Filter-Order", filter.value).
+}.
+
+accepted(request: Request): Response -> Response().json({accepted: true}).
+
+struct Calculation { reply: Process[Int], delay: Int, job: Job[Int] }.
+
+/** A request child shares the trace but has a different actor ID than the sender. */
+linked(job: Job[Int]): Bool ->
+    case job.origin {
+        None -> Tracing.current() == None;
+        Some(sender) -> when { Some(child) <- Tracing.current(); Some(actor) <- sender.actor_id; Some(receiver) <- child.actor_id }
+            else { _ -> false };
+            actor != receiver and sender.trace_id == child.trace_id and sender.request_id == child.request_id
+                and sender.parent_span_id == child.parent_span_id
+    }.
+
+/** Request-owned mailbox. Check the original deadline and sender after the wait. */
+pub spawn_811(): Unit ->
+    let task = Message.unwrap[Calculation](Process.receive[Calculation]());
+    _ <- Process.sleep(Process.timer(task.delay));
+    let answer = case task.job.take() {
+        Err(Expired) -> 0;
+        Ok(value) -> case Context.current() {
+            Some(request) -> if {
+                request.deadline == Some(task.job.budget.deadline()) and linked(task.job) -> value * 2;
+                _ -> -1
+            };
+            None -> -1
+        }
+    };
+    Process.send[Int](task.reply, Message.wrap[Int](answer)).
+
+calculate(request: Request): Response ->
+    let mode = request.param("mode");
+    let timeout = if { mode == Some("short") -> 20; _ -> 60_000 };
+    let delay = if { mode == Some("slow") -> 2000; mode == Some("short") -> 70; _ -> 1 };
+    when {
+        Ok(budget) <- Work.within_ms(timeout);
+        Ok(job) <- Services.job(21, budget)
+    } else { _ -> Response().with_status(504).json({error: "expired"}) };
+    let worker = Process.entry[Calculation](811).spawn();
+    let task = Calculation(reply = Process.current[Int](), delay = delay, job = job);
+    _ <- Process.send[Calculation](worker, Message.wrap[Calculation](task));
+    let answer = Message.unwrap[Int](Process.receive[Int]());
+    if {
+        mode == Some("sampled") and job.origin == None -> Response().with_status(500).json({error: "missing_origin"});
+        mode == Some("unsampled") and job.origin != None -> Response().with_status(500).json({error: "unexpected_origin"});
+        answer == 0 -> Response().with_status(504).json({error: "expired"});
+        answer < 0 -> Response().with_status(500).json({error: "lost_deadline"});
+        _ -> Response().json({answer: answer})
+    }.
+
+slow_response(request: Request): Response ->
+    Process.sleep(Process.timer(2000));
+    Response().json({late: true}).
+
+describe_slow(): Json -> Json.encode({responses: {
+    "200": {description: "Delayed response"}, "504": {description: "Request deadline exceeded"},
+}}).
+
+sum(remaining: Int, total: Int): Int -> if {
+    remaining == 0 -> total;
+    _ -> sum(remaining - 1, total + remaining)
+}.
+
+compute_response(_request: Request): Response ->
+    let total = sum(1000000000, 0);
+    Response().json({total: total}).
+
+describe_compute(): Json -> Json.encode({responses: {
+    "200": {description: "Native computation result"}, "504": {description: "Request deadline exceeded"},
+}}).
+
+method_response(request: Request): Response ->
+    capture_response(request, "item").
+
+capture_response(request: Request, name: String): Response ->
+    let item = case request.param(name) { Some(value) -> Json.encode(value); None -> Json.null() };
+    Response().json({method: request.method(), item: item})
+        .with_header("X-Method", request.method()).
+
+describe_method(): Json -> Json.encode({responses: {"200": {description: "Method and decoded parameter"}}}).
+
+context_response(request: Request): Response ->
+    case request.context() {
+        None -> Response().json({error: "missing_context"}).with_status(503);
+        Some(context) ->
+            let ambient_before = Context.current();
+            let ambient_matches = case ambient_before {
+                Some(value) -> value.request_id == context.request_id and value.route_id == context.route_id
+                    and value.trace == context.trace and value.deadline == context.deadline;
+                None -> false
+            };
+            let ambient_actor = case ambient_before {
+                Some(value) -> case value.actor_id { Some(id) -> id; None -> "" };
+                None -> ""
+            };
+            let remaining_before = case context.deadline { Some(deadline) -> deadline.remaining_ns(); None -> -1 };
+            let _elapsed = Process.sleep(Process.timer(1));
+            let ambient_preserved = case Context.current() {
+                Some(value) -> value.request_id == context.request_id and value.actor_id == Some(ambient_actor);
+                None -> false
+            };
+            let resumed_id = case request.context() { Some(value) -> value.request_id; None -> "" };
+            let remaining_after = case context.deadline { Some(deadline) -> deadline.remaining_ns(); None -> -1 };
+            let deadline_preserved = case request.context() { Some(value) -> value.deadline == context.deadline; None -> false };
+            let trace = case context.trace {
+                None -> Json.null();
+                Some(value) -> Json.encode({trace_id: value.trace_id, parent_span_id: value.parent_span_id, sampled: value.sampled})
+            };
+            Response().json({request_id: context.request_id, route: context.route_id,
+                handler: context.handler_id, release: context.release_id, trace: trace,
+                source_file: context.source.file, source_line: context.source.line,
+                remaining_before_ns: remaining_before, remaining_after_ns: remaining_after,
+                deadline_preserved: deadline_preserved,
+                ambient_matches: ambient_matches, ambient_preserved: ambient_preserved, actor: ambient_actor,
+                preserved: resumed_id == context.request_id})
+                .with_header("X-Request-Id", context.request_id)
+    }.
+
+pub route_set(): RouteSet ->
+    RouteSet().group("/verbs", RouteSet()
+        .add(Route(Get, "/", method_response, describe_method).named("verbs.get"))
+        .add(Route(Post, "/", method_response, describe_method))
+        .add(Route(Put, "/", method_response, describe_method))
+        .add(Route(Patch, "/", method_response, describe_method))
+        .add(Route(Delete, "/", method_response, describe_method))
+        .add(Route(Head, "/", method_response, describe_method))
+        .add(Route(Options, "/", method_response, describe_method))
+        .add(Route(Get, "/items/:item", method_response, describe_method).named("verbs.item"))
+        .add(Route(Get, "/files/*", (request: Request) -> capture_response(request, "*"), describe_method).named("verbs.files"))
+        .add(Route(Get, "/reports/:file.tar.gz", (request: Request) -> capture_response(request, "file"), describe_method).named("verbs.report"))
+        .add(Route(Get, "/context", context_response, describe_method).named("verbs.context"))
+        .add(Route(Get, "/slow", slow_response, describe_slow).named("verbs.slow"))
+        .add(Route(Get, "/compute", compute_response, describe_compute).named("verbs.compute"))
+        .add(Route(Post, "/submissions", Submissions.preview, Submissions.describe).named("verbs.submissions"))
+    ).
+
+pub (application: Application) router(source: GreetingSource): Router ->
+    application.router(source, "").
+
+/** Resolve project channels alongside the application's HTTP routes. */
+pub (application: Application) router(source: GreetingSource, digest: String): Router ->
+    project_router(application.routes(source), ProjectChannels(digest = digest)).
+
+/** Keep the extension plan independent of the selected greeting implementation. */
+project_router(declared: RouteSet, provider: ProjectChannels): Router ->
+    let env = Map[String, String]();
+    let filters = Filters().response_filter(ResponseLabel(value = "outer"));
+    let services = Packages().service[ProjectChannels](provider);
+    when {
+        Ok(plan) <- services.bootstrap(env, declared);
+        Ok(app) <- plan.middleware(filters).boot(env)
+    } else { _ -> Router() };
+    app.router()
+        .get("/public", accepted)
+        .get("/calculate/:mode", calculate)
+        .group("/live", (router) -> router
+            .sse_with("/feed/:topic", Feed(label = "updates"))
+            .websocket_with("/socket/:topic", Socket(label = "messages")))
+        .group("/channel", (router) -> router.filter(ContextInspection)
+            .sse("/events", Sse.endpoint().producer(no_events))
+            .websocket("/socket", WebSocket.endpoint()))
+        .group("/guarded", (router) ->
+            router
+                .filter(RequiredHeader(name = "X-First", value = "first", status = 401))
+                .filter(RequiredHeader(name = "X-Second", value = "second", status = 403))
+                .response_filter(ResponseLabel(value = "inner"))
+                .get("/", accepted)
+        ).
+
+/** Pure discovery and runtime startup use the same composition boundary. */
+pub router(): Router ->
+    let application = Application(settings = Configuration.defaults());
+    BrowserRoutes.routes(application.router(PrefixGreeting(prefix = "Hello")), "").
+
+pub configure_router(environment: Map[String, String]): Router ->
+    let application = Application(settings = Configuration.from_environment(environment));
+    let token = case environment.get("TURLO_UPDATES_TOKEN_SHA256") {
+        Some(value) -> value;
+        None -> ""
+    };
+    let base = application.router(PrefixGreeting(prefix = "Hello"), token);
+    let routes = case environment.get("TURLO_BROWSER_TOKEN_SHA256") {
+        Some(digest) -> BrowserRoutes.routes(base, digest);
+        None -> BrowserRoutes.routes(base, "")
+    };
+    case environment.get("TURLO_OVERLOAD") {
+        Some("reject") -> routes.overload(Atom["reject"], 1);
+        Some("queue") -> routes.overload(Atom["queue"], 1);
+        _ -> routes
+    }.

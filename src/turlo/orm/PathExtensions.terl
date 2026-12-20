@@ -1,0 +1,88 @@
+/** Reuse loaded relationship nodes and resolve new branches in batches. */
+module turlo.orm.PathExtensions.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import turlo.orm.Eager.{Context, RelationshipPath, Node, pair_nodes}.
+import turlo.orm.Pagination.InvalidPageResult.
+import turlo.orm.Records.map_present.
+import turlo.orm.PostgresRelationships.{RelationshipBatch, regroup}.
+
+/** One ordered transformation of an already loaded batch. A step can
+ * traverse stored nodes or resolve a new relationship at the leaves. */
+pub struct PathExtension[S, A, B] {
+    #apply: (Context[S], List[A]) -> Result[List[B], Error],
+}.
+
+/** Convert a typed relationship or a stored layer into a batch operation. */
+pub trait PathStep[Provider, S, A, B] {
+    /** Prepare the extension without reading storage. */
+    (step: Provider) extension(): PathExtension[S, A, B].
+    /** Apply one operation across the members of already loaded child groups. */
+    (step: Provider) per_group(): PathExtension[S, List[A], List[B]].
+}.
+
+/** The first unresolved step loads a new branch for the present leaves. */
+pub impl PathStep[S, A, Node[A, B]] for RelationshipPath[S, A, B] {
+    /** Resolve all leaves together on the original connection. */
+    (step: RelationshipPath[S, A, B]) extension(): PathExtension[S, A, Node[A, B]] ->
+        PathExtension { #apply: (context: Context[S], rows: List[A]) -> step.load_nodes(context, rows) }.
+
+    /** Load new relationships in one batch across all child groups. */
+    (step: RelationshipPath[S, A, B]) per_group(): PathExtension[S, List[A], List[Node[A, B]]] ->
+        step.extension().per_group().
+}.
+
+/** A prepared extension can be nested under any compatible stored layer. */
+pub impl PathStep[S, A, B] for PathExtension[S, A, B] {
+    /** Preserve the existing transformation. */
+    (step: PathExtension[S, A, B]) extension(): PathExtension[S, A, B] -> step.
+
+    /** Preserve empty groups and order when extending nested nodes. */
+    (step: PathExtension[S, A, B]) per_group(): PathExtension[S, List[A], List[B]] ->
+        PathExtension { #apply: (context: Context[S], groups: List[List[A]]) ->
+            resume_groups[S, A, B](step, context, groups) }.
+}.
+
+/** Bind the types before the generated mapper supplies the concrete batch. */
+pub (step: PathExtension[S, A, B]) runner(): (Context[S], List[A]) -> Result[List[B], Error] ->
+    (context: Context[S], rows: List[A]) -> apply_batch[S, A, B](step, context, rows).
+
+/** Apply the extension in order, skipping empty input and checking that
+ * every input position has exactly one result. */
+apply_batch[S, A, B](step: PathExtension[S, A, B], context: Context[S], rows: List[A]): Result[List[B], Error] ->
+    when { false <- rows.is_empty() } else { _ -> Ok([]) };
+    let run = step.#apply;
+    when { Ok(items) <- run(context, rows) } else { Err(reason) -> Err(reason) };
+    when { true <- items.length() == rows.length() }
+    else { _ -> Err(Error(InvalidPageResult, "Inconsistent path extension batch")) };
+    Ok(items).
+
+/** Restore populated slots after applying the next operation. */
+extend_present[S, A, B](step: PathExtension[S, A, B], context: Context[S], rows: List[A]): Result[List[Option[B]], Error] ->
+    when { Ok(items) <- apply_batch[S, A, B](step, context, rows) } else { Err(reason) -> Err(reason) };
+    Ok([Some(item) | item <- items]).
+
+/** Retain parent snapshots while omitting out-of-scope targets. */
+resume_nodes[S, R, A, B](step: PathExtension[S, A, B], scope: (R) -> S,
+    context: Context[S], rows: List[Node[R, A]]): Result[List[Node[R, B]], Error] ->
+    let values = [if { scope(item.record) == context.scope -> item.related; _ -> None } | item <- rows];
+    when { Ok(items) <- map_present[A, Option[B]](values,
+        (batch: List[A]) -> extend_present[S, A, B](step, context, batch), None) }
+    else { Err(reason) -> Err(reason) };
+    pair_nodes[R, B]([item.record | item <- rows], items).
+
+/** Generated adapter for an existing node. A missing target remains absent,
+ * including a target excluded by a filter in the original query. */
+pub (step: PathExtension[S, A, B]) under[R](scope: (R) -> S): PathExtension[S, Node[R, A], Node[R, B]] ->
+    PathExtension { #apply: (context: Context[S], rows: List[Node[R, A]]) ->
+        resume_nodes[S, R, A, B](step, scope, context, rows) }.
+
+/** Flatten child groups for one batched operation and restore their boundaries. */
+resume_groups[S, A, B](step: PathExtension[S, A, B], context: Context[S], groups: List[List[A]]): Result[List[List[B]], Error] ->
+    let batch = RelationshipBatch[A](groups);
+    when { Ok(items) <- apply_batch[S, A, B](step, context, batch.items) } else { Err(reason) -> Err(reason) };
+    regroup[B](batch.sizes, items).
+

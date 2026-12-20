@@ -1,0 +1,46 @@
+#!/usr/bin/env -S terlc run
+/** Discovery commands use the normal application registry and duplicate checks. */
+import turlo.foundation.Application.Bootstrap.
+import std.collections.{List, Map}.
+import std.core.{Error, Int, Result}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import std.io.Console.println.
+import turlo.foundation.Application.
+import turlo.foundation.Application.InvalidCommand.
+import turlo.console.Commands.Signature.
+import turlo.console.Discovery.
+import turlo.routing.Routes.{Get, Route, RouteSet}.
+
+configure(_environment: Map[String, String]): Result[String, Error] -> Ok("test").
+provide(name: String): Result[String, Error] -> Ok(name).
+handler(_request: Request): Response -> Response.text("ok").
+description(): Json -> Json.object().
+routes(_name: String): RouteSet -> RouteSet().add(Route(Get, "/status", handler, description).named("status")).
+document(name: String): Json -> Json.encode({title: name}).
+other(_name: String, _args: List[String]): Result[Int, Error] -> Ok(21).
+
+run(): Bool ->
+    let plan = Bootstrap(configure, provide, routes).command("other", other);
+    let registry = Discovery.register(plan, routes, document);
+    let environment = Map[String, String]();
+    let signature = Signature("Output").flag("json");
+    when {
+        Ok(plain) <- signature.parse([]);
+        Ok(json) <- signature.parse(["--json"]);
+        Ok(app) <- registry.boot(environment);
+        Err(duplicate) <- registry.command("route:list", other).boot(environment)
+    } else { _ -> false };
+    assert(plain.output("ok", {count: 2}) == "ok");
+    assert(json.output("ok", {count: 2}) == "{\"count\":2}");
+    assert(duplicate == Error(InvalidCommand, "Duplicate command route:list"));
+    assert(app.command_names() == ["other", "route:list", "openapi:export"]);
+    assert(app.dispatch("other") == Ok(21));
+    assert(app.dispatch("route:list") == Ok(0));
+    assert(app.dispatch("route:list", ["--json"]) == Ok(0));
+    assert(app.dispatch("openapi:export", ["--bad"]) == Ok(2));
+    app.dispatch("openapi:export") == Ok(0).
+
+assert(run());
+println("Discovery registration, conflicts and output passed").

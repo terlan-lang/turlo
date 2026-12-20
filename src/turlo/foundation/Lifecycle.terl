@@ -1,0 +1,77 @@
+/** Ordered package callbacks for one application boot. Each callback receives
+ * only the settings declared by its package. */
+module turlo.foundation.Lifecycle.
+
+import std.collections.{List, Map}.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+
+/** Validate settings after application configuration and before provisioning.
+ * Do not acquire resources here. A rejection prevents startup. */
+pub type Configured.
+/** Run after services and routes exist, before handing off the app. HTTP
+ * router construction permits only finite local computation without I/O. */
+pub type Ready.
+/** Release plugin resources before application shutdown, including partial
+ * startup. During failed HTTP startup the router's no-I/O rule still applies. */
+pub type Stopping.
+/** The application phases available to package declarations. */
+pub type Stage = Configured | Ready | Stopping.
+/** A stage callback bound to a package by the registry. */
+pub type Hook = {stage: Stage, invoke: (Map[String, String]) -> Result[Unit, Error]}.
+/** One installed package with its resolved settings and ordered callbacks. */
+pub type Participant = {settings: Map[String, String], hooks: List[Hook]}.
+
+/** Startup callbacks run in declaration order and stop at the first rejection. */
+enter(item: Participant, hooks: List[Hook], stage: Stage): Result[Unit, Error] ->
+    when { [hook | rest] <- hooks } else { _ -> Ok(Unit) };
+    when { true <- hook.stage == stage } else { _ -> enter(item, rest, stage) };
+    let invoke = hook.invoke;
+    when { Ok(_) <- invoke(item.settings) } else { Err(reason) -> Err(reason) };
+    enter(item, rest, stage).
+
+/** Check every plugin before the application creates services. */
+pub configured(items: List[Participant]): Result[Unit, Error] ->
+    when { [item | rest] <- items } else { _ -> Ok(Unit) };
+    when { Ok(_) <- enter(item, item.hooks, Configured) } else { Err(reason) -> Err(reason) };
+    configured(rest).
+
+/** Collect shutdown hooks in reverse declaration order. */
+reverse(hooks: List[Hook], result: List[Hook]): List[Hook] ->
+    case hooks {
+        [] -> result;
+        [hook | rest] -> if {
+            hook.stage == Stopping -> reverse(rest, [hook | result]);
+            _ -> reverse(rest, result)
+        }
+    }.
+
+/** Attempt every cleanup and keep the first failure. */
+leave(item: Participant, hooks: List[Hook], failure: Option[Error]): Option[Error] ->
+    when { [hook | rest] <- hooks } else { _ -> failure };
+    let invoke = hook.invoke;
+    case invoke(item.settings) {
+        Ok(_) -> leave(item, rest, failure);
+        Err(reason) -> case failure {
+            None -> leave(item, rest, Some(reason));
+            Some(_) -> leave(item, rest, failure)
+        }
+    }.
+
+/** Stop all participants in the shutdown order returned by start. */
+pub stop(items: List[Participant], failure: Option[Error] = None): Option[Error] ->
+    when { [item | rest] <- items } else { _ -> failure };
+    let next = leave(item, reverse(item.hooks, []), failure);
+    stop(rest, next).
+
+/** Start packages in registration order. A failure unwinds the rejecting
+ * package and all earlier ones. The original error takes precedence. */
+pub start(items: List[Participant], active: List[Participant] = []): Result[List[Participant], Error] ->
+    when { [item | rest] <- items } else { _ -> Ok(active) };
+    let entered = [item | active];
+    case enter(item, item.hooks, Ready) {
+        Ok(_) -> start(rest, entered);
+        Err(reason) -> let _closed = stop(entered, Some(reason));
+            Err(reason)
+    }.

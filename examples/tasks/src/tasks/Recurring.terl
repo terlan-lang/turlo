@@ -1,0 +1,36 @@
+module tasks.Recurring.
+
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import turlo.scheduling.Scheduling.{AlreadyDispatched, Dispatch, Dispatched, Occurrence, Schedule, ScheduleError, ScheduledTask}.
+
+pub schedule(): Result[Schedule, ScheduleError] ->
+    when { Ok(hourly) <- Schedule().every_minutes("review-pending", 60) }
+    else { Err(reason) -> Err(reason) };
+    hourly.every_minutes("daily-summary", 1440).
+
+pub struct TaskDispatch { pool: Pool }.
+type UnknownSchedule.
+
+pub impl ScheduledTask for TaskDispatch {
+    (provider: TaskDispatch) dispatch(item: Occurrence): Result[Dispatch, Error] ->
+        case item.name {
+            "review-pending" -> enqueue(provider.pool, item, "Review pending tasks");
+            "daily-summary" -> enqueue(provider.pool, item, "Prepare daily summary");
+            _ -> Err(Error(UnknownSchedule, "Unknown task schedule"))
+        }.
+}.
+
+/** A competing scheduler can only create a task if it wins the occurrence key. */
+enqueue(pool: Pool, item: Occurrence, title: String): Result[Dispatch, Error] ->
+    let sql = "WITH due AS (INSERT INTO task_schedule_runs (name, minute) VALUES ($1, $2) "
+        + "ON CONFLICT (name, minute) DO NOTHING RETURNING name), "
+        + "created AS (INSERT INTO tasks (project, title) SELECT 'operations', $3 FROM due RETURNING id) "
+        + "INSERT INTO task_outbox (task_id, kind) SELECT id, 'task.created' FROM created";
+    case pool.execute(sql, [Json.encode(item.name), Json.int(item.minute), Json.encode(title)]) {
+        Ok(0) -> Ok(AlreadyDispatched);
+        Ok(_) -> Ok(Dispatched);
+        Err(reason) -> Err(reason)
+    }.

@@ -1,0 +1,135 @@
+#!/usr/bin/env -S terlc run
+/** Drive a generated application's notification consumer against isolated PostgreSQL. */
+import orders.Database.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Pool, Connection, execute, query_one}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.queue.{PostgresJobs, Queue}.
+import turlo.runtime.Work.
+import turlo.queue.PostgresJobs.Released.
+import turlo.queue.Queue.{Idle, Processed, Quarantined}.
+import turlo.runtime.Work.Budget.
+import turlo_notifications.Delivery.
+import turlo_notifications.Delivery.{Channels, Submission}.
+import turlo_notifications.Notifications.Notice.
+
+struct Providers { independent: Pool }.
+type LostReply.
+
+impl Channels for Providers {
+    (providers: Providers) allows(connection: Connection, item: Submission): Result[Bool, Error] ->
+        let note = item.notice;
+        let sql = "SELECT enabled FROM subscriptions WHERE recipient=$1 AND topic=$2 AND channel=$3";
+        case query_one(connection, sql, [Json.encode(note.recipient), Json.encode(note.topic), Json.encode(item.channel)]) {
+            Ok(Some(row)) -> row.bool("enabled");
+            Ok(None) -> Ok(false);
+            Err(reason) -> Err(reason)
+        }.
+
+    (providers: Providers) deliver(connection: Connection, item: Submission, budget: Budget): Result[Unit, Error] ->
+        let note = item.notice;
+        when { true <- budget.active() and note.title == "Update" and note.body == "Ready" }
+        else { _ -> Err(Error(LostReply, "Invalid submission")) };
+        let params = [Json.encode(item.key)];
+        if {
+            item.channel == "inbox" ->
+                when { Ok(_) <- execute(connection, "INSERT INTO inbox VALUES ($1)", params) }
+                else { Err(reason) -> Err(reason) };
+                Ok(Unit);
+            item.channel == "mail" ->
+                let sql = "INSERT INTO provider VALUES ($1,1) ON CONFLICT (token) DO UPDATE SET calls=provider.calls+1 RETURNING calls";
+                when { Ok(Some(row)) <- query_one(providers.independent, sql, params); Ok(calls) <- row.int("calls") }
+                else { _ -> Err(Error(LostReply, "Unavailable")) };
+                if { calls == 1 -> Err(Error(LostReply, "Accepted but reply lost")); _ -> Ok(Unit) };
+            _ -> Err(Error(LostReply, "Unknown channel"))
+        }.
+}.
+
+notice(recipient: String, event: String): Notice ->
+    Notice(recipient = recipient, topic = "projects", event_id = event, title = "Update", body = "Ready").
+
+setup(pool: Pool): Bool ->
+    when {
+        Ok(_) <- execute(pool, "CREATE TABLE subscriptions(recipient text,topic text,channel text,enabled boolean)", []);
+        Ok(_) <- execute(pool, "INSERT INTO subscriptions VALUES ('ada','projects','mail',true),('ada','projects','inbox',true),('ben','projects','mail',false)", []);
+        Ok(_) <- execute(pool, "CREATE TABLE provider(token text PRIMARY KEY,calls integer)", []);
+        Ok(_) <- execute(pool, "CREATE TABLE inbox(token text PRIMARY KEY)", [])
+    } else { _ -> false };
+    true.
+
+verify(pool: Pool, note: Notice): Bool ->
+    let sql = "SELECT (SELECT count(*) FROM provider) AS messages,(SELECT calls FROM provider WHERE token=$1) AS calls,"
+        + "(SELECT count(*) FROM inbox WHERE token=$2) AS local_count,"
+        + "(SELECT calls FROM provider WHERE token=$3) AS revoked_calls,"
+        + "(SELECT accepted FROM turlo_notification_receipts WHERE delivery_key=$3) AS revoked,"
+        + "(SELECT accepted FROM turlo_notification_receipts WHERE delivery_key=$4) AS opted_out,"
+        + "(SELECT count(*) FROM turlo_notification_receipts WHERE accepted) AS sent,"
+        + "(SELECT count(*) FROM turlo_notification_receipts WHERE NOT accepted) AS suppressed";
+    when {
+        Ok(Some(row)) <- query_one(pool, sql, [Json.encode(note.delivery_key("mail")), Json.encode(note.delivery_key("inbox")),
+            Json.encode(notice("ada", "43").delivery_key("mail")), Json.encode(notice("ben", "42").delivery_key("mail"))]);
+        Ok(2) <- row.int("messages");
+        Ok(2) <- row.int("calls");
+        Ok(1) <- row.int("local_count");
+        Ok(1) <- row.int("revoked_calls");
+        Ok(false) <- row.bool("revoked");
+        Ok(false) <- row.bool("opted_out");
+        Ok(2) <- row.int("sent");
+        Ok(2) <- row.int("suppressed")
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- Database.connect_default(url);
+        Ok(external) <- Database.connect_default(url);
+        true <- setup(pool);
+        Ok(jobs) <- PostgresJobs.named(pool, "alerts");
+        Ok(worker) <- Queue.worker(1, 0);
+        Ok(policy) <- Queue.retry_policy(2, 0);
+        Ok(budget) <- Work.within_ms(30000)
+    } else { _ -> false };
+    let source = jobs.consumer(Delivery.handler(Providers(independent = external)), policy);
+    let note = notice("ada", "42");
+    when {
+        Err(_) <- note.queue(jobs, ["mail", " "]);
+        Err(_) <- note.queue(jobs, ["mail"], -1);
+        Ok(Idle) <- worker.once(source, budget);
+        Ok(id) <- note.queue(jobs, ["mail", "inbox"]);
+        Err(Error {code: Released, message: _}) <- worker.once(source, budget);
+        Ok(Processed) <- worker.once(source, budget);
+        Ok(Some(_)) <- query_one(pool, "SELECT token FROM inbox WHERE token=$1", [Json.encode(note.delivery_key("inbox"))]);
+        Ok(Processed) <- worker.once(source, budget);
+        Ok(Some(group)) <- jobs.progress(id);
+        true <- group.total == 2 and group.pending == 0;
+        Ok(_) <- note.queue(jobs, ["mail", "inbox"]);
+        Ok(Processed) <- worker.once(source, budget);
+        Ok(Processed) <- worker.once(source, budget)
+    } else { _ -> false };
+    _ <- println("Independent channels, lost provider acknowledgement and duplicate batches passed");
+    when {
+        Ok(_) <- notice("ben", "42").queue(jobs, ["mail"]);
+        Ok(Processed) <- worker.once(source, budget);
+        Ok(_) <- notice("ada", "43").queue(jobs, ["mail"]);
+        Err(Error {code: Released, message: _}) <- worker.once(source, budget);
+        Ok(1) <- execute(pool, "UPDATE subscriptions SET enabled=false WHERE recipient='ada' AND channel='mail'", []);
+        Ok(Processed) <- worker.once(source, budget);
+        Ok(_) <- execute(pool, "UPDATE subscriptions SET enabled=true", []);
+        Ok(_) <- notice("ada", "43").queue(jobs, ["mail"]);
+        Ok(Processed) <- worker.once(source, budget);
+        Ok(bad) <- jobs.destination("turlo.notification", 2, 0);
+        Ok(_) <- bad.dispatch({channel: "mail"});
+        Err(Error {code: Released, message: _}) <- worker.once(source, budget);
+        Ok(Quarantined) <- worker.once(source, budget);
+        Ok(Idle) <- worker.once(source, budget)
+    } else { _ -> false };
+    verify(pool, note).
+
+assert(run());
+println("Per-recipient suppression, opt-out before retry and terminal receipt checks passed").

@@ -1,0 +1,445 @@
+#!/usr/bin/env -S terlc run
+/** Check scoped many-to-many links in PostgreSQL. */
+import inventory.{Stock, Warehouse, Product, Tag, Tagging}.
+import inventory.Tag.NewTag.
+import inventory.Tagging.{TaggingToItem, TaggingToLocation, TaggingToTag, ItemSubjectKey, LocationSubjectKey, ItemSubject, LocationSubject}.
+import inventory.Stock.{StockPivot, StockToWarehouse, StockToProduct}.
+import inventory.Stock.StockSet.
+import inventory.Tagging.TaggingSet.
+import turlo.orm.Records.MissingRecord.
+import inventory.Warehouse.{NewWarehouse, WarehouseRecord}.
+import inventory.Product.NewProduct.
+import turlo.database.PostgresSessions.{Session, PooledSession, TransactionSession, Created}.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.time.Clock.
+import std.vm.{Message, Process}.
+import std.vm.Process.Process.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Connection, Pool, transaction, batch_execute, query_one}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Write a single line per completed statement with its placeholder count. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** The trace contains one line for each SQL statement plus a trailing newline. */
+reads(path: String, expected: Int): Bool ->
+    when { Ok(sql) <- File.read_text(path) } else { _ -> false };
+    sql.split("\n").length() == expected + 1.
+
+/** Verify set changes, scope isolation, rollback and bounded reads in both directions. */
+verify(pool: Pool, trace: String): Bool ->
+    let links = Stock.bind(pool, "path-a");
+    let other = Stock.bind(pool, "path-b");
+    let observed = links.observing(QueryEvents().listen(Capture(path = trace)));
+    let one = {project: "path-a", code: "one"};
+    let two = {project: "path-a", code: "two"};
+    let foreign = {project: "path-b", code: "one"};
+    let main = {tenant: "path-a", depot: "main"};
+    let west = {tenant: "path-a", depot: "west"};
+    let south = {tenant: "path-b", depot: "main"};
+    let missing = {tenant: "path-a", depot: "missing"};
+    when {
+        Err(_) <- observed.sync(one, [main, south]);
+        Err(_) <- observed.attach(foreign, [west]);
+        Ok([]) <- observed.warehouse_for_product([]);
+        false <- File.exists(trace);
+        Ok(initial) <- observed.attach(one, [west, main, main]);
+        true <- initial.attached == [main, west] and initial.detached == [] and reads(trace, 1);
+        Ok(again) <- links.attach(one, [main]);
+        true <- again.attached == [];
+        Ok(_) <- other.attach(foreign, [south]);
+        Ok([items, [], repeated, []]) <- observed.warehouse_for_product([one, two, one, foreign]);
+        true <- items.length() == 2 and items == repeated and reads(trace, 3);
+        Ok([[only]]) <- links.warehouse_for_product([one], [Warehouse.by_label("Annex")]);
+        true <- only.key == west;
+        Ok(_) <- links.attach(two, [main]);
+        Ok([[a, b], [], [c]]) <- observed.product_for_warehouse([main, south, west]);
+        true <- a.key == one and b.key == two and c.key == one and reads(trace, 5);
+        Ok(removed) <- links.detach(one, [main, main]);
+        true <- removed.detached == [main] and removed.attached == [];
+        Err(_) <- links.sync(one, [missing]);
+        Ok([[kept]]) <- links.warehouse_for_product([one]);
+        true <- kept.key == west;
+        Ok(changes) <- observed.sync(one, [main, main]);
+        true <- changes.attached == [main] and changes.detached == [west] and reads(trace, 6);
+        Ok(unchanged) <- links.sync(one, [main]);
+        true <- unchanged.attached == [] and unchanged.detached == [];
+        Ok(_) <- links.detach(one, []);
+        Ok(cleared) <- links.sync(one, []);
+        true <- cleared.detached == [main];
+        Ok([[], []]) <- observed.warehouse_for_product([one, foreign]);
+        true <- reads(trace, 7);
+        Ok([[remaining]]) <- links.product_for_warehouse([main]);
+        Ok([[isolated]]) <- other.warehouse_for_product([foreign])
+    } else { _ -> false };
+    remaining.key == two and isolated.key == south.
+
+/** Start on the side without a foreign key and retain each join record. */
+inverse_path(pool: Pool, trace: String): Bool ->
+    let sites = Warehouse.bind(pool, "through");
+    let observed = sites.observing(QueryEvents().listen(Capture(path = trace)));
+    let path = Stock.children_via_warehouse([Stock.by_priority(3)]).each(Stock.product_path());
+    when {
+        Ok(Some(main)) <- sites.find("main");
+        Ok(Some(west)) <- sites.find("west");
+        Ok(Some(outside)) <- Warehouse.bind(pool, "path-b").find("main");
+        Ok([]) <- observed.load_path([], path);
+        false <- File.exists(trace);
+        Ok([first, empty, repeated, foreign]) <- observed.load_path([west, main, west, outside], path);
+        Some([link]) <- first.related;
+        Some(product) <- link.related;
+        Some([]) <- empty.related;
+        Some([]) <- foreign.related;
+        true <- repeated == first and reads(trace, 2);
+        true <- link.record.value.bin == Some("A-1") and link.record.value.priority == 3;
+        true <- product.key.code == "one" and product.key.project == "through";
+        Ok([missing]) <- observed.load_path([main], path);
+        Some([]) <- missing.related
+    } else { _ -> false };
+    reads(trace, 3).
+
+/** Measure mixed defaults, aliases, conflict handling and partial edits. */
+attributes(pool: Pool, path: String): Bool ->
+    let links = Stock.bind(pool, "through");
+    let observed = links.observing(QueryEvents().listen(Capture(path = path)));
+    let owner = {project: "through", code: "one"};
+    let main = StockPivot({tenant: "through", depot: "main"});
+    let west = StockPivot({tenant: "through", depot: "west"});
+    let foreign = StockPivot({tenant: "path-b", depot: "main"});
+    let marked = west.with_bin(Some("A-1")).with_priority(1).with_priority(3);
+    when {
+        Err(_) <- observed.attach_with(owner, [main, foreign]);
+        Err(_) <- observed.update_link(owner, foreign.with_priority(1));
+        Ok(_) <- observed.attach_with(owner, []);
+        Ok(false) <- observed.update_link(owner, main);
+        false <- File.exists(path);
+        Err(_) <- links.attach_with(owner, [main, west.with_priority(-1)]);
+        Ok([[]]) <- links.for_product([owner]);
+        Ok(false) <- links.update_link(owner, marked);
+        Ok(changes) <- observed.attach_with(owner, [marked, main, west]);
+        true <- changes.attached == [main.key, west.key] and reads(path, 1);
+        Ok(ignored) <- links.attach_with(owner, [west.with_priority(5)]);
+        true <- ignored.attached == [];
+        Ok([[a, b]]) <- observed.query().order_by_priority().include([Stock.warehouse_link()]).load_for_product([owner]);
+        true <- reads(path, 3) and a.record.value.priority == 0 and a.record.value.bin == None;
+        Some(place) <- b.warehouse;
+        true <- place.key == west.key and b.record.value.priority == 3 and b.record.value.bin == Some("A-1");
+        true <- inverse_path(pool, path + "-inverse");
+        Ok(true) <- observed.update_link(owner, west.with_bin(None));
+        true <- reads(path, 4);
+        Ok([[row]]) <- links.for_product([owner], [Stock.by_priority(3)])
+    } else { _ -> false };
+    row.value.bin == None and row.value.revision == 2.
+
+/** Exercise inserts, removals and retained edits together, then invert a subset. */
+reconcile(pool: Pool, path: String): Bool ->
+    let links = Stock.bind(pool, "through");
+    let observed = links.observing(QueryEvents().listen(Capture(path = path)));
+    let owner = {project: "through", code: "two"};
+    let main = StockPivot({tenant: "through", depot: "main"});
+    let west = StockPivot({tenant: "through", depot: "west"});
+    let east = StockPivot({tenant: "through", depot: "east"});
+    let foreign = StockPivot({tenant: "other", depot: "west"});
+    let missing = StockPivot({tenant: "through", depot: "missing"});
+    when {
+        Ok(_) <- Warehouse.bind(pool, "through").create(NewWarehouse("east", "East"));
+        Err(_) <- observed.sync_with(owner, [west, foreign]);
+        Err(_) <- observed.toggle(owner, [foreign.key]);
+        Ok(_) <- observed.toggle(owner, []);
+        false <- File.exists(path);
+        Ok(_) <- links.attach_with(owner, [main, west.with_bin(Some("old")).with_priority(4)]);
+        Err(_) <- links.sync_with(owner, [west.with_priority(99), missing]);
+        Ok([[before, retained]]) <- links.for_product([owner]);
+        true <- before.value.warehouse == "main" and retained.value.priority == 4 and retained.revision == 1;
+        Ok(change) <- observed.sync_with(owner, [west.with_bin(None), east.with_bin(Some("new")), west.with_priority(99)]);
+        true <- change.attached == [east.key] and change.updated == [west.key] and change.detached == [main.key] and reads(path, 1);
+        Ok(kept) <- observed.sync_with(owner, [east, west]);
+        true <- kept.attached == [] and kept.detached == [] and kept.updated == [] and reads(path, 2);
+        Ok([[a, b]]) <- links.for_product([owner]);
+        true <- a.value.bin == None and a.value.priority == 4 and a.revision == 2;
+        true <- b.value.bin == Some("new") and b.value.priority == 0 and b.revision == 1;
+        Err(_) <- links.toggle(owner, [west.key, missing.key]);
+        Ok(flipped) <- observed.toggle(owner, [west.key, main.key, west.key, main.key]);
+        true <- flipped.attached == [main.key] and flipped.detached == [west.key] and flipped.updated == [] and reads(path, 3);
+        Ok(empty) <- observed.sync_with(owner, []);
+        true <- empty.detached == [east.key, main.key] and reads(path, 4);
+        Ok([[]]) <- links.for_product([owner])
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+struct Competitor { url: String, reply: Process[Bool] }.
+
+/** Attempt the same insert from a different PostgreSQL session. */
+rival(connection: Connection): Result[Bool, Error] ->
+    let owner = {project: "through", code: "three"};
+    let item = StockPivot({tenant: "through", depot: "main"}).with_priority(9);
+    when {
+        Ok(_) <- batch_execute(connection, "SET LOCAL lock_timeout = '10s'");
+        Ok(change) <- Stock.bind(connection, "through").attach_with(owner, [item])
+    } else { Err(reason) -> Err(reason) };
+    Ok(change.attached == [] and change.updated == [] and change.detached == []).
+
+pub spawn_817(): Unit ->
+    let request = Message.unwrap[Competitor](Process.receive[Competitor]());
+    let result = case connect(request.url) {
+        Ok(pool) -> transaction[Bool](pool, rival) == Ok(true);
+        _ -> false
+    };
+    Process.send[Bool](request.reply, Message.wrap[Bool](result)).
+
+/** Require PostgreSQL to confirm the other session is waiting on this transaction. */
+waiting(connection: Connection, tries: Int): Bool ->
+    when {
+        true <- tries > 0;
+        Ok(Some(_)) <- connection.query_one("SELECT 1 AS cleared FROM pg_stat_clear_snapshot()", []);
+        Ok(Some(row)) <- connection.query_one("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS waiting", []);
+        Ok(found) <- row.bool("waiting")
+    } else { _ -> false };
+    if {
+        found -> true;
+        _ -> let _delay = Clock.sleep_ms(25);
+            waiting(connection, tries - 1)
+    }.
+
+
+/** Keep the winning insert uncommitted until the competing statement blocks. */
+winner(connection: Connection, url: String, reply: Process[Bool]): Result[Bool, Error] ->
+    let owner = {project: "through", code: "three"};
+    let item = StockPivot({tenant: "through", depot: "main"}).with_priority(7);
+    when { Ok(change) <- Stock.bind(connection, "through").attach_with(owner, [item]) }
+    else { Err(reason) -> Err(reason) };
+    let other = Process.entry[Competitor](817).spawn();
+    _ <- Process.send[Competitor](other, Message.wrap[Competitor](Competitor(url = url, reply = reply)));
+    Ok(change.attached == [item.key] and waiting(connection, 200)).
+
+/** Exactly one insert returns a key and the losing draft cannot overwrite it. */
+contended(pool: Pool, url: String): Bool ->
+    let reply = Process.current[Bool]();
+    when {
+        Ok(true) <- transaction[Bool](pool, (connection) -> winner(connection, url, reply));
+        true <- Message.unwrap[Bool](Process.receive[Bool]());
+        Ok([[row]]) <- Stock.bind(pool, "through").for_product([{project: "through", code: "three"}])
+    } else { _ -> false };
+    row.value.priority == 7 and row.revision == 1.
+
+/** Reject a particular target after writing a transactional audit record. */
+type DeclinedWarehouse.
+struct AuditWarehouse { reject: String }.
+
+impl Created[WarehouseRecord] for AuditWarehouse {
+    (audit: AuditWarehouse) created(connection: Connection, record: WarehouseRecord): Result[Unit, Error] ->
+        let code = record.key.depot;
+        when { Ok(_) <- Warehouse.bind(connection, "link-audit").create(NewWarehouse(code, "Created")) }
+        else { Err(reason) -> Err(reason) };
+        if {
+            code == audit.reject -> Err(Error(DeclinedWarehouse, "Rejected target"));
+            _ -> Ok(Unit)
+        }.
+}.
+
+/** Both a statement error and a listener refusal must leave earlier work intact. */
+recover(connection: Connection): Result[Bool, Error] ->
+    let storage = TransactionSession(connection);
+    let places = Warehouse.bind(connection, "link-create");
+    let missing = StockToWarehouse(storage, {project: "link-create", code: "missing"});
+    let link = StockToWarehouse(storage, {project: "link-create", code: "part"});
+    when {
+        Ok(_) <- places.create(NewWarehouse("earlier", "Before"));
+        Err(_) <- missing.create_with(NewWarehouse("orphan", "Missing"), AuditWarehouse(reject = ""));
+        Ok(None) <- places.find("orphan");
+        Err(reason) <- link.create_many_with([NewWarehouse("pending", "First"), NewWarehouse("reject", "Second")],
+            AuditWarehouse(reject = "reject"));
+        true <- reason.code == DeclinedWarehouse;
+        Ok(None) <- places.find("pending");
+        Ok(None) <- places.find("reject");
+        Ok(Some(_)) <- places.find("earlier");
+        Ok(_) <- link.create(NewWarehouse("later", "After"))
+    } else { _ -> Ok(false) };
+    Ok(true).
+
+/** Insert in both directions and count only target and link statements. */
+create_related(pool: Pool, path: String): Bool ->
+    let owner = {project: "link-create", code: "part"};
+    let places = Warehouse.bind(pool, "link-create");
+    let products = Product.bind(pool, "link-create");
+    let links = Stock.bind(pool, "link-create");
+    let audit = Warehouse.bind(pool, "link-audit");
+    let storage = PooledSession(pool).listen(Capture(path = path));
+    let targets = StockToWarehouse(storage, owner);
+    let missing = StockToWarehouse(PooledSession(pool), {project: "link-create", code: "absent"});
+    when {
+        Ok([]) <- StockToWarehouse(Session(None), owner).create_many([]);
+        Ok(main) <- places.create(NewWarehouse("main", "Home"));
+        Ok(product) <- StockToProduct(storage, main.key).create(NewProduct("part", "main"));
+        true <- product.key == owner and reads(path, 2);
+        Ok([[original]]) <- links.product_for_warehouse([main.key]);
+        true <- original == product;
+        Ok([west, east]) <- targets.create_many([NewWarehouse("west", "West"), NewWarehouse("east", "East")]);
+        true <- west.key.depot == "west" and east.key.depot == "east" and reads(path, 4);
+        Ok([[home, first, second]]) <- links.for_product([owner]);
+        true <- home.value.warehouse == "main" and first.value.warehouse == "west" and second.value.warehouse == "east";
+        true <- first.value.priority == 0 and second.value.bin == None;
+        Err(_) <- missing.create_many_with([NewWarehouse("lost", "Lost"), NewWarehouse("gone", "Gone")], AuditWarehouse(reject = ""));
+        Ok(None) <- places.find("lost");
+        Ok(None) <- places.find("gone");
+        Err(_) <- targets.create_many([NewWarehouse("fresh", "Fresh"), NewWarehouse("main", "Duplicate")]);
+        Ok(None) <- places.find("fresh");
+        Ok(true) <- transaction[Bool](pool, recover);
+        Ok(Some(_)) <- places.find("earlier");
+        Ok(Some(later)) <- places.find("later");
+        Ok([[last]]) <- links.product_for_warehouse([later.key]);
+        true <- last.key == owner;
+        Ok(0) <- audit.query().count();
+        Ok(saved) <- targets.create_with(NewWarehouse("approved", "Accepted"), AuditWarehouse(reject = ""));
+        Ok(Some(_)) <- audit.find(saved.key.depot);
+        Ok([[attached]]) <- links.product_for_warehouse([saved.key])
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    attached.key == owner and reads(path, 6).
+
+/** A missing tagged target rolls back the new tag without closing the outer transaction. */
+recover_subject(connection: Connection): Result[Bool, Error] ->
+    let tags = Tag.bind(connection, "link-subject");
+    let missing = ItemSubjectKey({project: "link-subject", code: "missing"});
+    let relation = TaggingToTag(TransactionSession(connection), missing);
+    when {
+        Ok(_) <- tags.create(NewTag("earlier", "Before"));
+        Err(_) <- relation.create_many([NewTag("lost", "Lost"), NewTag("gone", "Gone")]);
+        Ok(None) <- tags.find("lost");
+        Ok(None) <- tags.find("gone");
+        Ok(Some(_)) <- tags.find("earlier");
+        Ok(_) <- tags.create(NewTag("later", "After"))
+    } else { _ -> Ok(false) };
+    Ok(true).
+
+/** Create targets and owners in both branches, even with identical local keys. */
+create_subjects(pool: Pool, path: String): Bool ->
+    let scope = "link-subject";
+    let storage = PooledSession(pool).listen(Capture(path = path));
+    let tags = Tag.bind(pool, scope);
+    let links = Tagging.bind(pool, scope);
+    let missing = TaggingToLocation(PooledSession(pool), {project: scope, code: "absent"});
+    when {
+        Ok(owner) <- tags.create(NewTag("home", "Home"));
+        Ok([]) <- TaggingToItem(Session(None), owner.key).create_many([]);
+        false <- File.exists(path);
+        Ok(site) <- TaggingToLocation(storage, owner.key).create(NewWarehouse("same", "Central"));
+        Ok([part, next]) <- TaggingToItem(storage, owner.key).create_many([NewProduct("same", "same"), NewProduct("b", "same")]);
+        true <- reads(path, 4) and part.key.code == site.key.depot and next.key.code == "b";
+        Ok([[LocationSubject(place), ItemSubject(a), ItemSubject(b)]]) <- links.subjects_for_tag([owner.key]);
+        true <- site == place and part == a and next == b;
+        Ok(item) <- TaggingToTag(storage, ItemSubjectKey(part.key)).create(NewTag("item", "Item"));
+        Ok([first, second]) <- TaggingToTag(storage, LocationSubjectKey(site.key))
+            .create_many([NewTag("location", "Location"), NewTag("shared", "Shared")]);
+        true <- reads(path, 8);
+        Ok([[x, y], [p, q, r]]) <- links.tag_for_subjects([ItemSubjectKey(part.key), LocationSubjectKey(site.key)]);
+        true <- x == owner and y == item and p == owner and q == first and r == second;
+        Err(_) <- missing.create_with(NewWarehouse("orphaned", "Missing"), AuditWarehouse(reject = ""));
+        Ok(None) <- Warehouse.bind(pool, scope).find("orphaned");
+        Ok(None) <- Warehouse.bind(pool, "link-audit").find("orphaned");
+        Ok(true) <- transaction[Bool](pool, recover_subject);
+        Ok(Some(_)) <- tags.find("later");
+        Ok(6) <- tags.query().count();
+        Ok(6) <- links.query().count()
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Replace an initially empty set while the first writer still holds its lock. */
+replace_rival(connection: Connection): Result[Bool, Error] ->
+    let owner = {project: "set", code: "cup"};
+    let west = StockPivot({tenant: "set", depot: "west"}).with_priority(9);
+    let links = StockSet(TransactionSession(connection), owner);
+    when {
+        Ok(_) <- batch_execute(connection, "SET LOCAL lock_timeout = '10s'");
+        Ok(change) <- links.sync_with([west])
+    } else { Err(reason) -> Err(reason) };
+    Ok(change.attached == [west.key] and change.detached == [{tenant: "set", depot: "main"}]).
+
+pub spawn_818(): Unit ->
+    let request = Message.unwrap[Competitor](Process.receive[Competitor]());
+    let result = case connect(request.url) {
+        Ok(pool) -> transaction[Bool](pool, replace_rival) == Ok(true);
+        _ -> false
+    };
+    Process.send[Bool](request.reply, Message.wrap[Bool](result)).
+
+/** Recover a failed set change before proving the second writer must wait. */
+replace_first(connection: Connection, url: String, reply: Process[Bool]): Result[Bool, Error] ->
+    let links = StockSet(TransactionSession(connection), {project: "set", code: "cup"});
+    let main = {tenant: "set", depot: "main"};
+    when {
+        Ok(change) <- links.sync([main]);
+        Err(_) <- links.sync([{tenant: "set", depot: "absent"}]);
+        Ok(true) <- links.update_link(StockPivot(main).with_priority(7))
+    } else { Err(reason) -> Err(reason); _ -> Ok(false) };
+    let other = Process.entry[Competitor](818).spawn();
+    _ <- Process.send[Competitor](other, Message.wrap[Competitor](Competitor(url = url, reply = reply)));
+    Ok(change.attached == [main] and waiting(connection, 200)).
+
+/** Both plain and tagged sets reject foreign keys before opening storage. */
+serialized(pool: Pool, url: String, path: String): Bool ->
+    let reply = Process.current[Bool]();
+    let storage = PooledSession(pool).listen(Capture(path = path));
+    let owner = {project: "set", code: "cup"};
+    let links = StockSet(storage, owner);
+    let tag = {project: "set", code: "red"};
+    let tags = TaggingSet(storage, tag);
+    let west = {tenant: "set", depot: "west"};
+    let item = ItemSubjectKey(owner);
+    let place = LocationSubjectKey(west);
+    when {
+        Ok(_) <- Warehouse.bind(pool, "set").create(NewWarehouse("main", "Main"));
+        Ok(_) <- Warehouse.bind(pool, "set").create(NewWarehouse("west", "West"));
+        Ok(_) <- Product.bind(pool, "set").create(NewProduct("cup", "main"));
+        Ok(_) <- Tag.bind(pool, "set").create(NewTag("red", "Red"));
+        Err(_) <- links.sync([{tenant: "other", depot: "west"}]);
+        Err(_) <- tags.sync([LocationSubjectKey({tenant: "other", depot: "west"})]);
+        Ok(_) <- tags.toggle([]);
+        false <- File.exists(path);
+        Ok(true) <- transaction[Bool](pool, (connection) -> replace_first(connection, url, reply));
+        true <- Message.unwrap[Bool](Process.receive[Bool]());
+        Ok([[row]]) <- Stock.bind(pool, "set").for_product([owner]);
+        true <- row.value.warehouse == "west" and row.value.priority == 9;
+        Ok(flipped) <- links.toggle([west, west]);
+        true <- flipped.detached == [west] and reads(path, 2);
+        Ok(_) <- links.attach_with([StockPivot(west).with_priority(5)]);
+        Ok(_) <- links.detach([west]);
+        Ok(_) <- links.attach([west]);
+        Ok(_) <- links.sync_with([]);
+        Ok(_) <- tags.attach([item]);
+        Ok(changed) <- tags.sync([place]);
+        true <- changed.attached == [place] and changed.detached == [item];
+        Ok(removed) <- tags.toggle([place, place]);
+        true <- removed.detached == [place] and reads(path, 16);
+        Err(reason) <- StockSet(storage, {project: "set", code: "missing"}).sync([]);
+        true <- reason.code == MissingRecord;
+        Ok(trace) <- File.read_text(path)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    trace.split("FOR UPDATE").length() == 10 and reads(path, 17).
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-pivot")
+    } else { _ -> false };
+    let passed = serialized(pool, url, root + "/serialized")
+        and verify(pool, root + "/reads") and attributes(pool, root + "/attributes")
+        and reconcile(pool, root + "/changes") and contended(pool, url)
+        and create_related(pool, root + "/creation") and create_subjects(pool, root + "/subject");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Scoped many-to-many reads, attach, detach, typed synchronization, toggle, duplicate contention, related creation, savepoint recovery and atomic rollback passed").

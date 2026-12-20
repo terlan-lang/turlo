@@ -1,0 +1,18 @@
+/** Compare typed SQL results with the generated product query. */
+module inventory.StockPrefixes.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+
+/** A missing backup has no match result, distinct from a failed match. */
+pub struct Prefix { code: String, prefix: String, pos: Int, matched: Option[Bool], initial: Int }.
+
+/** Calculate a warehouse prefix and search both warehouse fields. */
+pub prefixes(project: String, width: Int, needle: String): Result[List[Prefix], Error] ->
+    sql[Prefix] {
+        SELECT code, pg_catalog.left(warehouse, ${width}) AS prefix,
+               strpos(warehouse, ${needle}) AS pos,
+               starts_with(backup, ${needle}) AS matched,
+               ascii(left(warehouse, 1)) AS initial
+        FROM products WHERE project = ${project} ORDER BY code
+    }.

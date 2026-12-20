@@ -1,0 +1,13 @@
+[package]
+name = "turlo-notifications"
+version = "0.1.0"
+license = "MIT"
+repository = "https://github.com/terlan-lang/turlo"
+namespace = "turlo_notifications"
+
+[build]
+source_roots = ["src"]
+artifact = "library"
+
+[dependencies]
+turlo = { path = "../.." }

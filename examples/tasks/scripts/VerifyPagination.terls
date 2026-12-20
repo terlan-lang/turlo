@@ -1,0 +1,101 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.crypto.Hash.
+import std.data.Json.
+import std.http.Request.
+import std.io.Console.println.
+import std.system.Environment.
+import postgres.Driver.connect.
+import turlo.database.PostgresSessions.PooledSession.
+import tasks.{Configuration, Http, Store}.
+import tasks.TaskRow.{contains_title, TaskRowDescending}.
+import tasks.Store.{Task, TaskReader, ReadTasks}.
+import std.core.Int.
+import turlo.orm.Pagination.Pagination.
+import turlo.testing.TestClient.TestClient.
+
+read_is(read: TaskReader, query: String, expected: List[Task]): Bool ->
+    case Pagination().read(Request(query_string = query)) {
+        Ok(page) -> read.counted(Store.tasks("page'project"), page) == Ok({data: expected, total: 3});
+        _ -> false
+    }.
+
+empty_is(url: String): Bool ->
+    case Pagination().read(Request()) {
+        Ok(page) -> Store.read(url, "page-empty", page) == Ok({data: [], total: 0});
+        _ -> false
+    }.
+
+queries(reader: TaskReader, first: Int, third: Int): Bool ->
+    when {
+        Ok(page) <- Pagination().read(Request(query_string = "per_page=1"));
+        Ok(next) <- Pagination().read(Request(query_string = "per_page=1&page=2"))
+    } else { _ -> false };
+    let original = Store.tasks("page'project");
+    let filtered = original.filter(contains_title("task")).filter(contains_title("ir")).order_by(TaskRowDescending);
+    let oldest = [{id: first, project: "page'project", title: "First ' task"}];
+    let newest = [{id: third, project: "page'project", title: "Third task"}];
+    filtered.fetch(page, reader) == Ok({data: newest, total: 2})
+        and filtered.fetch(next, reader) == Ok({data: oldest, total: 2})
+        and original.filter(contains_title("'")).fetch(page, reader) == Ok({data: oldest, total: 1})
+        and original.filter(contains_title("%_")).fetch(page, reader) == Ok({data: [], total: 0})
+        and original.fetch(page, reader) == Ok({data: oldest, total: 3}).
+
+/** Percent, underscore and quotes are literal. A cursor need not identify a matching row. */
+literal_cursor(url: String, reader: TaskReader): Bool ->
+    when {
+        Ok([a, boundary, _, b]) <- Store.create_batch(url, [
+            {project: "literal", title: "A%_'"}, {project: "literal", title: "Axy'"},
+            {project: "literal-other", title: "B%_'"}, {project: "literal", title: "B%_'"}
+        ]);
+        Ok(start) <- Pagination().cursor(Request(query_string = "cursor=start&per_page=1"));
+        Ok(next) <- Pagination().cursor(Request(query_string = "cursor=" + boundary.id.to_string()));
+        Ok(end) <- Pagination().cursor(Request(query_string = "cursor=" + b.id.to_string()));
+        Ok(page) <- Pagination().read(Request())
+    } else { _ -> false };
+    let query = Store.tasks("literal").filter(contains_title("%_'"));
+    query.fetch(page, reader) == Ok({data: [a, b], total: 2})
+        and reader.seek_page(query, start) == Ok([a, b])
+        and reader.seek_page(query, next) == Ok([b])
+        and reader.seek_page(query.order_by(TaskRowDescending), next) == Ok([a])
+        and reader.seek_page(query, end) == Ok([]).
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(first) <- Store.create(url, "page'project", "First ' task");
+        Ok(_) <- Store.create(url, "page-other", "Excluded task");
+        Ok(second) <- Store.create(url, "page'project", "Second task");
+        Ok(third) <- Store.create(url, "page'project", "Third task")
+    } else { _ -> false };
+    let reader = TaskReader(storage = PooledSession(pool));
+    let page_one = [
+        {id: first, project: "page'project", title: "First ' task"},
+        {id: second, project: "page'project", title: "Second task"}
+    ];
+    let page_two = [{id: third, project: "page'project", title: "Third task"}];
+    let settings = Configuration.parse(Some(Hash.sha256("read-token")), Some("page'project"), Some(url));
+    let client = TestClient(Http.router_with(settings, Store.writer(None), Store.reader(Some(url))));
+    let response = client.send(Request(path = "/projects/page%27project/tasks", query_string = "page=2&per_page=2",
+        headers = [{"authorization", "Bearer read-token"}]));
+    let cursor = client.send(Request(path = "/projects/page%27project/tasks",
+        query_string = "cursor=" + third.to_string() + "&sort=-id&title=ir&per_page=1",
+        headers = [{"authorization", "Bearer read-token"}]));
+    empty_is(url)
+        and literal_cursor(url, reader)
+        and queries(reader, first, third)
+        and cursor.status_code() == 200
+        and cursor.body_text() == Some(Json.encode({data: [{id: first, project: "page'project", title: "First ' task"}],
+            per_page: 1, next_cursor: Json.null()}).to_string())
+        and read_is(reader, "page=1&per_page=2", page_one)
+        and read_is(reader, "page=2&per_page=2", page_two)
+        and read_is(reader, "page=3&per_page=2", [])
+        and read_is(reader, "page=1&per_page=2", page_one)
+        and response.status_code() == 200
+        and response.body_text() == Some(Json.encode({data: page_two, page: 2, per_page: 2, total: 3, last_page: 2, has_more: false}).to_string()).
+
+assert(run());
+println("PostgreSQL counted page windows, stable id order, project isolation, empty datasets and pages, and routed metadata passed").

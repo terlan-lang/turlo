@@ -1,0 +1,23 @@
+module middleware.Configuration.
+
+import std.collections.Map.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.{Result, String}.
+
+pub struct ConfigurationError { name: String, problem: String }.
+pub struct Settings { name: Result[String, ConfigurationError] }.
+
+pub defaults(): Settings -> Settings(name = Ok("middleware")).
+
+/** Admission supplies this snapshot once; handlers never read the environment. */
+pub from_environment(environment: Map[String, String]): Settings ->
+    case environment.get("TURLO_APPLICATION_NAME") {
+        None -> defaults();
+        Some(value) ->
+            let name = value.trim();
+            if {
+                name == "" -> Settings(name = Err(ConfigurationError(name = "TURLO_APPLICATION_NAME", problem = "empty")));
+                _ -> Settings(name = Ok(name))
+            }
+    }.

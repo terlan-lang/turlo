@@ -1,0 +1,134 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C
+framework=$1
+compiler=$2
+mode=$3
+shift 3
+usage() { echo 'Usage: turlo make resource MODEL TABLE FIELD:TYPE,...   (text, int, bool)'; }
+fail() { echo "turlo make resource: $*" >&2; exit 1; }
+identifier() {
+    case $1 in ''|[!a-z]*|*[!a-z0-9_]*) fail "invalid identifier $1" ;; esac
+    [ "${#1}" -le 56 ] || fail "identifier is too long"
+}
+if [ "$mode" = scaffold ]; then
+    case ${1-} in --help|-h) usage; exit 0 ;; esac
+    [ "$#" = 3 ] || { usage >&2; exit 2; }
+    model=$1 table=$2 fields=$3
+    case $model in ''|[!A-Z]*|*[!a-zA-Z0-9_]*|Http|Mounted|Database|Map|Session|RouteSet|ResourceRoutes|String|Request|TestClient|Fake|Factory) fail "invalid or reserved model name $model" ;; esac
+    identifier "$table"
+    case $fields in ''|,*|*,|*,,*|*[!a-z0-9_,:]*) fail 'expected fields such as name:text,quantity:int' ;; esac
+    seen=,project,code,revision,
+    IFS=,
+    for entry in $fields; do
+        case $entry in *:text|*:int|*:bool) ;; *) fail "unsupported field $entry" ;; esac
+        name=${entry%:*}
+        identifier "$name"
+        case $seen in *,"$name",*) fail "duplicate or protected field $name" ;; esac
+        seen=$seen$name,
+    done
+    unset IFS
+fi
+[ -f terlan.toml ] && grep -qx 'sql_verifier = "terlan-postgres"' terlan.toml || fail 'expected a generated PostgreSQL application'
+app=$(sed -n 's/^namespace = "\([a-z][a-z0-9_]*\)"$/\1/p' terlan.toml)
+identifier "$app"
+src=src/$app
+[ -f "$src/Mounted.terl" ] || fail 'missing generated Mounted.terl'
+for path in src "$src" ui db db/migrations db/resources tests _build "$src/Mounted.terl"; do
+    [ ! -L "$path" ] || fail "refusing symlink $path"
+done
+mkdir -p _build db/migrations db/resources tests
+lock=_build/.turlo-make-resource
+mkdir "$lock" 2>/dev/null || fail "another generator holds $lock"
+stage=$lock
+installed=''
+cleanup() {
+    for pair in $installed; do
+        path=${pair#*:}
+        if [ "$path" -ef "$stage/${pair%%:*}" ]; then unlink "$path"; fi
+    done
+    rm -r -- "$stage"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+install_file() {
+    installed="$installed $1:$2"
+    ln -T "$stage/$1" "$2"
+}
+names=''
+updated=''
+pending=''
+for file in db/resources/*.model; do
+    [ -f "$file" ] || continue
+    existing=${file##*/}
+    existing=${existing%.model}
+    case $existing in ''|[!A-Z]*|*[!a-zA-Z0-9_]*) fail "invalid resource name $existing" ;; esac
+    updated=$updated$existing,
+    if [ -f "db/resources/${existing}Resource.pending" ]; then
+        pending="$pending $existing"
+    else
+        names=$names$existing,
+    fi
+done
+if [ "$mode" != scaffold ]; then
+    [ -n "$updated" ] || exit 0
+    "$compiler" run "$framework/scripts/Resource.terls" --out-dir _build/resource-cli -- \
+        "$framework/templates" "$stage" "$app" "$names" "$updated"
+    cmp -s "$stage/before" "$src/Mounted.terl" || fail "refusing to overwrite modified $src/Mounted.terl"
+    [ -n "$pending" ] || exit 0
+    [ "$mode" = generate ] || fail 'pending resources require turlo model generate'
+    for existing in $pending; do
+        [ -f "$src/$existing.terl" ] || fail "missing verified model $existing"
+        for part in Resource Factory; do
+            item=$existing$part
+            source=db/resources/$item.pending
+            [ -f "$source" ] && [ ! -L "$source" ] || fail "missing staged $item"
+            ln -T "$source" "$stage/$item"
+            install_file "$item" "$src/$item.terl"
+        done
+    done
+    mv -T "$stage/after" "$src/Mounted.terl"
+    installed=''
+    for existing in $pending; do
+        unlink "db/resources/${existing}Resource.pending"
+        unlink "db/resources/${existing}Factory.pending"
+        echo "Mounted $existing"
+    done
+    exit 0
+fi
+mapping=db/resources/$model.model
+resource=db/resources/${model}Resource.pending
+factory=db/resources/${model}Factory.pending
+test=tests/Test$model.terls
+screen=ui/$model.resource.js
+for path in "$screen" "$mapping" "$src/$model.terl" "$src/${model}Resource.terl" "$src/${model}Factory.terl" "$resource" "$factory" "$test" db/migrations/*_create_"$table".sql; do
+    if [ -e "$path" ] || [ -L "$path" ]; then fail "refusing to overwrite $path"; fi
+done
+for file in db/models db/resources/*.model; do
+    [ -f "$file" ] || continue
+    if awk -v module="$app.$model" -v table="$table" '$1 == module || $2 == table {found=1} END {exit !found}' "$file"; then fail "duplicate model or table in $file"; fi
+done
+"$compiler" run "$framework/scripts/Resource.terls" --out-dir _build/resource-cli -- \
+    "$framework/templates" "$stage" "$app" "$names" "$updated" "$model" "$table" "$fields"
+cmp -s "$stage/before" "$src/Mounted.terl" || fail "refusing to overwrite modified $src/Mounted.terl"
+exec 9<db/migrations
+flock -x 9
+mkdir "$stage/history"
+for old in db/migrations/*.sql; do
+    [ -f "$old" ] || continue
+    case "${old##*/}" in *_create_"$table".sql) fail "refusing to overwrite $old" ;; esac
+    cp -- "$old" "$stage/history/"
+done
+"${TERLAN_MIGRATIONS:-terlan-migrations}" new "create_$table" "$stage/history" >/dev/null
+set -- "$stage"/history/??????????????_create_"$table".sql
+migration=db/migrations/${1##*/}
+install_file migration "$migration"
+install_file mapping "$mapping"
+install_file resource "$resource"
+install_file factory "$factory"
+install_file test "$test"
+if [ -f ui/index.js ] && [ -f web.toml ]; then install_file screen "$screen"; fi
+installed=''
+echo "Created $migration, $mapping, $resource, $factory and $test"
+echo "Review the migration, then run turlo migrate && turlo migrate snapshot && turlo model generate"
+echo "Run terlc run $test, then turlo build and start the application from _build/bin"

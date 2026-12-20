@@ -1,0 +1,13 @@
+import tickets.Seats.claim.
+
+/** The public identity of the seat pool. */
+pub struct Ticket { code: String, title: String }.
+
+template TicketCard {
+    ticket: Ticket,
+} -> html {
+    <article>
+        <h1>{ticket.title}</h1>
+        <button ng-post={claim(ticket.code)}>Claim a seat</button>
+    </article>
+}.

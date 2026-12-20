@@ -1,0 +1,229 @@
+#!/usr/bin/env -S terlc run
+/** Check transactional row locking against independent PostgreSQL sessions. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{NewProduct, ProductLocks, ProductChange, ProductDescending, ProductFilter}.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Pool, transaction, batch_execute, query_one}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import std.time.Clock.
+import std.vm.{Message, Process}.
+import std.vm.Process.Process.
+import turlo.database.PostgresSessions.{LockUnavailable, UniqueViolation}.
+import turlo.orm.Locks.{Strength, ForUpdate, ForShare, SkipLocked, NoWait, InvalidLockLimit}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+type Unexpected.
+
+failed(stage: String): Bool ->
+    _ <- println(stage);
+    false.
+type Undo.
+struct Trace { path: String }.
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** Bound the duration of a regression that accidentally omits NOWAIT. */
+immediate(connection: Connection, strength: Strength): Result[Bool, Error] ->
+    when {
+        Ok(_) <- batch_execute(connection, "SET LOCAL lock_timeout = '2s'");
+        Ok(Some(saved)) <- ProductLocks(connection, "row-locks", strength, NoWait).filter(Product.by_code("a")).first()
+    } else { Err(reason) -> Err(reason); _ -> Ok(false) };
+    Ok(saved.key.code == "a").
+
+blocked(pool: Pool, strength: Strength): Bool ->
+    case transaction[Bool](pool, (connection) -> immediate(connection, strength)) {
+        Err(reason) -> reason.code == LockUnavailable or failed(reason.message);
+        _ -> false
+    }.
+
+/** A later statement fails after a write. Verify rollback from another session. */
+diagnostics(pool: Pool, observer: Pool): Bool ->
+    when {
+        Err(duplicate) <- transaction[Unit](pool, (connection) -> batch_execute(connection,
+            "UPDATE products SET quantity = 99 WHERE project = 'row-locks' AND code = 'a'; INSERT INTO products (project, code, warehouse) VALUES ('row-locks', 'a', 'main')"));
+        true <- duplicate.code == UniqueViolation or failed(duplicate.message);
+        Ok(Some(original)) <- Product.bind(observer, "row-locks").find("a");
+        true <- original.value.quantity == 9;
+        Err(custom) <- transaction[Unit](pool, (connection) -> batch_execute(connection,
+            "DO $$ BEGIN RAISE EXCEPTION 'could not obtain lock'; END $$"))
+    } else { _ -> failed("diagnostic rollback") };
+    custom.code != LockUnavailable and custom.code != UniqueViolation.
+
+/** Skip a locked row and fill the requested window without leaving the scope. */
+skip(connection: Connection): Result[Bool, Error] ->
+    let available = ProductLocks(connection, "row-locks", ForUpdate, SkipLocked).order_by(ProductDescending).reorder().order_by_quantity(descending = true);
+    when {
+        Ok(_) <- batch_execute(connection, "SET LOCAL lock_timeout = '2s'");
+        Ok([b, c]) <- available.take(2);
+        true <- b.key.code == "b" and c.key.code == "c";
+        Ok(None) <- available.filter(Product.by_code("a")).first();
+        Ok([{"c", None}, {"b", Some("blue")}]) <- available.order_by(ProductDescending)
+            .select(Product.column_code().and_select(Product.column_description()), 2);
+        Ok(Some(other)) <- ProductLocks(connection, "other-locks", ForUpdate, NoWait).first()
+    } else { Err(reason) -> Err(reason); _ -> Ok(failed("skip locked ordering")) };
+    Ok(other.key.code == "a" and other.key.project == "other-locks").
+
+/** Check placeholders and the single success event outside the database result guard. */
+traced(path: String): Bool ->
+    when {
+        Ok(log) <- File.read_text(path);
+        [_, ""] <- log.split("\n");
+        true <- log.contains("ORDER BY quantity DESC, code ASC LIMIT $3 FOR UPDATE");
+        false <- log.contains("row-locks") or log.contains("main")
+    } else { _ -> failed("query log") };
+    true.
+
+/** Only the first match should be locked. Ordinary reads remain possible. */
+exclusive(connection: Connection, observer: Pool, path: String): Result[Bool, Error] ->
+    let selection = ProductLocks(connection, "row-locks", ForUpdate)
+        .filter(Product.by_warehouse("main")).order_by_description().order_by(ProductDescending)
+        .reorder().order_by_quantity(descending = true)
+        .observing(QueryEvents().listen(Trace(path = path)));
+    when {
+        Err(invalid) <- selection.take(0)
+    } else { _ -> Ok(false) };
+    when {
+        true <- invalid.code == InvalidLockLimit;
+        false <- File.exists(path);
+        Ok(Some(first)) <- selection.first();
+        true <- first.key.code == "a";
+        true <- traced(path);
+        Ok(Some(_)) <- Product.bind(observer, "row-locks").find("a");
+        true <- blocked(observer, ForShare) and blocked(observer, ForUpdate);
+        Ok(true) <- transaction[Bool](observer, skip)
+    } else { Err(reason) -> Err(reason); _ -> Ok(failed("exclusive lock")) };
+    Ok(true).
+
+/** Shared readers coexist and prevent writers until the owner rolls back. */
+shared_lock(connection: Connection, observer: Pool): Result[Unit, Error] ->
+    when {
+        Ok(["a"]) <- ProductLocks(connection, "row-locks", ForShare).select(Product.column_code(), 1);
+        Ok(true) <- transaction[Bool](observer, (other) -> immediate(other, ForShare));
+        true <- blocked(observer, ForUpdate);
+        Ok(1) <- Product.bind(connection, "row-locks").query([Product.by_code("a")]).update_all(ProductChange().set_quantity(45))
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "shared lock")) };
+    Err(Error(Undo, "release shared lock")).
+
+struct Waiter { url: String, reply: Process[Int] }.
+
+/** Observe the new committed quantity after a waiting lock is granted. */
+wait_for_row(connection: Connection): Result[Int, Error] ->
+    when {
+        Ok(_) <- batch_execute(connection, "SET LOCAL lock_timeout = '10s'");
+        Ok(Some(product)) <- ProductLocks(connection, "row-locks", ForUpdate).filter(Product.by_code("a")).first()
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "missing row")) };
+    Ok(product.value.quantity).
+
+pub spawn_815(): Unit ->
+    let waiter = Message.unwrap[Waiter](Process.receive[Waiter]());
+    let result = case connect(waiter.url) {
+        Ok(pool) -> case transaction[Int](pool, wait_for_row) { Ok(number) -> number; _ -> -1 };
+        _ -> -1
+    };
+    Process.send[Int](waiter.reply, Message.wrap[Int](result)).
+
+/** Require PostgreSQL to confirm the other session is waiting on this transaction. */
+waiting(connection: Connection, tries: Int): Bool ->
+    when {
+        true <- tries > 0;
+        Ok(Some(_)) <- connection.query_one("SELECT 1 AS cleared FROM pg_stat_clear_snapshot()", []);
+        Ok(Some(row)) <- connection.query_one("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS waiting", []);
+        Ok(found) <- row.bool("waiting")
+    } else { _ -> false };
+    if {
+        found -> true;
+        _ -> let _delay = Clock.sleep_ms(25);
+            waiting(connection, tries - 1)
+    }.
+
+hold(connection: Connection, url: String, reply: Process[Int]): Result[Bool, Error] ->
+    when { Ok(Some(_)) <- ProductLocks(connection, "row-locks", ForUpdate).first() }
+    else { Err(reason) -> Err(reason); _ -> Ok(false) };
+    let other = Process.entry[Waiter](815).spawn();
+    _ <- Process.send[Waiter](other, Message.wrap[Waiter](Waiter(url = url, reply = reply)));
+    when {
+        true <- waiting(connection, 200) or failed("no waiting backend");
+        Ok(1) <- Product.bind(connection, "row-locks").query([Product.by_code("a")]).update_all(ProductChange().set_quantity(12))
+    } else { Err(reason) -> Err(reason); _ -> Ok(failed("waiting")) };
+    Ok(true).
+
+seed(pool: Pool): Bool ->
+    let products = Product.bind(pool, "row-locks");
+    when {
+        Ok(_) <- Warehouse.bind(pool, "row-locks").create(NewWarehouse("main", "Main"));
+        Ok(_) <- Warehouse.bind(pool, "other-locks").create(NewWarehouse("main", "Other"));
+        Ok(_) <- Product.bind(pool, "other-locks").create(NewProduct("a", "main"));
+        Ok(3) <- products.create_many_or_ignore([
+            NewProduct("a", "main").with_quantity(9),
+            NewProduct("b", "main").with_quantity(5).with_description(Some("blue")),
+            NewProduct("c", "main").with_quantity(5).with_description(None)])
+    } else { _ -> false };
+    true.
+
+/** Read the marker through the supplied target so the group can distinguish
+ * the transaction's uncommitted change from the pool's committed view. */
+visible(target: Pool | Connection, scope: String): ProductFilter ->
+    when { Ok(Some(marker)) <- Product.bind(target, scope).find("a") }
+    else { _ -> Product.by_code("missing") };
+    let choice = if { marker.value.quantity == 9 -> "b"; _ -> "c" };
+    Product.by_code(choice).or_where(Product.by_code("a")).
+
+/** Reusing a selection rebuilds its group. Keep the earlier quantity
+ * predicate, the later warehouse predicate and the project around the OR. */
+deferred_group(connection: Connection, observer: Pool): Result[Unit, Error] ->
+    let products = Product.bind(connection, "row-locks");
+    let base = products.query().filter(Product.by_quantity(5));
+    let selected = base.filter_on(visible).filter(Product.by_warehouse("main"));
+    let locks = ProductLocks(connection, "row-locks", ForUpdate).filter_on(visible);
+    let codes = Product.column_code();
+    when {
+        Ok(["b"]) <- selected.select(codes);
+        Ok(1) <- products.query([Product.by_code("a")]).update_all(ProductChange().set_quantity(10));
+        Ok(["c"]) <- selected.select(codes);
+        Ok(["a", "c"]) <- locks.select(codes, 5);
+        Ok(["a", "b"]) <- Product.bind(observer, "row-locks").query().filter_on(visible).select(codes);
+        Ok(1) <- selected.update_all(ProductChange().set_quantity(12));
+        Ok(["b"]) <- base.select(codes)
+    } else { _ -> Err(Error(Unexpected, "deferred group")) };
+    Err(Error(Undo, "rollback")).
+
+verify(url: String, path: String): Bool ->
+    let reply = Process.current[Int]();
+    when {
+        Ok(pool) <- connect(url);
+        Ok(observer) <- connect(url);
+        true <- seed(pool);
+        true <- diagnostics(pool, observer);
+        Err(reverted) <- transaction[Unit](pool, (connection) -> deferred_group(connection, observer));
+        true <- reverted.code == Undo or failed(reverted.message);
+        Ok(true) <- transaction[Bool](pool, (connection) -> exclusive(connection, observer, path));
+        Ok(true) <- transaction[Bool](observer, (connection) -> immediate(connection, ForUpdate));
+        Err(failure) <- transaction[Unit](pool, (connection) -> shared_lock(connection, observer));
+        true <- failure.code == Undo or failed(failure.message);
+        Ok(true) <- transaction[Bool](observer, (connection) -> immediate(connection, ForUpdate));
+        Ok(Some(original)) <- Product.bind(observer, "row-locks").find("a");
+        true <- original.value.quantity == 9 and original.revision == 1;
+        Ok(true) <- transaction[Bool](pool, (connection) -> hold(connection, url, reply))
+    } else { Err(reason) -> failed(reason.message); _ -> failed("verify") };
+    Message.unwrap[Int](Process.receive[Int]()) == 12 or failed("waiting result").
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(root) <- Directory.create_temporary("turlo-locks")
+    } else { _ -> false };
+    let passed = verify(url, root + "/trace");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Transaction locks, shared reads, waiting, skip locked, no wait, release, ordered projections and scope passed").

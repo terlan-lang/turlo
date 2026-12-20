@@ -1,0 +1,66 @@
+/** Fixed, tenant-specific live routes. The application supplies the publisher credential. */
+module middleware.Updates.
+
+import std.core.Option.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import std.http.Router.{Continue, MiddlewareResult, Respond}.
+import turlo.auth.Auth.
+import turlo.foundation.Extensions.{Extension, Package}.
+import turlo.events.Broadcast.{Protocol, Topic}.
+import turlo.routing.Middleware.RequestFilter.
+
+/** This fixture grants one configured credential both read and publish rights. */
+struct Access { digest: String }.
+
+/** Require authorization on every connection and reconnection. */
+impl RequestFilter for Access {
+    /** Deny absent or invalid credentials and fail closed on missing configuration. */
+    (access: Access) inspect(request: Request): MiddlewareResult ->
+        case Auth.credential(access.digest) {
+            Err(_) -> Respond(Response.text("Unavailable", 503));
+            Ok(credential) -> if {
+                credential.verifies(request.header("authorization")) -> Continue;
+                _ -> Respond(Auth.unauthenticated())
+            }
+        }.
+}.
+
+/** Only the server chooses the project and event kind. */
+struct ProjectUpdates { project: String }.
+
+/** The data allowed to cross the broadcast boundary. */
+struct Update { title: String }.
+
+/** Project updates accept one trimmed nonempty title. */
+impl Protocol[Update] for ProjectUpdates {
+    /** Ignore unknown fields and suppress invalid data without closing the socket. */
+    (codec: ProjectUpdates) decode(frame: String): Option[Update] ->
+        when {
+            Ok(document) <- Json.parse(frame);
+            Ok(field) <- document.get("title");
+            Ok(title) <- field.as_string();
+            true <- title.trim() != "" and title.length() <= 100
+        } else { _ -> None };
+        Some(Update(title = title.trim())).
+    /** Generate a fresh public object with server-owned routing and version metadata. */
+    (codec: ProjectUpdates) encode(event: Update): String ->
+        Json.encode({project: codec.project, version: 1, title: event.title}).to_string().
+}.
+
+/** Application-owned credential for the project channel extension. */
+pub struct ProjectChannels { digest: String }.
+
+/** Register two independent topics with three shared slots per project. */
+pub impl Extension for ProjectChannels {
+    /** Authorize each transport with the credential supplied at startup. */
+    (provider: ProjectChannels) contribute(): Package ->
+        let guard = Access(digest = provider.digest);
+        let alpha = Topic(name = "project.alpha.v1", capacity = 3, pending = 2, max_bytes = 4096);
+        let beta = Topic(name = "project.beta.v1", capacity = 3, pending = 2, max_bytes = 4096);
+        Package("updates")
+            .channel("/updates/alpha", alpha, guard, ProjectUpdates(project = "alpha"))
+            .channel("/updates/beta", beta, guard, ProjectUpdates(project = "beta")).
+}.

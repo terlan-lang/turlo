@@ -1,0 +1,116 @@
+#!/usr/bin/env -S terlc run
+/** Check PostgreSQL equality before and after typed update preparation. */
+import inventory.{Profile, Delivery}.
+import inventory.Profile.{ProfileChange, ProfileUpdate, ProfileRecord}.
+import inventory.Delivery.{DeliveryChange, DeliveryUpdate, DeliveryRecord, NewDelivery}.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, batch_execute}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{PooledSession, Updating, Updated}.
+import turlo.orm.QueryEvents.{QueryListener, ExecutedQuery}.
+import turlo.orm.Records.Loaded.
+import turlo.orm.Timestamps.
+import turlo.orm.Timestamps.Timestamp.
+
+type Unexpected.
+struct Trace { path: String }.
+
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, event.parameter_count.to_string()) == Ok(Unit));
+        Unit.
+}.
+
+type NoPreparation.
+impl Updating[ProfileRecord, ProfileChange] for NoPreparation {
+    (_hook: NoPreparation) updating(_connection: Connection, _record: ProfileRecord, _change: ProfileChange): Result[ProfileChange, Error] ->
+        Err(Error(Unexpected, "An equivalent document reached preparation")).
+}.
+
+struct Restore { instant: Timestamp }.
+impl Updating[DeliveryRecord, DeliveryChange] for Restore {
+    (hook: Restore) updating(_connection: Connection, _record: DeliveryRecord, change: DeliveryChange): Result[DeliveryChange, Error] ->
+        when { Some(_) <- change.sent_at(); None <- change.received_at() }
+        else { _ -> Err(Error(Unexpected, "Expected only the different instant")) };
+        Ok(change.set_sent_at(hook.instant)).
+}.
+
+type NoNotification.
+impl Updated[DeliveryRecord] for NoNotification {
+    (_hook: NoNotification) updated(_connection: Connection, _previous: DeliveryRecord, _saved: DeliveryRecord): Result[Unit, Error] ->
+        Err(Error(Unexpected, "A restored instant reached the listener")).
+}.
+
+/** A single lock statement compares both json and jsonb. Array order matters.
+ * JSON null and SQL NULL are distinct in both directions. */
+documents(pool: Pool, path: String): Bool ->
+    let storage = PooledSession(pool).listen(Trace(path = path));
+    let hooks = ProfileUpdate().prepare(NoPreparation);
+    let edit = ProfileUpdate();
+    when {
+        Ok(_) <- batch_execute(pool, "INSERT INTO profiles(project, code, settings, notes) VALUES ('compare','doc','{\"x\":1.00,\"items\":[1,2]}','{\"b\":2,\"a\":1}')");
+        Ok(Some(original)) <- Profile.bind(pool, "compare").find("doc");
+        Ok(settings) <- Json.parse("{\"items\":[1,2],\"x\":1}");
+        Ok(notes) <- Json.parse("{\"a\":1,\"b\":2}");
+        Ok(same) <- hooks.update_in(storage, original, ProfileChange().set_settings(settings).set_notes(Some(notes)));
+        true <- same.revision == 1 and File.read_text(path) == Ok("4");
+        Ok(reordered) <- Json.parse("{\"items\":[2,1],\"x\":1}");
+        Ok(changed) <- edit.update_in(storage, same, ProfileChange().set_settings(reordered).set_notes(Some(notes)));
+        true <- changed.revision == 2 and File.read_text(path) == Ok("444");
+        Ok(document) <- edit.update_in(storage, changed, ProfileChange().set_notes(Some(Json.null())));
+        Some(value) <- document.value.notes;
+        true <- value.is_null() and document.revision == 3;
+        Ok(absent) <- edit.update_in(storage, document, ProfileChange().set_notes(None));
+        None <- absent.value.notes;
+        true <- absent.revision == 4;
+        Ok(unchanged) <- hooks.update_in(storage, absent, ProfileChange().set_notes(None));
+        true <- unchanged.revision == 4;
+        Ok(restored) <- edit.update_in(storage, unchanged, ProfileChange().set_notes(Some(Json.null())));
+        Some(actual) <- restored.value.notes;
+        true <- actual.is_null() and restored.revision == 5
+    } else { _ -> false };
+    true.
+
+/** Both offsets represent the same instant. Changing a microsecond is observable.
+ * A hook that restores the original instant needs one comparison and no write. */
+instants(pool: Pool, path: String): Bool ->
+    let storage = PooledSession(pool).listen(Trace(path = path));
+    when {
+        Some(local) <- Timestamps.parse("2026-03-29T04:30:00.123456+03:00");
+        Some(utc) <- Timestamps.parse("2026-03-29T01:30:00.123456Z");
+        Some(later) <- Timestamps.parse("2026-03-29T01:30:00.123457Z");
+        Ok(original) <- Delivery.bind(pool, "compare").create(NewDelivery(utc).with_received_at(Some(utc)));
+        hooks <- DeliveryUpdate().prepare(Restore(instant = local)).listen(NoNotification);
+        Ok(same) <- hooks.update_in(storage, original, DeliveryChange().set_sent_at(local).set_received_at(Some(local)));
+        true <- same == original and File.read_text(path) == Ok("4");
+        Ok(restored) <- hooks.update_in(storage, same, DeliveryChange().set_sent_at(later).set_received_at(Some(local)));
+        true <- restored == original and File.read_text(path) == Ok("443");
+        Ok(changed) <- DeliveryUpdate().update_in(storage, original, DeliveryChange().set_sent_at(later));
+        true <- changed.revision == 2 and changed.value.sent_at == later.text() and File.read_text(path) == Ok("44334")
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-compare")
+    } else { _ -> false };
+    let docs = documents(pool, root + "/docs");
+    let times = instants(pool, root + "/times");
+    when { true <- docs and times } else {
+        _ -> _ <- println(case File.read_text(root + "/docs") { Ok(trace) -> "/docs " + trace; Err(_) -> "No /docs trace" });
+            _ <- println(case File.read_text(root + "/times") { Ok(trace) -> "/times " + trace; Err(_) -> "No /times trace" });
+            _ <- Directory.remove_all(root);
+            false
+    };
+    Directory.remove_all(root) == Ok(Unit).
+
+assert(run());
+println("PostgreSQL document equality, NULL distinction, offset and microsecond comparisons and statement counts passed").

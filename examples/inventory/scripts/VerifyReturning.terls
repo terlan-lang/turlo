@@ -1,0 +1,84 @@
+#!/usr/bin/env -S terlc run
+/** Check PostgreSQL write results through the application's selected SQL package. */
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.io.Console.println.
+
+/** The nullable backup and aliased quantity use the snapshot's storage types. */
+struct Saved { code: String, warehouse: String, backup: Option[String], units: Int }.
+
+/** A global minimum is NULL when its input contains no rows. */
+struct Minimum { units: Option[Int] }.
+
+/** Preserve zero as a present aggregate, distinct from an empty input. */
+minimum(project: String, code: String): Result[List[Minimum], Error] ->
+    sql[Minimum] {
+        SELECT min(quantity) AS units FROM products
+        WHERE project = ${project} AND code = ${code}
+    }.
+
+/** Return the stored default and the nullable field. */
+insert_item(project: String, code: String, warehouse: String): Result[List[Saved], Error] ->
+    sql[Saved] {
+        INSERT INTO products (project, code, warehouse)
+        VALUES (${project}, ${code}, ${warehouse})
+        RETURNING code, warehouse, backup, quantity AS units
+    }.
+
+/** Return values after applying a scoped change. */
+edit_item(project: String, code: String, warehouse: String): Result[List[Saved], Error] ->
+    sql[Saved] {
+        UPDATE products AS p SET backup = p.warehouse, warehouse = ${warehouse}, quantity = p.quantity + 1
+        WHERE p.project = ${project} AND p.code = ${code}
+        RETURNING p.code, p.warehouse, p.backup, p.quantity AS units
+    }.
+
+/** Distinguish an absent row from a stored row with an absent backup. */
+find_item(project: String, code: String): Result[Option[Saved], Error] ->
+    sql[Saved] {
+        SELECT code, warehouse, backup, quantity AS units FROM products
+        WHERE project = ${project} AND code = ${code} LIMIT 1
+    }.
+
+/** Decode a batch with both optional states in a single result. */
+backups(project: String): Result[List[Saved], Error] ->
+    sql[Saved] {
+        SELECT code, warehouse, backup, quantity AS units FROM products
+        WHERE project = ${project} AND code IN ('a', 'c') ORDER BY code
+    }.
+
+/** Return the removed snapshot once, then an empty result. */
+remove_item(project: String, code: String): Result[List[Saved], Error] ->
+    sql[Saved] {
+        DELETE FROM products AS p WHERE p.project = ${project} AND p.code = ${code}
+        RETURNING p.code, p.warehouse, p.backup, p.quantity AS units
+    }.
+
+verify(): Bool ->
+    when {
+        Ok([created]) <- insert_item("gamma", "returning-probe", "main");
+        true <- created.code == "returning-probe" and created.warehouse == "main" and created.backup == None and created.units == 0;
+        Ok(Some(initial)) <- find_item("gamma", created.code);
+        true <- initial == created;
+        Ok([stored_minimum]) <- minimum("gamma", created.code);
+        true <- stored_minimum.units == Some(0);
+        Ok([]) <- edit_item("alpha", created.code, "main");
+        Ok([saved]) <- edit_item("gamma", created.code, "west");
+        true <- saved.warehouse == "west" and saved.backup == Some("main") and saved.units == 1;
+        Ok(Some(current)) <- find_item("gamma", created.code);
+        true <- current == saved;
+        Ok([removed]) <- remove_item("gamma", created.code);
+        Ok(None) <- find_item("gamma", created.code);
+        Ok([empty_minimum]) <- minimum("gamma", created.code);
+        true <- empty_minimum.units == None;
+        Ok([]) <- remove_item("gamma", created.code);
+        Ok([first, second]) <- backups("gamma");
+        true <- first.code == "a" and first.backup == None;
+        true <- second.code == "c" and second.backup == Some("west")
+    } else { _ -> false };
+    removed == saved.
+
+assert(verify());
+println("Typed reads and writes, aliases, defaults, absent rows and both optional field states passed").

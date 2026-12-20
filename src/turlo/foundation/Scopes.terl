@@ -1,0 +1,62 @@
+/** Explicit resource lifetimes for HTTP requests and worker jobs. A scope
+ * belongs to the actor executing its callback and never uses global state. */
+module turlo.foundation.Scopes.
+import std.collections.Map.
+import std.core.Option.{Some, None}.
+
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.http.{Request, Response}.
+
+/** Instructions for acquiring and releasing one typed dependency graph.
+ * Input is normally a Request or an application's job payload. */
+pub struct Scope[Input, Local] {
+    open: (Input) -> Result[Local, Error],
+    close: (Local) -> Result[Unit, Error],
+}.
+
+/** Resolve the provider once per call. All downstream consumers share the
+ * same local value. Release it on both Ok and Err, preserving the work
+ * error when release also fails. Do not return actor-local handles. */
+pub (scope: Scope[Input, Local]) within[Input, Local, T](input: Input,
+    work: (Local) -> Result[T, Error]): Result[T, Error] ->
+    let open = scope.open;
+    let close = scope.close;
+    when { Ok(local) <- open(input) } else { Err(error) -> Err(error) };
+    let result = work(local);
+    let released = close(local);
+    case result {
+        Err(error) -> Err(error);
+        Ok(value) -> case released { Err(error) -> Err(error); Ok(_) -> Ok(value) }
+    }.
+
+/** Run a request handler with request-local services, releasing them before
+ * returning the response. Render failures through the supplied public policy. */
+pub (scope: Scope[Request, Local]) handler[Local](work: (Local) -> Result[Response, Error],
+    failure: (Error) -> Response): (Request) -> Response ->
+    (request: Request) -> case scope.within(request, work) {
+        Ok(response) -> response;
+        Err(error) -> failure(error)
+    }.
+
+/** Actor-local typed memo table for one request or job. Create a fresh table
+ * inside the scoped provider. Store ordinary values, never live handles. */
+pub struct Memo[T] { #values: Map[String, T] }.
+
+/** Create an empty memo table. */
+pub constructor Memo[T] {
+    /** The table belongs to its caller and has no process-wide entries. */
+    (): Memo[T] -> Memo { #values: Map[String, T]() }
+}.
+
+/** Return the updated table and value. Thread the returned table through later lookups. Failures are returned without
+ * caching, so a subsequent lookup may retry in the same scope. */
+pub (memo: Memo[T]) remember[T](key: String, load: () -> Result[T, Error]): Result[{Memo[T], T}, Error] ->
+    case memo.#values.get(key) {
+        Some(value) -> Ok({memo, value});
+        None ->
+            when { Ok(value) <- load() } else { Err(error) -> Err(error) };
+            let values = memo.#values;
+            let _saved = values.put(key, value);
+            Ok({Memo { #values: values }, value})
+    }.

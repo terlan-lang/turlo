@@ -1,0 +1,84 @@
+#!/usr/bin/env -S terlc run
+/** Cross the generic worker budget using one pool and then one transaction.
+ * Keep old row handles alive without reconnecting or replaying a request. */
+import postgres.Driver.connect.
+import std.core.{Error, Result}.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, query, query_one, transaction}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.DatabaseResourceLimit.
+
+/** A successful rollback must preserve this callback error. */
+type UndoOversizedRead.
+
+/** Capture both a direct JSON value and a child extracted from a server result. */
+struct Snapshot { input: Json, child: Json }.
+
+/** A closure may retain values across multiple fetches and commits. */
+retained(snapshot: Snapshot): Bool ->
+    snapshot.input.as_int() == Ok(17) and snapshot.child.as_int() == Ok(42).
+
+/** Each iteration issues two worker calls, one query and one field read. */
+repeat(pool: Pool | Connection, step: Int): Bool ->
+    when { true <- step <= 1025 } else { _ -> true };
+    when { Ok(Some(row)) <- query_one(pool, "SELECT 1::bigint AS n", []) }
+    else {
+        Err(reason) -> _ <- println("Query failed at read " + step.to_string() + " with " + reason.message); false;
+        _ -> false
+    };
+    when { Ok(1) <- row.int("n") }
+    else {
+        Err(reason) -> _ <- println("Decode failed at read " + step.to_string() + " with " + reason.message); false;
+        _ -> false
+    };
+    repeat(pool, step + 1).
+
+/** A replacement session or transaction would change the transaction ID. */
+held(connection: Connection, captured: Snapshot): Result[Bool, Error] ->
+    when {
+        Ok(Some(first)) <- query_one(connection, "SELECT txid_current() AS id", []);
+        true <- repeat(connection, 1);
+        Ok(Some(last)) <- query_one(connection, "SELECT txid_current() AS id", []);
+        Ok(before) <- first.int("id");
+        Ok(current_id) <- last.int("id")
+    } else { Err(reason) -> Err(reason); _ -> Ok(false) };
+    Ok(before == current_id and retained(captured)).
+
+/** Reject a result larger than the handle budget without revoking the
+ * transaction, prior rows or the next query on the same connection. */
+oversized(connection: Connection): Result[Bool, Error] ->
+    when {
+        Ok(Some(earlier)) <- query_one(connection, "SELECT 3::bigint AS n", []);
+        Err(full) <- query(connection, "SELECT n FROM generate_series(1, 4097) AS n", []);
+        true <- full.code == DatabaseResourceLimit;
+        Ok(3) <- earlier.int("n");
+        Ok(Some(later)) <- query_one(connection, "SELECT 4::bigint AS n", []);
+        Ok(4) <- later.int("n")
+    } else { Err(reason) -> Err(reason); _ -> Ok(false) };
+    Err(Error(UndoOversizedRead, "rollback after rejected query")).
+
+/** Reuse both an earlier row and the original pool after commit and rollback. */
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(Some(original)) <- query_one(pool, "SELECT 42::bigint AS n, json_build_object('value', 42) AS data", []);
+        Ok(document) <- original.json("data");
+        Ok(child) <- document.get("value");
+        snapshot <- Snapshot(input = Json.int(17), child = child);
+        true <- repeat(pool, 1);
+        Ok(true) <- transaction[Bool](pool, (connection) -> held(connection, snapshot));
+        Err(undo) <- transaction[Bool](pool, oversized);
+        true <- undo.code == UndoOversizedRead;
+        Ok(42) <- original.int("n");
+        true <- retained(snapshot);
+        Ok(Some(current)) <- query_one(pool, "SELECT 7::bigint AS n", []);
+        Ok(7) <- current.int("n")
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+assert(run());
+println("1,025 reads each on a pool and a transaction passed with stable PostgreSQL handles").

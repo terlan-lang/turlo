@@ -1,0 +1,641 @@
+#!/usr/bin/env -S terlc run
+/** Generate ordinary Terlan modules and template slots from Turlo view declarations. */
+import std.collections.List.
+import std.core.{Option, String}.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.io.Console.eprintln.
+import std.io.File.
+import std.regex.Regex.
+import std.system.Arguments.
+
+struct Binding { verb: String, handler: String, key: String, call: String, origin: String, slot: String }.
+struct Origin { path: String, prefix: String, tokens: List[String] }.
+struct Page { html: String, bindings: List[Binding] }.
+
+report_error(message: String): Bool ->
+    let _printed = eprintln("turlo views: " + message);
+    false.
+
+/** Restrict captures to a named field path. The generated Terlan checks its String type. */
+directive(text: String, index: Int, path: String, prefix: String): Option[Binding] ->
+    when {
+        Ok(pattern) <- Regex.compile("^ng-(get|post)=[{]([a-z][a-z0-9_]*)[(]([a-z][a-z0-9_]*(?:[.][a-z][a-z0-9_]*)*)[)][}]$");
+        Some(verb) <- pattern.capture(text, 1);
+        Some(handler) <- pattern.capture(text, 2);
+        Some(key) <- pattern.capture(text, 3)
+    } else { _ -> None };
+    let before = prefix + "ng-" + verb + "={";
+    Some(Binding(verb = verb, handler = handler, key = key, call = location(path, before),
+        origin = location(path, before + handler + "("), slot = "turlo_url_" + index.to_string())).
+
+/** Only whole call attributes on opening tags are bindings. Preserve quoted values and comments. */
+scan(tokens: List[String], inside: Bool, html: String, bindings: List[Binding], count: Int, path: String, prefix: String): Option[Page] ->
+    case tokens {
+        [] -> Some(Page(html = html, bindings = bindings));
+        [token | rest] ->
+            if {
+                inside and (token.starts_with("ng-get={") or token.starts_with("ng-post={")) and token.contains("(") ->
+                    when { Some(b) <- directive(token, count, path, prefix) } else {
+                        _ -> let _error = report_error(location(path, prefix) + " expected an endpoint call with a field path"); None
+                    };
+                    scan(rest, true, html + "ng-" + b.verb + "={" + b.slot + "}", bindings.concat([b]), count + 1, path, prefix + token);
+                token.starts_with("<") and not token.starts_with("<!--") -> scan(rest, true, html + token, bindings, count, path, prefix + token);
+                token == ">" -> scan(rest, false, html + token, bindings, count, path, prefix + token);
+                _ -> scan(rest, inside, html + token, bindings, count, path, prefix + token)
+            }
+    }.
+
+/** Preserve markup verbatim outside rewritten slots. */
+parse(html: String, path: String, prefix: String): Option[Origin] ->
+    when {
+        Ok(pattern) <- Regex.compile("(?s)<!--.*?-->|<[^!/?[:space:]<>]+|>|[a-zA-Z_:][-a-zA-Z0-9_:.]*=(?:\"[^\"]*\"|'[^']*'|[{][^}]*[}])|[^[:space:]<>]+|[[:space:]]+|.");
+        tokens <- pattern.find_all(html);
+        true <- String.concat(tokens) == html
+    } else { _ -> None };
+    Some(Origin(path = path, prefix = prefix, tokens = tokens)).
+
+/** Find an actual directive token, skipping comments and quoted attribute contents. */
+attribute_at(tokens: List[String], path: String, before: String, attr: String): String ->
+    case tokens {
+        [] -> path;
+        [token | rest] -> if {
+            token.starts_with(attr) -> location(path, before);
+            _ -> attribute_at(rest, path, before + token, attr)
+        }
+    }.
+
+/** Preserve text-slot positions before live markup changes the generated HTML. */
+slot_origins(tokens: List[String], path: String, prefix: String, entries: String): String ->
+    case tokens {
+        [] -> entries;
+        [token | rest] ->
+            let entry = if {
+                token.starts_with("{") and token.ends_with("}") ->
+                    "slot " + token.replace("{", "").replace("}", "") + " " + location(path, prefix + "{") + "\n";
+                _ -> ""
+            };
+            slot_origins(rest, path, prefix + token, entries + entry)
+    }.
+
+/** Match only source expressions, excluding comments and quoted attribute values. */
+write_origins(output: String, html: String, path: String, prefix: String, page: Page): Bool ->
+    when {
+        Ok(pattern) <- Regex.compile("(?s)<!--.*?-->|<(?:[^\"'<>]|\"[^\"]*\"|'[^']*')*>|[{][a-z][a-z0-9_]*(?:[.][a-z][a-z0-9_]*)+[}]|[^<{]+|.");
+        slots <- slot_origins(pattern.find_all(html), path, prefix, "");
+        calls <- String.concat(["handler " + b.handler + " " + b.call + "\nkey " + b.key + " " + b.origin + "\n" | b <- page.bindings]);
+        Ok(_) <- File.write_text(output, slots + calls)
+    } else { _ -> false };
+    true.
+
+/** Isolate the key so a compiler error identifies this exact call site. */
+capture_key(b: Binding): String ->
+    ",\n        " + b.key + " // turlo-key " + b.origin + "\n    )".
+
+/** A repeated action shares one route registration even when the keys differ. */
+action(owner: String, b: Binding): String ->
+    let method = if { b.verb == "get" -> "Get"; _ -> "Post" };
+    "Endpoint(" + method + ", \"" + owner + "." + b.handler + "\", " + b.handler + ")".
+
+unique(actions: List[String], seen: List[String]): List[String] ->
+    case actions {
+        [] -> seen;
+        [head | rest] -> if {
+            [item | item <- seen, item == head] != [] -> unique(rest, seen);
+            _ -> unique(rest, seen.concat([head]))
+        }
+    }.
+
+/** Restrict projection to direct text slots. Quoted attributes, comments and literal labels stay private. */
+struct Projection { html: String, fields: List[String] }.
+
+slot_field(token: String, prop: String): String ->
+    token.replace("{" + prop + ".", "").replace("}", "").
+
+bind_text(token: String, prop: String): String ->
+    if {
+        token.starts_with("{" + prop + ".") ->
+            "<span ng-bind=\"turlo.record." + slot_field(token, prop) + "\"><span ng-non-bindable>" + token + "</span></span>";
+        _ -> token
+    }.
+
+/** Split at the matching closing tag, including nested elements with the same name. */
+contents(tokens: List[String], tag: Regex, name: String, depth: Int, body: List[String]): Option[{List[String], List[String]}] ->
+    case tokens {
+        [] -> None;
+        [t | rest] ->
+            if {
+                t == "</" + name + ">" and depth == 0 -> Some({body, tokens});
+                t == "</" + name + ">" -> contents(rest, tag, name, depth - 1, body.concat([t]));
+                tag.capture(t, 1) == Some(name) and not t.ends_with("/>") ->
+                    contents(rest, tag, name, depth + 1, body.concat([t]));
+                _ -> contents(rest, tag, name, depth, body.concat([t]))
+            }
+    }.
+
+/** Leave entire literal subtrees out of the serialized record. */
+project(tokens: List[String], tag: Regex, prop: String, html: String, fields: List[String]): Option[Projection] ->
+    case tokens {
+        [] -> Some(Projection(html = html, fields = unique(fields, [])));
+        [t | rest] ->
+            if {
+                t.starts_with("<") and t.ends_with(" ng-non-bindable>") ->
+                    when {
+                        Some(name) <- tag.capture(t, 1);
+                        Some({literal, remaining}) <- contents(rest, tag, name, 0, [])
+                    } else { _ -> None };
+                    project(remaining, tag, prop, html + t + String.concat(literal), fields);
+                t.starts_with("{" + prop + ".") ->
+                    let field = slot_field(t, prop);
+                    when { true <- field != "constructor" and field != "prototype" } else { _ -> None };
+                    project(rest, tag, prop, html + bind_text(t, prop), fields.concat([field]));
+                _ -> project(rest, tag, prop, html + t, fields)
+            }
+    }.
+
+/** Locate the opening token without matching markup quoted inside a comment. */
+opening(tokens: List[String], root: String, before: String): Option[{String, List[String]}] ->
+    case tokens {
+        [] -> None;
+        [t | rest] -> if {
+            t == root -> Some({before, rest});
+            _ -> opening(rest, root, before + t)
+        }
+    }.
+
+/** Limit generated bindings to one explicit application root. */
+projection(html: String, prop: String, live: Bool): Option[Projection] ->
+    when { true <- live } else { _ -> Some(Projection(html = html, fields = [])) };
+    let raw = String.join(["(?i:<" + name + "(?:[[:space:]][^>]*)?>.*?</" + name + ">)" | name <- ["script", "style", "textarea", "title"]], "|");
+    when {
+        Ok(pattern) <- Regex.compile("(?s)<!--.*?-->|" + raw + "|<(?:[^\"'<>]|\"[^\"]*\"|'[^']*')*>|[{]" + prop + "[.][a-z][a-z0-9_]*[}]|[^<{]+|.");
+        Ok(tag) <- Regex.compile("^<([a-zA-Z][-a-zA-Z0-9_:]*)(?:[[:space:]]|>)");
+        tokens <- pattern.find_all(html);
+        true <- String.concat(tokens) == html;
+        [root] <- [t | t <- tokens, t.starts_with("<") and t.ends_with(" ng-app>")];
+        Some(name) <- tag.capture(root, 1);
+        Some({before, suffix}) <- opening(tokens, root, "");
+        Some({body, remaining}) <- contents(suffix, tag, name, 0, []);
+        Some(result) <- project(body, tag, prop, "", []);
+        true <- result.fields != []
+    } else { _ -> None };
+    let attrs = " ng-app=\"turloLive\" ng-controller=\"TurloLive as turlo\" data-turlo-live={turlo_stream} data-turlo-initial={turlo_initial}>";
+    Some(Projection(html = before + root.replace(" ng-app>", attrs) + result.html + String.concat(remaining), fields = result.fields)).
+
+/** Share one typed projection for the initial render and every authorized stream read. */
+live_source(owner: String, prop: String, kind: String, fields: List[String]): String ->
+    let pairs = String.join([field + ": " + prop + "." + field | field <- fields], ", ");
+    "snapshot(" + prop + ": " + kind + "): Live.Snapshot ->\n"
+    + "    Snapshot(revision = " + prop + ".revision, data = Json.encode({" + pairs + "})).\n\n"
+    + "refresh(request: Request, code: String, _links: EndpointFunctions.Binder): Option[Live.Snapshot] ->\n"
+    + "    when { Some(record) <- load(request, code); true <- record.code == code } else { _ -> None };\n"
+    + "    Some(snapshot(record)).\n\n"
+    + "/** The stream rechecks load on every snapshot. */\n"
+    + "pub turlo_feeds(): List[Live.Feed] -> [Feed(name = \"" + owner + "\", read = refresh)].\n\n".
+
+/** A channel exposes only the string fields read by its child text bindings. */
+struct Channel { prop: String, kind: String, fields: List[String], html: String }.
+
+channel(declaration: String, html: String, imports: String, source: Origin): Option[Channel] ->
+    when {
+        Ok(attr) <- Regex.compile("([a-z][a-z0-9_]*)[[:space:]]*:[[:space:]]*Channel\\[([A-Z][a-zA-Z0-9_]*)\\]");
+        Some(prop) <- attr.capture(declaration, 1);
+        Some(kind) <- attr.capture(declaration, 2)
+    } else { _ -> if {
+        html.contains("ng-channel=") or declaration.contains("Channel[") -> None;
+        _ -> Some(Channel(prop = "", kind = "", fields = [], html = html))
+    } };
+    let binding = "ng-channel={" + prop + "}";
+    when {
+        Ok(pattern) <- Regex.compile("<section ng-channel=[{]" + prop + "[}](?: aria-live=\"polite\")?>[[:space:]]*<span ng-bind=\"[a-z][a-z0-9_]*\"></span>[[:space:]]*</section>");
+        subscribers <- pattern.find_all(html);
+        true <- subscribers != [] and subscribers.length() + 1 == html.split("ng-channel=").length();
+        Ok(field) <- Regex.compile("ng-bind=\"([a-z][a-z0-9_]*)\"");
+        fields <- unique([value | t <- subscribers, Some(value) <- [field.capture(t, 1)]], []);
+        Ok(record) <- Regex.compile("struct[[:space:]]+" + kind + "[[:space:]]*[{]([^}]*)[}]");
+        Some(members) <- record.capture(imports, 1);
+        Ok(public_text) <- Regex.compile("[a-z][a-z0-9_]*[[:space:]]*:[[:space:]]*String");
+        names <- [pair.split(":") | pair <- public_text.find_all(members)]
+    } else { _ -> None };
+    when {
+        [] <- [f | f <- fields, [x | [x, _] <- names, x.trim() == f] == [] or f == "constructor" or f == "prototype" or f == "turlo"]
+    } else {
+        [bad | _] ->
+            let at = attribute_at(source.tokens, source.path, source.prefix, "ng-bind=\"" + bad + "\"");
+            let _error = report_error(at + " expected a public String field on " + kind + ", found " + bad);
+            None;
+        _ -> None
+    };
+    let topic = "turlo." + prop;
+    let marker = " data-turlo-topic=\"" + topic + "\" data-turlo-columns=\"" + String.join(fields, ",") + "\" data-turlo-channel={turlo_channel} data-turlo-floor={turlo_floor}";
+    let scoped = html.replace(binding, "ng-controller=\"TurloChannel\" ng-channel=\"" + topic + "\"");
+    Some(Channel(prop = prop, kind = kind, fields = fields, html = scoped.replace(" ng-app>", marker + " ng-app>"))).
+
+/** Keep authorization and typed projection in the view that owns the channel. */
+channel_source(name: String, c: Channel): String ->
+    let fields = String.join([f + ": event." + f | f <- c.fields], ", ");
+    "/** Publish only the subscribed fields inside the write transaction. */\n"
+    + "pub " + c.prop + "(connection: Connection, key: String, value: " + c.kind + "): Result[Unit, Error] ->\n"
+    + "    LiveEvents.publish[" + c.kind + "](connection, \"" + name + "\", key, value, (event: " + c.kind + ") -> Json.encode({" + fields + "})).\n\n"
+    + "authorized(request: Request, key: String): Option[Pool] ->\n"
+    + "    when { Some(item) <- load(request, key); true <- item.code == key } else { _ -> None };\n"
+    + "    database().\n\n"
+    + "/** Share one event route across all subscribers in this view. */\n"
+    + "pub turlo_channels(router: Router): Router -> LiveEvents.mount(router, \"" + name + "\", authorized).\n\n".
+
+/** Keep template construction separate from session and cryptography effects. */
+generate(owner: String, name: String, imports: String, prop: String, kind: String, page: Page, observed: List[String], c: Channel): String ->
+    let enabled = c.prop != "";
+    let topic = owner + "." + c.prop;
+    let live = observed != [];
+    let fields = String.concat([", " + b.slot + ": String" | b <- page.bindings])
+        + if { live -> ", turlo_stream: String, turlo_initial: String"; _ -> "" }
+        + if { enabled -> ", turlo_channel: String, turlo_floor: String"; _ -> "" };
+    let slots = String.concat([", " + b.slot + " = " + b.slot | b <- page.bindings])
+        + if { live -> ", turlo_stream = turlo_stream, turlo_initial = turlo_initial"; _ -> "" }
+        + if { enabled -> ", turlo_channel = turlo_channel, turlo_floor = turlo_floor"; _ -> "" };
+    let links = String.concat([", links." + b.verb + "(" + action(owner, b) + capture_key(b) | b <- page.bindings])
+        + if { live -> ", links.subscription(\"" + owner + "\", " + prop + ".code), Live.initial(snapshot(" + prop + "))"; _ -> "" }
+        + if { enabled -> ", links.channel(\"" + topic + "\", key, head), head.to_string()"; _ -> "" };
+    let actions = unique([action(owner, b) | b <- page.bindings], []);
+    let input = prop + ": " + kind;
+    let helpers = if {
+        live -> live_source(owner, prop, kind, observed);
+        _ -> "/** Ordinary pages have no stream. */\npub turlo_feeds(): List[Live.Feed] -> [].\n\n"
+    };
+    let argument = if { live -> "key: String"; _ -> input };
+    let resolve = if {
+        live -> "    when { Some(" + prop + ") <- load(request, key); true <- " + prop + ".code == key and " + prop + ".revision >= 0 } else { _ -> Response.text(\"Unavailable\", 403) };\n";
+        _ -> ""
+    };
+    "/** Generated by Turlo from views/" + name + ".terl. */\nmodule " + owner + ".\n\n"
+    + "import std.http.{Request, Response}.\nimport std.template.Template.\nimport turlo.live.EndpointFunctions.\nimport turlo.live.EndpointFunctions.Endpoint.\nimport turlo.routing.Routes.{Get, Post}.\nimport turlo.live.Live.\n"
+    + if { live -> "import turlo.live.Live.{Snapshot, Feed}.\nimport std.core.Option.\nimport std.core.Option.{None, Some}.\nimport std.data.Json.\n"; _ -> "" }
+    + if { enabled -> "import std.core.{Error, Result, Unit}.\nimport std.db.Postgres.{Connection, Pool}.\nimport std.http.Router.\nimport turlo.live.LiveEvents.\n"; _ -> "" }
+    + imports + "\n\ntemplate BoundPage from \"./" + name + ".terl.html\" { " + input + fields + ", }.\n\n"
+    + helpers
+    + if { enabled -> channel_source(topic, c); _ -> "" }
+    + "page(" + input + fields + "): Template.Html -> BoundPage(" + prop + " = " + prop + slots + ").\n\n"
+    + "/** Render session-bound links with a lifetime in seconds. */\n"
+    + "pub render(request: Request, " + argument + ", seconds: Int = 300): Response ->\n" + resolve
+    + if { enabled -> "    when { Some(pool) <- database(); Some(head) <- LiveEvents.head(pool, \"" + topic + "\", key) } else { _ -> Response.text(\"Unavailable\", 503) };\n"; _ -> "" }
+    + "    EndpointFunctions.render(request, (links: EndpointFunctions.Binder) -> Response.html(page(" + prop + links + ")), seconds).\n\n"
+    + "/** Typed actions contributed to the application registry. */\n"
+    + "pub turlo_actions(): List[EndpointFunctions.Endpoint] -> [" + String.join(actions, ", ") + "].\n".
+
+/** External views resolve a sibling file. Inline bodies use the same output path. */
+body(source: String): Option[String] ->
+    case source.split_once("-> html {") {
+        Some({_header, tail}) -> if {
+            tail.ends_with("}.") -> Some(tail.utf8_slice(0, tail.byte_size() - 2));
+            _ -> None
+        };
+        _ ->
+            when {
+                Ok(pattern) <- Regex.compile("from \"[.]/([a-zA-Z0-9_-]+[.]terl[.]html)\"");
+                Some(filename) <- pattern.capture(source, 1);
+                Ok(html) <- File.read_text("views/" + filename)
+            } else { _ -> None };
+            Some(html)
+    }.
+
+/** Turn typed action slots into AngularTS interpolation at browser startup. */
+row_actions(html: String, bindings: List[Binding], row: String): String ->
+    case bindings {
+        [] -> html;
+        [b | rest] ->
+            let attr = "ng-" + b.verb + "={" + b.slot + "}";
+            let replacement = "data-turlo-" + b.verb + "=\"" + row + "." + b.slot + "\"";
+            row_actions(html.replace(attr, replacement), rest, row)
+    }.
+
+/** Generate a typed server row, an AngularTS repeat and a single subscription per page. */
+list_source(owner: String, name: String, imports: String, prop: String, kind: String, row: String, bindings: List[Binding], fields: List[String], factory: String, model: String, fallback: String): String ->
+    let argument = if { model == "" -> ""; _ -> "search" };
+    let param = if { model == "" -> ""; _ -> "search: String" };
+    let initial = if { model == "" -> "\"\""; _ -> "turlo_query" };
+    let query = if { model == "" -> ""; fallback == "" -> ", turlo_query: String"; _ -> ", turlo_query: String = " + fallback };
+    let duration = ", seconds: Int = 300";
+    let options = if { fallback == "" -> query + duration; _ -> duration + query };
+    let first = if { model == "" -> ""; _ -> "turlo_query" };
+    let check = if { model == "" -> ""; _ -> "true <- Live.valid_query(turlo_query); " };
+    let input = if { model == "" -> ""; _ -> "Some(search) <- Live.query_input(request); " };
+    let provider = if { factory == "" -> "Source(read = load, identify = (item: " + kind + ") -> item.code)"; _ -> factory + "(" + argument + ")" };
+    let actions = unique([action(owner, b) | b <- bindings], []);
+    let params = String.concat([", " + b.slot + ": String" | b <- bindings]);
+    let slots = String.concat([", " + b.slot + " = " + b.slot | b <- bindings]);
+    let urls = String.concat([", links." + b.verb + "(" + action(owner, b) + capture_key(b) | b <- bindings]);
+    let projected = String.concat([", " + f + ": " + row + "." + f | f <- fields]);
+    let endpoints = String.concat([", " + b.slot + ": links." + b.verb + "(" + action(owner, b) + capture_key(b) | b <- bindings]);
+    let items = "List[{String, " + kind + "}]";
+    "/** Generated by Turlo from views/" + name + ".terl. */\nmodule " + owner + ".\n\n"
+    + "import std.http.{Request, Response}.\nimport std.template.Template.\nimport std.collections.List.\n"
+    + "import turlo.live.EndpointFunctions.\nimport turlo.live.EndpointFunctions.Endpoint.\nimport turlo.routing.Routes.{Get, Post}.\nimport turlo.live.Live.\nimport turlo.live.Live.{Snapshot, Feed, Source, checked}.\n"
+    + "import std.core.Option.\nimport std.core.Option.{None, Some}.\nimport std.data.Json.\n"
+    + imports + "\n\ntemplate BoundRow from \"./" + name + "-row.terl.html\" { " + row + ": " + kind + params + ", }.\n"
+    + "template BoundPage from \"./" + name + ".terl.html\" { turlo_rows: Template.Html, turlo_stream: String, turlo_initial: String, turlo_query: String, }.\n\n"
+    + "template BoundChild from \"./" + name + "-child.terl.html\" { turlo_rows: Template.Html, turlo_stream: String, turlo_initial: String, turlo_query: String, }.\n\n"
+    + "snapshot(revision: Int, records: " + items + ", links: EndpointFunctions.Binder): Live.Snapshot ->\n"
+    + "    let rows = [Json.encode({turlo_key: links.row_key(\"" + owner + "\", turlo_id)" + projected + endpoints + "}) | {turlo_id, " + row + "} <- records];\n"
+    + "    Snapshot(revision = revision, data = Json.object().put(\"" + prop + "\", rows)).\n\n"
+    + "list_source(" + param + "): Live.Source[" + kind + "] -> " + provider + ".\n\n"
+    + "refresh(request: Request, key: String, links: EndpointFunctions.Binder): Option[Live.Snapshot] ->\n"
+    + "    when { " + input + "Some({revision, records}) <- list_source(" + argument + ").checked(request, key) } else { _ -> None };\n"
+    + "    Some(snapshot(revision, records, links)).\n\n"
+    + "render_row(" + row + ": " + kind + params + "): Template.Html ->\n"
+    + "    BoundRow(" + row + " = " + row + slots + ").\n\n"
+    + "render_page(rows: Template.Html, stream: String, initial: String, query: String): Template.Html ->\n"
+    + "    BoundPage(turlo_rows = rows, turlo_stream = stream, turlo_initial = initial, turlo_query = query).\n\n"
+    + "render_child(rows: Template.Html, stream: String, initial: String, query: String): Template.Html ->\n"
+    + "    BoundChild(turlo_rows = rows, turlo_stream = stream, turlo_initial = initial, turlo_query = query).\n\n"
+    + "page(key: String, revision: Int, records: " + items + ", links: EndpointFunctions.Binder, query: String): Template.Html ->\n"
+    + "    let rows = Template.join([render_row(" + row + urls + ") | {_, " + row + "} <- records]);\n"
+    + "    render_page(rows, links.subscription(\"" + owner + "\", key), Live.initial(snapshot(revision, records, links)), query).\n\n"
+    + "/** Render one authorized child using the parent page's session. */\n"
+    + "pub child(request: Request, key: String, links: EndpointFunctions.Binder" + query + "): Option[Template.Html] ->\n"
+    + "    when { " + check + "Some({revision, records}) <- list_source(" + first + ").checked(request, key) } else { _ -> None };\n"
+    + "    let rows = Template.join([render_row(" + row + urls + ") | {_, " + row + "} <- records]);\n"
+    + "    Some(render_child(rows, links.subscription(\"" + owner + "\", key), Live.initial(snapshot(revision, records, links)), " + initial + ")).\n\n"
+    + "/** Render the authorized page and issue one session-bound query subscription. */\n"
+    + "pub render(request: Request, key: String" + options + "): Response ->\n"
+    + "    when { " + check + "Some({revision, records}) <- list_source(" + first + ").checked(request, key) } else { _ -> Response.text(\"Unavailable\", 403) };\n"
+    + "    EndpointFunctions.render(request, (links: EndpointFunctions.Binder) -> Response.html(page(key, revision, records, links, " + initial + ")), seconds).\n\n"
+    + "/** Recheck the original query for every snapshot. */\n"
+    + "pub turlo_feeds(): List[Live.Feed] -> [Feed(name = \"" + owner + "\", read = refresh)].\n\n"
+    + "/** Register each row handler once. */\n"
+    + "pub turlo_actions(): List[EndpointFunctions.Endpoint] -> [" + String.join(actions, ", ") + "].\n".
+
+/** Require one model on a search or text input within the controller, before the repeat. */
+filter_input(inside: String, html: String, model: String): Bool ->
+    when {
+        Ok(attr) <- Regex.compile("[[:space:]]ng-model[[:space:]]*=");
+        [_] <- attr.find_all(html);
+        Ok(input) <- Regex.compile("<input[[:space:]]+(?:[a-zA-Z][-a-zA-Z0-9]*=\"[^\"]*\"[[:space:]]+)*ng-model=\"" + model + "\"(?:[[:space:]]+[a-zA-Z][-a-zA-Z0-9]*=\"[^\"]*\")*[[:space:]]*/?>");
+        [tag] <- input.find_all(inside)
+    } else { _ -> false };
+    not tag.contains(" type=") or tag.contains(" type=\"search\"") or tag.contains(" type=\"text\"").
+
+/** Accept one repeat scope, with all captures confined to that row's fields. */
+list_view(owner: String, name: String, stage: String, imports: String, prop: String, kind: String, page: Page, factory: String, model: String, fallback: String, source: Origin): Bool ->
+    when {
+        Ok(repeat) <- Regex.compile("^<([a-zA-Z][a-zA-Z0-9-]*) ng-repeat=\"([a-z][a-z0-9_]*) in " + prop + "\">$");
+        Ok(tag) <- Regex.compile("^<([a-zA-Z][-a-zA-Z0-9_:]*)(?:[[:space:]]|>)");
+        Ok(pattern) <- Regex.compile("(?s)<!--.*?-->|<(?:[^\"'<>]|\"[^\"]*\"|'[^']*')*>|[{][a-z][a-z0-9_]*[.][a-z][a-z0-9_]*[}]|[^<{]+|.");
+        tokens <- pattern.find_all(page.html);
+        [start] <- [t | t <- tokens, t.contains(" ng-repeat=")];
+        Some(element) <- repeat.capture(start, 1);
+        Some(row) <- repeat.capture(start, 2);
+        true <- row != "turlo" and row != "turlo_id" and prop != "constructor" and prop != "prototype";
+        Some({before, tail}) <- opening(tokens, start, "");
+        Some({body, [end | rest]}) <- contents(tail, tag, element, 0, []);
+        invalid <- [b | b <- page.bindings, not b.key.starts_with(row + ".") or b.key.split(".").length() != 2 or not String.concat(body).contains("={" + b.slot + "}")]
+    } else { _ -> report_error(attribute_at(source.tokens, source.path, source.prefix, "ng-repeat=") + " expected a repeat over " + prop) };
+    when { [] <- invalid } else {
+        [bad | _] -> report_error(bad.origin + " expected an action on a field of " + row + " inside the repeat");
+        _ -> false
+    };
+    when {
+        Some(result) <- project(body, tag, row, "", []);
+        true <- result.fields != [];
+        [] <- [f | f <- result.fields, f.starts_with("turlo_")];
+        [] <- [t | t <- body, t.contains("ng-non-bindable") or t.starts_with("<script") or t.starts_with("<style") or (t.starts_with("<") and t.contains("{" + row + "."))];
+        fields <- String.join(result.fields.concat([b.slot | b <- page.bindings]), ",");
+        filter_attr <- if { model == "" -> ""; _ -> " data-turlo-filter=\"" + model + "\"" };
+        attrs <- " ng-app=\"turloLive\" ng-controller=\"TurloLive as turlo\" data-turlo-list=\"" + prop + "\"" + filter_attr + " data-turlo-fields=\"" + fields + "\" data-turlo-live={turlo_stream} data-turlo-initial={turlo_initial} data-turlo-query={turlo_query}>";
+        root <- if { before.contains(" ng-app>") -> before; _ -> "<div ng-app>" + before };
+        [prefix, inside] <- root.split(" ng-app>");
+        true <- model == "" or (model != prop and model != row and model != "turlo" and model != "constructor" and model != "prototype" and filter_input(inside, page.html, model));
+        suffix <- String.concat(rest) + if { before.contains(" ng-app>") -> ""; _ -> "</div>" }
+    } else { _ -> report_error("views/" + name + ".terl expected one ng-repeat=\"row in " + prop + "\" with direct text slots and actions on a row field") };
+    let client = String.concat([if { t.starts_with("{" + row + ".") -> "<span ng-bind=\"" + row + "." + slot_field(t, row) + "\"></span>"; _ -> t } | t <- body]);
+    let bound = row_actions(client, page.bindings, row);
+    let blueprint = "<template data-turlo-repeat><" + element + " ng-repeat=\"" + row + " in turlo.record." + prop + "\" index=\"turlo_key\">" + bound + end + "</template>";
+    let html = prefix + attrs + inside + "{turlo_rows}" + blueprint + suffix;
+    let fragment = html.replace(" ng-app=\"turloLive\"", "").replace("<script defer src=\"/static/js/static/index.js\"></script>", "");
+    let server = "<" + element + " data-turlo-row>" + String.concat(body) + end;
+    when {
+        Ok(_) <- File.write_text(stage + "/" + name + ".terl", list_source(owner, name, imports, prop, kind, row, page.bindings, result.fields, factory, model, fallback));
+        Ok(_) <- File.write_text(stage + "/" + name + "-child.terl.html", fragment);
+        Ok(_) <- File.write_text(stage + "/" + name + "-row.terl.html", server);
+        Ok(_) <- File.write_text(stage + "/" + name + ".terl.html", html)
+    } else { _ -> report_error("cannot write list " + name) };
+    true.
+
+/** A list's editable String input. The live collection is always server-bound. */
+struct Input { name: String, fallback: String }.
+
+/** Read only the field preceding a validated Live[List[T]] declaration. */
+list_input(declaration: String): Option[Input] ->
+    when {
+        Ok(field) <- Regex.compile("^[^{]*[{][[:space:]]*([a-z][a-z0-9_]*)[[:space:]]*:[[:space:]]*String(?:[[:space:]]*=[[:space:]]*(\"[^\"]*\"))?[[:space:]]*,")
+    } else { _ -> None };
+    let name = case field.capture(declaration, 1) { Some(value) -> value; None -> "" };
+    let fallback = case field.capture(declaration, 2) { Some(value) -> value; None -> "" };
+    Some(Input(name = name, fallback = fallback)).
+
+/** Track each tag occurrence separately even when its module is reused. */
+struct Child { name: String, slot: String, argument: String }.
+
+/** The final line determines the column even after a Unicode prefix. */
+last_line(lines: List[String]): String ->
+    case lines { [] -> ""; [line] -> line; [_ | rest] -> last_line(rest) }.
+
+/** Locate the opening tag in the original inline or external template. */
+location(path: String, prefix: String): String ->
+    let lines = prefix.split("\n");
+    let last = last_line(lines);
+    path + ":" + lines.length().to_string() + ":" + (last.codepoints().length() + 1).to_string().
+
+/** Report an invalid field before publishing the generated source set. */
+invalid_child(at: String, reason: String): Option[String] ->
+    let _printed = report_error(at + " " + reason);
+    None.
+
+/** Accept a literal or a typed parent field. Never splice an arbitrary expression into code. */
+child_input(name: String, attrs: String, at: String, parent: String, kind: String): Option[String] ->
+    when {
+        Ok(source) <- File.read_text("views/" + name + ".terl");
+        Some({_, declaration}) <- source.split_once("template " + name + " ");
+        Some(input) <- list_input(declaration)
+    } else { _ -> invalid_child(at, "unknown child " + name) };
+    when { true <- attrs != "" } else {
+        _ -> if {
+            input.name == "" or input.fallback != "" -> Some("");
+            _ -> invalid_child(at, "missing required input " + input.name + ": String")
+        }
+    };
+    when {
+        Ok(field) <- Regex.compile("(?s)^([a-z][a-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$");
+        Some(key) <- field.capture(attrs, 1);
+        Some(value) <- field.capture(attrs, 2);
+        true <- key == input.name
+    } else { _ -> invalid_child(at, "unknown or server-bound input " + attrs) };
+    let expected = "expected " + key + ": String";
+    when { Ok(literal) <- Regex.compile("^\"[^\"\\\\{}\\x00-\\x1f\\x7f]*\"$") } else { _ -> None };
+    if {
+        literal.find_all(value) == [value] and value.byte_size() <= 258 -> Some(", " + value);
+        parent != "" and value == "{" + parent + "}" and kind == "String" -> Some(", turlo_input");
+        parent != "" and value == "{" + parent + "}" -> invalid_child(at, expected + ", found " + kind);
+        _ -> invalid_child(at, expected + " as a single quoted value or parent field")
+    }.
+
+/** Replace complete tags only. Preserve comments and ordinary HTML verbatim. */
+children(tokens: List[String], pair: Regex, opening_tag: Regex, html: String, found: List[Child], path: String, prefix: String, parent: String, kind: String): Option[{String, List[Child]}] ->
+    case tokens {
+        [] -> Some({html, found});
+        [token | rest] -> when {
+            Some(tag) <- pair.capture(token, 1)
+        } else {
+            _ -> case opening_tag.capture(token, 1) {
+                Some(unpaired) -> let _error = report_error(location(path, prefix) + " <" + unpaired + "> expected an empty paired tag"); None;
+                None -> children(rest, pair, opening_tag, html + token, found, path, prefix + token, parent, kind)
+            }
+        };
+        let at = location(path, prefix) + " <" + tag + ">";
+        let name = String.concat([part.utf8_slice(0, 1).uppercase() + part.utf8_slice(1, part.byte_size() - 1) | part <- tag.split("-")]);
+        when {
+            Some(attrs) <- pair.capture(token, 2);
+            true <- not attrs.trim().ends_with("/") or report_error(at + " expected an empty paired tag");
+            Some(end) <- pair.capture(token, 3);
+            true <- tag == end or report_error(at + " expected </" + tag + ">");
+            Some(argument) <- child_input(name, attrs.trim(), at, parent, kind)
+        } else { _ -> None };
+        let slot = "turlo_child_" + found.length().to_string();
+        let child = Child(name = name, slot = slot, argument = argument);
+        children(rest, pair, opening_tag, html + "{" + slot + "}", found.concat([child]), path, prefix + token, parent, kind)
+    }.
+
+/** Compose server-bound lists under one AngularTS root and one browser session. */
+parent_view(app: String, name: String, stage: String, declaration: String): Bool ->
+    when {
+        Some(html) <- body(declaration.trim());
+        Ok(field) <- Regex.compile("^[^{]*[{][[:space:]]*([a-z][a-z0-9_]*)[[:space:]]*:[[:space:]]*(String|Int|Bool)");
+        parent <- case field.capture(declaration, 1) { Some(value) -> value; None -> "" };
+        kind <- case field.capture(declaration, 2) { Some(value) -> value; None -> "" };
+        Ok(file) <- Regex.compile("^from \"[.]/([^\"]+)\"");
+        path <- case file.capture(declaration, 1) { Some(filename) -> "views/" + filename; None -> "views/" + name + ".terl" };
+        Ok(original) <- File.read_text(path);
+        prefix <- if { declaration.starts_with("from ") -> ""; _ -> case original.split_once("-> html {") { Some({head, _}) -> head + "-> html {"; None -> "" } };
+        Ok(pair) <- Regex.compile("(?s)^<([a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)+)((?:[^\"'<>]|\"[^\"]*\"|'[^']*')*)>[[:space:]]*</([a-z0-9-]+)>$");
+        Ok(tokens) <- Regex.compile("(?s)<!--.*?-->|<[a-z][a-z0-9-]+(?:[^\"'<>]|\"[^\"]*\"|'[^']*')*>[[:space:]]*</[a-z0-9-]+>|<(?:[^\"'<>]|\"[^\"]*\"|'[^']*')*>|[^<]+|.");
+        Ok(opening_tag) <- Regex.compile("^<([a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)+)(?:[[:space:]]|/|>)")
+    } else { _ -> report_error("cannot read parent view " + name) };
+    when { Some({markup, instances}) <- children(tokens.find_all(html), pair, opening_tag, "", [], path, prefix, parent, kind) }
+    else { _ -> false };
+    when {
+        true <- instances != [];
+        [before, inside] <- markup.split(" ng-app>");
+        true <- not before.contains("{turlo_child_") and not markup.contains("<script");
+        names <- unique([c.name | c <- instances], []);
+        available <- [n | n <- names, Ok(fragment) <- [File.read_text(stage + "/" + n + "-child.terl.html")], not fragment.contains("<script") and not fragment.contains(" ng-app")];
+        true <- names == available
+    } else { _ -> report_error("views/" + name + ".terl requires one ng-app and paired live list tags without scripts") };
+    let imports = String.concat(["import " + app + ".turlo_views." + n + ".\n" | n <- names]);
+    let fields = String.join([c.slot + ": Template.Html" | c <- instances], ", ");
+    let input = if { parent == "" -> ""; _ -> ", turlo_input: " + kind };
+    let pass = if { parent == "" -> ""; _ -> ", turlo_input" };
+    let reads = String.join(["Some(" + c.slot + ") <- " + c.name + ".child(request, key, links" + c.argument + ")" | c <- instances], ";\n        ");
+    let args = String.join([c.slot + " = " + c.slot | c <- instances], ", ");
+    let source = "/** Generated by Turlo from views/" + name + ".terl. */\nmodule " + app + ".turlo_views." + name + ".\n"
+        + "import std.http.{Request, Response}.\nimport std.template.Template.\nimport std.core.Option.Some.\nimport turlo.live.EndpointFunctions.\n" + imports
+        + "\ntemplate BoundPage from \"./" + name + ".terl.html\" { " + fields + ", }.\n\n"
+        + "render_body(" + fields + "): Template.Html -> BoundPage(" + args + ").\n\n"
+        + "page(request: Request, key: String, links: EndpointFunctions.Binder" + input + "): Response ->\n"
+        + "    when { " + reads + " } else { _ -> Response.text(\"Unavailable\", 403) };\n"
+        + "    Response.html(render_body(" + String.join([c.slot | c <- instances], ", ") + ")).\n\n"
+        + "/** Render all children with the current request and shared server-selected scope. */\n"
+        + "pub render(request: Request, key: String" + input + ", seconds: Int = 300): Response ->\n"
+        + "    EndpointFunctions.render(request, (links: EndpointFunctions.Binder) -> page(request, key, links" + pass + "), seconds).\n";
+    when {
+        Ok(_) <- File.write_text(stage + "/" + name + ".terl", source);
+        Ok(_) <- File.write_text(stage + "/" + name + ".terl.html", before + " ng-app=\"turloLive\">" + inside + "\n<script defer src=\"/static/js/static/index.js\"></script>")
+    } else { _ -> report_error("cannot write parent view " + name) };
+    true.
+
+/** Validate the entire declaration before emitting any source files. */
+view(app: String, name: String, stage: String): Bool ->
+    when {
+        Ok(source) <- File.read_text("views/" + name + ".terl");
+        Some({imports, declaration}) <- source.split_once("template " + name + " ");
+        Ok(pattern) <- Regex.compile("(?s)^(?:from \"[.]/[a-zA-Z0-9_-]+[.]terl[.]html\"[[:space:]]+)?[{][[:space:]]*(?:([a-z][a-z0-9_]*)[[:space:]]*:[[:space:]]*String(?:[[:space:]]*=[[:space:]]*\"[^\"\\\\{}\\x00-\\x1f\\x7f]*\")?[[:space:]]*,[[:space:]]*)?([a-z][a-z0-9_]*)[[:space:]]*:[[:space:]]*([A-Z][a-zA-Z0-9_]*|Live\\[[A-Z][a-zA-Z0-9_]*\\]|Live\\[List\\[[A-Z][a-zA-Z0-9_]*\\]\\])(?:[[:space:]]*=[[:space:]]*Live[(]([a-z][a-z0-9_]*)[(]([a-z][a-z0-9_]*)?[)][)])?(?:[[:space:]]*,[[:space:]]*[a-z][a-z0-9_]*[[:space:]]*:[[:space:]]*Channel\\[[A-Z][a-zA-Z0-9_]*\\])?[[:space:]]*,?[[:space:]]*[}](?:[.]|[[:space:]]+-> html [{].*[}][.])[[:space:]]*$");
+        true <- declaration.starts_with("from ") != declaration.contains("-> html {");
+        model <- case pattern.capture(declaration, 1) { Some(value) -> value; None -> "" };
+        Some(prop) <- pattern.capture(declaration, 2);
+        Some(declared) <- pattern.capture(declaration, 3);
+        factory <- case pattern.capture(declaration, 4) { Some(value) -> value; None -> "" };
+        dependency <- case pattern.capture(declaration, 5) { Some(value) -> value; None -> "" };
+        true <- model == dependency;
+        Some(contract) <- list_input(declaration);
+        true <- model == "" or (contract.name == model and contract.fallback.byte_size() <= 258);
+        true <- factory == "" or declared.starts_with("Live[List[");
+        live <- declared.starts_with("Live[");
+        kind <- declared.replace("Live[List[", "").replace("Live[", "").replace("]", "");
+        Some(html) <- body(declaration.trim());
+        Ok(file) <- Regex.compile("^from \"[.]/([^\"]+)\"");
+        path <- case file.capture(declaration, 1) { Some(filename) -> "views/" + filename; None -> "views/" + name + ".terl" };
+        prefix <- case declaration.split_once("-> html {") { Some({head, _}) -> imports + "template " + name + " " + head + "-> html {"; None -> "" };
+        Some(origin) <- parse(html, path, prefix)
+    } else { _ -> report_error("views/" + name + ".terl expected a typed view declaration") };
+    when { Some(page) <- scan(origin.tokens, false, "", [], 0, path, prefix) } else { _ -> false };
+    when {
+        true <- write_origins(stage + "/" + name + ".origins", html, path, prefix, page)
+    } else { _ -> report_error("cannot write view locations for " + name) };
+    when {
+        Some(c) <- channel(declaration, page.html, imports, origin);
+        true <- c.prop == "" or (live and not declared.starts_with("Live[List[") and c.prop != prop)
+    } else { _ -> report_error("views/" + name + ".terl expected a Channel on a live record and ng-channel sections with a declared String field in ng-bind") };
+    when { true <- not declared.starts_with("Live[List[") }
+    else { _ -> list_view(app + ".turlo_views." + name, name, stage, imports.trim(), prop, kind, page, factory, model, contract.fallback, origin) };
+    when { [] <- [b | b <- page.bindings, b.key != prop and not b.key.starts_with(prop + ".")] }
+    else { [bad | _] -> report_error(bad.origin + " expected a field of " + prop); _ -> false };
+    when {
+        true <- live or page.bindings != [];
+        Some(projected) <- projection(c.html, prop, live)
+    } else { _ -> report_error("views/" + name + ".terl expected one typed prop and ng-get or ng-post with handler(prop.field), or Live[Record] with one ng-app root and a {prop.field} text binding") };
+    let owner = app + ".turlo_views." + name;
+    when {
+        Ok(_) <- File.write_text(stage + "/" + name + ".terl", generate(owner, name, imports.trim(), prop, kind, page, projected.fields, c));
+        Ok(_) <- File.write_text(stage + "/" + name + ".terl.html", projected.html)
+    } else { _ -> report_error("cannot write " + name) };
+    true.
+
+/** Stop on the first failed view and leave the last published set intact. */
+write_views(app: String, stage: String, names: List[String]): Bool ->
+    case names {
+        [] -> true;
+        [head | rest] -> view(app, head, stage) and write_views(app, stage, rest)
+    }.
+
+/** Publish one pair of routes across all view modules. */
+run(): Bool ->
+    when {
+        Some(app) <- Arguments.get(0);
+        Some(stage) <- Arguments.get(1);
+        Some(input) <- Arguments.get(2)
+    } else { _ -> false };
+    let names = [name | name <- input.split(","), name != ""];
+    when {
+        Ok(child_tag) <- Regex.compile("<[a-z][a-z0-9]*-[a-z]");
+        Ok(parent_header) <- Regex.compile("^[[:space:]]*template [A-Z][a-zA-Z0-9_]* (?:from \"[.]/[a-zA-Z0-9_-]+[.]terl[.]html\"[[:space:]]+)?[{][[:space:]]*(?:[a-z][a-z0-9_]*[[:space:]]*:[[:space:]]*(?:String|Int|Bool)[[:space:]]*,?[[:space:]]*)?[}](?:[.][[:space:]]*$|[[:space:]]+-> html [{])");
+        parents <- [{n, decl} | n <- names, Ok(text) <- [File.read_text("views/" + n + ".terl")], Some({_, decl}) <- [text.split_once("template " + n + " ")], [_] <- [parent_header.find_all(text)], Some(markup) <- [body(decl.trim())], [_ | _] <- [child_tag.find_all(markup)]];
+        leaves <- [n | n <- names, [p | {p, _} <- parents, p == n] == []];
+        true <- write_views(app, stage, leaves);
+        [] <- [n | {n, decl} <- parents, false <- [parent_view(app, n, stage, decl)]]
+    } else { _ -> false };
+    let prefix = app + ".turlo_views.";
+    let imports = String.concat(["import " + prefix + name + ".\n" | name <- leaves]);
+    let actions = String.join([name + ".turlo_actions()" | name <- leaves], ").concat(");
+    let feeds = String.join([name + ".turlo_feeds()" | name <- leaves], ").concat(");
+    let channels = [n | n <- names, Ok(code) <- [File.read_text(stage + "/" + n + ".terl")], code.contains("pub turlo_channels(")];
+    let wrap = String.concat([n + ".turlo_channels(" | n <- channels]);
+    let close = String.concat([")" | _ <- channels]);
+    let source = "/** Generated registry of Turlo views. */\nmodule " + prefix + "Endpoints.\n\n"
+        + "import std.http.Router.\nimport turlo.live.Live.\nimport turlo.live.EndpointFunctions.\n" + imports
+        + "\n/** Mount all generated actions once on this router. */\n"
+        + "pub mount(router: Router): Router -> " + wrap + "Live.mount(EndpointFunctions.mount(router, (" + actions + ")), (" + feeds + "))" + close + ".\n";
+    when { Ok(_) <- File.write_text(stage + "/Endpoints.terl", source) }
+    else { _ -> report_error("cannot write view registry") };
+    true.
+
+assert(run());
+Unit.

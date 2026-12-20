@@ -1,0 +1,126 @@
+#!/usr/bin/env -S terlc run
+/** Verify arbitrary offsets on mapped, ranked and combined reads against PostgreSQL. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.ProductDescending.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Write a single line per completed statement with its placeholder count. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** The trace contains one line for each SQL statement plus a trailing newline. */
+reads(path: String, expected: Int): Bool ->
+    when { Ok(sql) <- File.read_text(path) } else { _ -> false };
+    sql.split("\n").length() == expected + 1.
+
+/** Inspection must match the executed statement and never issue a query itself. */
+inspect(pool: Pool, path: String): Bool ->
+    let all = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path))).query();
+    let ranked = all.filter(Product.by_warehouse("west")).rank_by([Product.by_code("d")]);
+    let union = all.filter(Product.by_code("a")).union_all(all.filter(Product.by_warehouse("west")));
+    let invalid = all.union(Product.bind(pool, "beta").query());
+    let ranking = ranked.statement();
+    when {
+        true <- Json.encode(ranking.params).to_string() == Json.encode(["gamma", "d", "west"]).to_string();
+        Ok(combined) <- union.statement();
+        true <- Json.encode(combined.params).to_string() == Json.encode(["gamma", "a", "west"]).to_string();
+        Err(_) <- invalid.statement();
+        Err(_) <- invalid.get();
+        Err(_) <- invalid.take_projected(0, Product.column_code());
+        Err(_) <- ranked.take_projected(1, Product.column_code(), offset = -1);
+        Ok([]) <- ranked.take_projected(0, Product.column_code());
+        false <- File.exists(path);
+        Ok([d, a]) <- ranked.get();
+        true <- d.key.code == "d" and a.key.code == "a";
+        Ok([one, two, last]) <- union.get();
+        true <- one.key.code == "a" and two.key.code == "a" and last.key.code == "d";
+        Ok(log) <- File.read_text(path)
+    } else { _ -> false };
+    log == "3 " + ranking.sql + "\n3 " + combined.sql + "\n".
+
+/** Preserve nulls, aliases, duplicate keys and physical sort fields outside the projection. */
+project(pool: Pool, path: String): Bool ->
+    let all = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path))).query();
+    let stores = Warehouse.bind(pool, "gamma").query().order_by_label();
+    let ranked = all.filter(Product.field_quantity().greater_than(0)).order_by(ProductDescending).rank_by([Product.by_code("b")]);
+    let west = all.filter(Product.by_warehouse("west"));
+    let fields = Product.column_code().and_select(Product.column_description());
+    when {
+        Ok([{"d", None}, {"c", None}, {"a", Some("")}]) <- ranked.take_projected(3, fields, offset = 1);
+        Ok(log) <- File.read_text(path);
+        true <- log.starts_with("5 SELECT code, ") and log.contains("LIMIT $4 OFFSET $5")
+            and not log.contains("revision") and not log.contains("gamma");
+        Ok(["a", "d"]) <- west.union_all(west).take_projected(2, Product.column_code(), offset = 1);
+        Ok([Some("")]) <- west.take_projected(1, Product.column_description());
+        Ok([]) <- ranked.take_projected(1, fields, offset = 9223372036854775807);
+        Ok(["Central", "Annex"]) <- stores.rank_by([Warehouse.by_depot("main")]).take_projected(2, Warehouse.column_label());
+        Ok([store, other]) <- stores.union(stores).get();
+        true <- store.key.depot == "west" and other.key.depot == "main"
+    } else { _ -> false };
+    reads(path, 4).
+
+/** Apply filters before ranking. Check key ties and SQL NULL as a partition. */
+
+check(pool: Pool, path: String): Bool ->
+    let all = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path))).query();
+    let sorted = all.filter(Product.field_quantity().greater_than(0)).order_by_quantity(true).order_by(ProductDescending);
+    let ranked = all.rank_by([Product.by_code("d")]);
+    let first = all.filter(Product.by_quantity(5));
+    let west = all.filter(Product.has_warehouse([Warehouse.by_label("Annex")]));
+    when {
+        Err(_) <- sorted.take(-1);
+        Err(_) <- ranked.take(1, offset = -1);
+        Ok([]) <- sorted.take(0);
+        Err(_) <- first.union(Product.bind(pool, "beta").query()).take(0);
+        false <- File.exists(path);
+        Ok([c,b]) <- sorted.take(2, offset = 1);
+        true <- c.key.code == "c" and b.key.code == "b";
+        Ok(sql) <- File.read_text(path);
+        true <- sql.starts_with("4 WITH filtered") and sql.contains("LIMIT $3 OFFSET $4")
+            and not sql.contains("count(*)") and not sql.contains("gamma");
+        Ok([d]) <- sorted.take(1);
+        true <- d.key.code == "d";
+        Ok([last]) <- sorted.take(5, offset = 3);
+        true <- last.key.code == "a";
+        Ok([]) <- sorted.take(2, offset = 9223372036854775807);
+        Ok([a,second]) <- ranked.take(2, offset = 1);
+        true <- a.key.code == "a" and second.key.code == "b";
+        Ok([one,two]) <- first.union(west).take(2, offset = 1);
+        true <- one.key.code == "b" and two.key.code == "c";
+        Ok([repeat, next]) <- first.union_all(west).take(2, offset = 1);
+        true <- repeat.key.code == "a" and next.key.code == "b"
+    } else { _ -> false };
+    reads(path, 7).
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-offsets")
+    } else { _ -> false };
+    let records = check(pool, root + "/trace");
+    let plans = inspect(pool, root + "/plans");
+    let fields = project(pool, root + "/fields");
+    let removed = Directory.remove_all(root);
+    assert(records);
+    assert(plans);
+    assert(fields);
+    removed == Ok(Unit).
+
+assert(run());
+println("Offset projections, ranked and union statement inspection, stable ties, scope and duplicate handling passed").

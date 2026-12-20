@@ -1,0 +1,150 @@
+/** Typed boolean conditions for a single scoped SQL join. */
+module turlo.orm.JoinConditions.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.data.Json.
+import std.db.Postgres.Row.
+import turlo.orm.Joins.
+import turlo.orm.Joins.{JoinComparison, InnerJoin, LeftJoin, RightJoin}.
+import turlo.orm.Queries.{Group, GroupPart}.
+import turlo.orm.Projections.Projection.
+import turlo.orm.Subqueries.{Deferred, Statement}.
+
+/** A generated operand keeps the key type, filter, projection and result model together. */
+pub type Operand[Scope, V, Filter, Field, Record] = {
+    types: List[{Scope, V}],
+    name: String,
+    columns: String,
+    from_sql: String,
+    predicate: (Filter) -> Deferred,
+    field: (Field) -> String,
+    read: (Row, String) -> Result[Option[Record], Error],
+}.
+
+/** One mapped comparison or a bound predicate evaluated in its source. */
+struct JoinTerm {left: Option[Deferred], right: Option[Deferred], operator: String}.
+
+/** An immutable match expression. L and R are the two model-specific filter types. */
+pub struct On[Scope, L, R, Field, T] {
+    #terms: Group[JoinTerm],
+    #left: (L) -> Deferred,
+    #right: (R) -> Deferred,
+    #field: (Field) -> String,
+    #columns: String,
+    #from: String,
+    #read: (Row, String) -> Result[Option[T], Error],
+    #scope: List[Scope],
+}.
+
+/** Mapped columns have no bindings of their own. */
+column(name: String): Deferred ->
+    Deferred((params: List[Json]) -> {sql: name, params: params}).
+
+/** Start one match between generated fields with the same scope and scalar type. */
+pub compare[Scope, L, R, Field, T, V](left: String, predicate: (L) -> Deferred,
+    right: Operand[Scope, V, R, Field, T], comparison: JoinComparison): On[Scope, L, R, Field, T] ->
+    let term = JoinTerm(left = Some(column(left)), right = Some(column(right.name)), operator = Joins.operator(comparison));
+    On { #terms: Group[JoinTerm](term), #left: predicate, #right: right.predicate, #field: right.field,
+        #columns: right.columns, #from: right.from_sql, #read: right.read, #scope: List[Scope]() }.
+
+/** Preserve both sources when combining conditions. */
+replace[Scope, L, R, Field, T](on: On[Scope, L, R, Field, T], terms: Group[JoinTerm]): On[Scope, L, R, Field, T] ->
+    On { #terms: terms, #left: on.#left, #right: on.#right, #field: on.#field, #columns: on.#columns,
+        #from: on.#from, #read: on.#read, #scope: on.#scope }.
+
+/** Require a nested condition on the same pair of models. */
+pub (on: On[Scope, L, R, Field, T]) and_on(other: On[Scope, L, R, Field, T]): On[Scope, L, R, Field, T] ->
+    replace(on, on.#terms.and_where(other.#terms)).
+
+/** Require a bound left predicate within ON, retaining unmatched outer rows. */
+pub (on: On[Scope, L, R, Field, T]) and_left(filter: L): On[Scope, L, R, Field, T] ->
+    let build = on.#left;
+    let term = Group[JoinTerm](JoinTerm(left = Some(build(filter)), right = None, operator = ""));
+    replace(on, on.#terms.and_where(term)).
+
+/** Require a bound right predicate within ON, retaining unmatched outer rows. */
+pub (on: On[Scope, L, R, Field, T]) and_right(filter: R): On[Scope, L, R, Field, T] ->
+    let build = on.#right;
+    let term = Group[JoinTerm](JoinTerm(left = None, right = Some(build(filter)), operator = ""));
+    replace(on, on.#terms.and_where(term)).
+
+/** Accept as an alternative a nested condition on the same pair of models. */
+pub (on: On[Scope, L, R, Field, T]) or_on(other: On[Scope, L, R, Field, T]): On[Scope, L, R, Field, T] ->
+    replace(on, on.#terms.or_where(other.#terms)).
+
+/** Accept as an alternative a bound left predicate within ON, retaining unmatched outer rows. */
+pub (on: On[Scope, L, R, Field, T]) or_left(filter: L): On[Scope, L, R, Field, T] ->
+    let build = on.#left;
+    let term = Group[JoinTerm](JoinTerm(left = Some(build(filter)), right = None, operator = ""));
+    replace(on, on.#terms.or_where(term)).
+
+/** Accept as an alternative a bound right predicate within ON, retaining unmatched outer rows. */
+pub (on: On[Scope, L, R, Field, T]) or_right(filter: R): On[Scope, L, R, Field, T] ->
+    let build = on.#right;
+    let term = Group[JoinTerm](JoinTerm(left = None, right = Some(build(filter)), operator = ""));
+    replace(on, on.#terms.or_where(term)).
+
+/** Decode only when an outer join produced a matching target. */
+projected[Field, U](row: Row, suffix: String, projection: Projection[Field, U]): Result[Option[U], Error] ->
+    when { Ok(matched) <- row.bool("__matched" + suffix) } else { Err(reason) -> Err(reason) };
+    when { true <- matched } else { _ -> Ok(None) };
+    when {
+        Ok(data) <- row.json("__related" + suffix);
+        Ok(value) <- projection.read_snapshot(data)
+    } else { Err(reason) -> Err(reason) };
+    Ok(Some(value)).
+
+/** Return just the requested target fields. Internal comparison keys are excluded from the snapshot. */
+pub (on: On[Scope, L, R, Field, T]) select[U](projection: Projection[Field, U]): On[Scope, L, R, Field, U] ->
+    let sql = on.#field;
+    let columns = String.join([sql(item) | item <- projection.fields()], ", ");
+    On { #terms: on.#terms, #left: on.#left, #right: on.#right, #field: on.#field, #columns: columns,
+        #from: on.#from, #read: (row: Row, suffix: String) -> projected(row, suffix, projection), #scope: on.#scope }.
+
+/** Internal output columns, match expression and accumulated parameter bindings. */
+type Rendered = {left: String, right: String, test: String, hidden: String, params: List[Json]}.
+
+/** Render a side inside its own source so mapped expressions and nested filters remain unambiguous. */
+side(source: Option[Deferred], params: List[Json], alias: String): Statement ->
+    case source {
+        None -> {sql: "", params: params};
+        Some(value) -> let plan = value.statement(params);
+            {sql: ", (" + plan.sql + ") AS " + alias, params: plan.params}
+    }.
+
+/** Allocate one internal alias per comparison, respecting the original parentheses. */
+render(parts: List[GroupPart[JoinTerm]], index: Int, acc: Rendered): Rendered ->
+    case parts {
+        [] -> acc;
+        [part | rest] -> case part.operand {
+            None -> render(rest, index, {left: acc.left, right: acc.right, test: acc.test + part.symbol,
+                hidden: acc.hidden, params: acc.params});
+            Some(term) ->
+                let alias = "__on" + index.to_string();
+                let a = side(term.left, acc.params, alias);
+                let b = side(term.right, a.params, alias);
+                let first = if { a.sql == "" -> ""; _ -> "p." + alias };
+                let second = if { b.sql == "" -> ""; _ -> "r." + alias };
+                let hidden = if { b.sql == "" -> acc.hidden; _ -> acc.hidden + ", '" + alias + "'" };
+                render(rest, index + 1, {left: acc.left + a.sql, right: acc.right + b.sql,
+                    test: acc.test + first + term.operator + second, hidden: hidden, params: b.params})
+        }
+    }.
+
+/** Render the two scoped sources and their single match expression before pagination. */
+pub (on: On[Scope, L, R, Field, T]) plan(columns: String, root: Statement, form: InnerJoin | LeftJoin | RightJoin): Statement ->
+    let parts = render(on.#terms.parts(), 1, {left: "", right: "", test: "", hidden: "'__tie'", params: root.params});
+    let left = "SELECT " + columns + parts.left + root.sql;
+    let right = "SELECT " + on.#columns + parts.right + on.#from;
+    let mode = case form { LeftJoin -> " LEFT JOIN "; RightJoin -> " RIGHT JOIN "; _ -> " INNER JOIN " };
+    let sql = "SELECT p.*, p.__left_key IS NOT NULL AS __left_present, r.__tie, r.__tie IS NOT NULL AS __matched, "
+        + "to_jsonb(r) - ARRAY[" + parts.hidden + "] AS __related FROM (" + left + ") p" + mode + "(" + right + ") r ON " + parts.test;
+    {sql: sql, params: parts.params}.
+
+/** Supply the decoder associated with the selected target shape. */
+pub (on: On[Scope, L, R, Field, T]) reader(): (Row, String) -> Result[Option[T], Error] ->
+    on.#read.

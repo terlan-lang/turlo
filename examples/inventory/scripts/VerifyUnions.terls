@@ -1,0 +1,165 @@
+#!/usr/bin/env -S terlc run
+/** Check model identity, multiplicity, binding order and isolation of scoped unions. */
+import inventory.{Product, Profile, Warehouse}.
+import inventory.Profile.NewProfile.
+import inventory.Product.{IncompatibleProductUnion, ProductDescending}.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.http.Request.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Each statement appends just its shape and binding count. */
+struct Trace { path: String }.
+
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** Later branches cannot widen the project or swap database handles. */
+isolation(pool: Pool, other: Pool, path: String): Bool ->
+    let first = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path))).query();
+    let outside = Product.bind(pool, "beta").query();
+    let foreign = Product.bind(other, "gamma").query();
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Err(scope) <- first.union(outside).rank_by([Product.by_code("b")]).fetch(page);
+        Err(handle) <- first.union_all(first).order_by(Product.field_quantity()).union(foreign).select(Product.column_code());
+        Err(simple) <- first.union_all(outside).simple(page)
+    } else { _ -> false };
+    scope.code == IncompatibleProductUnion and handle.code == IncompatibleProductUnion
+        and simple.code == IncompatibleProductUnion and not File.exists(path).
+
+/** Both branches match a. Distinct product keys can have the same quantity. */
+products(pool: Pool, path: String): Bool ->
+    let all = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path))).query();
+    let left = all.filter(Product.by_quantity(5)).order_by(ProductDescending);
+    let right = all.filter(Product.has_warehouse([Warehouse.by_label("Annex")]));
+    let empty = all.filter(Product.by_code("' OR true --"));
+    when {
+        Ok(["d", "c", "b", "a"]) <- left.union(right).select(Product.column_code());
+        Ok(sql) <- File.read_text(path);
+        true <- sql.starts_with("3 SELECT code FROM public.products") and sql.split("\n").length() == 2;
+        true <- sql.contains(" UNION ") and sql.contains("quantity IS NOT DISTINCT FROM $2")
+            and sql.contains("display_name IS NOT DISTINCT FROM $3") and not sql.contains("Annex");
+        Ok([6, 5, 5, 5]) <- left.union(right).select(Product.column_quantity());
+        Ok(["d", "c", "b", "a", "a"]) <- left.union_all(right).select(Product.column_code());
+        Ok(["d", "c", "b", "a"]) <- left.union_all(right).union(empty).select(Product.column_code());
+        Ok(["d", "c", "b", "a", "a"]) <- left.union(right).union_all(all.filter(Product.by_code("a"))).select(Product.column_code());
+        Ok([]) <- empty.union(empty).select(Product.column_code());
+        Ok(log) <- File.read_text(path)
+    } else { _ -> false };
+    log.contains(" UNION ALL ") and log.split("\n").length() == 7 and not log.contains("' OR true").
+
+/** Rank the combined keys once. Projection and branch parameters cannot overlap. */
+ranked(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    let left = rows.filter(Product.by_quantity(5)).order_by(ProductDescending);
+    let right = rows.filter(Product.by_warehouse("west"));
+    let combined = left.union_all(right);
+    let priority = combined.rank_by([Product.by_code("b")]);
+    let codes = Product.column_code();
+    let quantity = Product.field_quantity();
+    let scalar = quantity.values([Product.by_code("d")]).scalar();
+    when { Ok(page) <- Pagination(default_size = 2).read(Request()) } else { _ -> false };
+    when {
+        Ok(plan) <- priority.statement();
+        true <- plan.sql.contains("CASE WHEN") and plan.sql.contains("UNION ALL") and plan.sql.contains("ORDER BY __priority ASC");
+        true <- Json.encode(plan.params).to_string() == "[\"gamma\",\"b\",5,\"west\"]";
+        Ok(["b", "d", "c", "a", "a"]) <- priority.select(codes);
+        Ok(["d", "c", "b", "a", "a"]) <- combined.select(codes);
+        Ok(["b", "d", "c", "a"]) <- priority.union(right).select(codes);
+        Ok(["b", "b", "d", "c", "a", "a"]) <- priority.union_all(rows.filter(Product.by_code("b"))).select(codes);
+        Ok(Some("b")) <- priority.first(codes);
+        Ok([b, d, _, _, _]) <- priority.get();
+        true <- b.key.code == "b" and d.key.code == "d";
+        Ok(["d", "c"]) <- priority.take_projected(2, codes, offset = 1);
+        Ok([c]) <- priority.take(1, offset = 2);
+        true <- c.key.code == "c";
+        Ok([{"b", false}, {"d", true}, {"c", false}, {"a", false}, {"a", false}]) <- priority.select_match(codes, Product.by_code("d"));
+        Ok([{"b", Some(6)}, {"d", Some(6)}, _, _, _]) <- priority.select_with(codes, scalar);
+        Ok([{"b", Some(8)}, {"d", Some(9)}, _, _, _]) <- priority.select_related(codes, quantity.plus(3));
+        Ok(["c", "b", "a", "a", "d"]) <- priority.order_by(quantity).select(codes);
+        Ok(["c", "b", "a", "a", "d"]) <- combined.order_by(quantity.minus(2)).select(codes);
+        Ok(["d", "c", "b", "a", "a"]) <- combined.order_by(quantity.minus(2), descending = true).select(codes);
+        Ok(["d", "c", "b", "a", "a"]) <- combined.rank_by([Product.by_code("' OR true --")]).select(codes);
+        Ok(["d", "c", "b", "a", "a"]) <- priority.rank_by([]).select(codes);
+        Ok(["a", "b", "c", "d"]) <- left.union(right).order_by(Product.field_code().uppercase()).select(codes);
+        Ok(start) <- rows.order_by(quantity, descending = true).keyset(2);
+        [largest, next] <- start.data;
+        true <- largest.key.code == "d" and next.key.code == "a";
+        Ok(finish) <- rows.order_by(quantity, descending = true).keyset(2, start.next);
+        [third, fourth] <- finish.data;
+        true <- third.key.code == "b" and fourth.key.code == "c";
+        Ok(result) <- priority.fetch(page);
+        [first, second] <- result.body().data;
+        true <- result.body().total == 5 and first.key.code == "b" and second.key.code == "d";
+        Ok(simple) <- priority.simple(page);
+        [head, _] <- simple.data;
+        true <- head.key.code == "b" and simple.has_more
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+windows(pool: Pool): Bool ->
+    let all = Product.bind(pool, "gamma").query();
+    let left = all.filter(Product.by_quantity(5)).order_by_warehouse();
+    let right = all.filter(Product.by_code("c").or_where(Product.by_code("d")));
+    let combined = left.union_all(right);
+    when {
+        Ok(first) <- Pagination(default_size = 2).read(Request());
+        Ok(second) <- Pagination(default_size = 2).read(Request(query_string = "page=2"));
+        Ok(past) <- Pagination(default_size = 2).read(Request(query_string = "page=4"));
+        Ok(start) <- combined.fetch(first);
+        [b, c] <- start.body().data;
+        Ok(next) <- combined.simple(second);
+        [again, a] <- next.data;
+        Ok(end) <- combined.fetch(past);
+        Ok(unique) <- left.union(right).simple(second);
+        [x, y] <- unique.data
+    } else { _ -> false };
+    start.body().total == 5 and b.key.code == "b" and c.key.code == "c"
+        and again.key == c.key and a.key.code == "a" and next.has_more
+        and end.body().total == 5 and end.body().data == []
+        and x.key.code == "a" and y.key.code == "d" and not unique.has_more.
+
+/** Whole-record equality would fail for the PostgreSQL json notes column. */
+documents(pool: Pool): Bool ->
+    let mapper = Profile.bind(pool, "unions");
+    let all = mapper.query();
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(_) <- mapper.create(NewProfile("a", Json.object()).with_notes(Some(Json.null())));
+        Ok(_) <- mapper.create(NewProfile("b", Json.object()));
+        Ok(result) <- all.union(all.filter(Profile.by_slug("a"))).fetch(page);
+        [a, b] <- result.body().data;
+        Some(document) <- a.value.notes;
+        None <- b.value.notes;
+        Ok(["b", "a"]) <- all.union(all).order_by(Profile.field_slug(), descending = true).select(Profile.column_slug());
+        Ok(["a", "a", "b"]) <- all.union_all(all.filter(Profile.by_slug("a"))).select(Profile.column_slug())
+    } else { _ -> false };
+    document.is_null() and result.body().total == 2.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(other) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-unions")
+    } else { _ -> false };
+    let passed = isolation(pool, other, root + "/rejected") and products(pool, root + "/queries")
+        and ranked(pool) and windows(pool) and documents(pool);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Scoped UNION and UNION ALL, stable pages, projections, JSON records and database isolation passed").

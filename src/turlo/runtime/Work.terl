@@ -1,0 +1,65 @@
+/** A monotonic deadline shared by cooperating actors and retry attempts in one VM. */
+module turlo.runtime.Work.
+
+import std.core.{Int, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.service.Context.
+import std.service.Context.Deadline.
+import std.time.Clock.
+
+/** The requested duration was nonpositive or its nanosecond deadline would overflow. */
+pub type InvalidTimeout.
+/** A process-local deadline for cooperative work. Pass the same budget through retries and
+ * local actor messages.
+ */
+pub struct Budget { #end: Deadline }.
+
+/** Use the earlier of the supplied monotonic deadline and the active host deadline. Without
+ * a host deadline keep the supplied value.
+ */
+pub constructor Budget {
+    /** Apply the tighter deadline. */
+    (end: Deadline): Budget ->
+        when { Some(request) <- Context.current(); Some(host) <- request.deadline }
+        else { None -> Budget { #end: end } };
+        if {
+            host.monotonic_ns < end.monotonic_ns -> Budget { #end: host };
+            _ -> Budget { #end: end }
+        }
+}.
+
+/** Build a budget from a positive millisecond duration, capped by the active host deadline.
+ * Return InvalidTimeout on invalid input or arithmetic overflow.
+ */
+pub within_ms(milliseconds: Int): Result[Budget, InvalidTimeout] ->
+    if {
+        milliseconds <= 0 -> Err(InvalidTimeout);
+        _ -> when {
+            Some(duration) <- milliseconds.checked_mul(1_000_000);
+            Some(end) <- Clock.monotonic_time_ns().checked_add(duration)
+        } else { None -> Err(InvalidTimeout) };
+        Ok(Budget(Deadline(monotonic_ns = end)))
+    }.
+
+/** Return the effective monotonic deadline for propagation within this VM. */
+pub (budget: Budget) deadline(): Deadline -> budget.#end.
+
+/** Return false when the host request is cancelled or the deadline has elapsed. Call again
+ * after any blocking operation.
+ */
+pub (budget: Budget) active(): Bool ->
+    not Context.cancelled() and not budget.#end.expired().
+
+/** Return the remaining milliseconds, rounding positive fractions up. Zero means cancelled
+ * or expired.
+ */
+pub (budget: Budget) remaining_ms(): Int ->
+    let left = budget.#end.remaining_ns();
+    if { left == 0 or Context.cancelled() -> 0; _ -> (left - 1) div 1_000_000 + 1 }.
+
+/** Accept a nonnegative delay only when time would remain for another attempt. Recheck
+ * active after waking.
+ */
+pub (budget: Budget) allows_delay(milliseconds: Int): Bool ->
+    milliseconds >= 0 and budget.remaining_ms() > milliseconds.

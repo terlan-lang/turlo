@@ -1,0 +1,81 @@
+#!/usr/bin/env -S terlc run
+/** Exercise factory attachment, target creation and rollback on a scoped join. */
+import inventory.{Warehouse, Product, Stock}.
+import inventory.Warehouse.{NewWarehouse, WarehouseCreation, WarehouseRecord}.
+import inventory.Product.{NewProduct, ProductCreation, ProductRecord}.
+import inventory.Stock.{StockAttributes, StockPivot, StockScopeMismatch}.
+import postgres.Driver.connect.
+import std.core.Error.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.PooledSession.
+import turlo.orm.Factories.{Factory, Fake, InvalidCount}.
+
+/** Distinct codes per owner and sequence, with a mix of defaults and overrides. */
+locations(owner: ProductRecord): Factory[{draft: NewWarehouse, pivot: StockAttributes}] ->
+    Factory((fake: Fake) -> {
+        draft: NewWarehouse(fake.numbered(owner.key.code + "-"), "Dock"),
+        pivot: if {
+            fake.sequence == 2 -> StockAttributes();
+            _ -> StockAttributes().with_priority(fake.sequence).with_bin(Some(fake.numbered("B")))
+        }
+    }).
+
+/** Fail the second link after both new targets have been inserted. */
+rejected(owner: ProductRecord): Factory[{draft: NewWarehouse, pivot: StockAttributes}] ->
+    Factory((fake: Fake) -> {
+        draft: NewWarehouse(fake.numbered(owner.key.code + "-"), "Rejected"),
+        pivot: StockAttributes().with_priority(1 - fake.sequence)
+    }).
+
+goods(owner: WarehouseRecord): Factory[NewProduct] ->
+    Factory((fake: Fake) -> NewProduct(fake.numbered(owner.key.depot + "-"), owner.key.depot)).
+
+verify(pool: Pool): Bool ->
+    let storage = PooledSession(pool);
+    let scope = "pivot-factories";
+    let links = Stock.bind(pool, scope);
+    let sites = Factory((fake: Fake) -> NewWarehouse(fake.numbered("w"), "Warehouse"));
+    let products = Factory((fake: Fake) -> NewProduct(fake.numbered("p"), "w1"));
+    when { Ok([one, two]) <- Warehouse.seed_in(storage, scope, sites, 2) } else { _ -> false };
+    let first = StockPivot(two.key).with_priority(8).with_bin(Some("shelf"));
+    let graph = ProductCreation()
+        .after_creating(Stock.attach_warehouse([one.key, one.key]))
+        .after_creating(Stock.attach_warehouse_with([first, first.with_priority(5)]))
+        .after_creating(Stock.seed_warehouse_with(locations, 2, 2));
+    when {
+        Ok([a, b]) <- graph.seed(storage, scope, products, 2);
+        Ok([4, 4]) <- links.count_for_product([a.key, b.key]);
+        Ok([[plain]]) <- links.for_product([a.key], [Stock.by_warehouse("w1")]);
+        true <- plain.value.priority == 0 and plain.value.bin == None;
+        Ok([[existing]]) <- links.for_product([b.key], [Stock.by_warehouse("w2")]);
+        true <- existing.value.priority == 8 and existing.value.bin == Some("shelf");
+        Ok([[defaults]]) <- links.for_product([a.key], [Stock.by_warehouse("p1-2")]);
+        true <- defaults.value.priority == 0 and defaults.value.bin == None;
+        Ok([[custom]]) <- links.for_product([b.key], [Stock.by_warehouse("p2-3")]);
+        true <- custom.value.priority == 3 and custom.value.bin == Some("B3");
+        Ok([west]) <- WarehouseCreation().after_creating(Stock.seed_product(goods, 2)).seed(storage, scope, sites, 1, 3);
+        Ok([2]) <- links.count_for_warehouse([west.key]);
+        Err(Error {code: StockScopeMismatch, message: _}) <- ProductCreation()
+            .after_creating(Stock.attach_warehouse([{tenant: "other", depot: "w1"}])).seed(storage, scope, products, 1, 4);
+        Err(Error {code: InvalidCount, message: _}) <- ProductCreation()
+            .after_creating(Stock.seed_warehouse_with(locations, -1)).seed(storage, scope, products, 1, 4);
+        Err(_) <- ProductCreation().after_creating(Stock.attach_warehouse([one.key]))
+            .after_creating(Stock.seed_warehouse_with(rejected, 2)).seed(storage, scope, products, 1, 4);
+        Ok(None) <- Product.bind(pool, scope).find("p4");
+        Ok(None) <- Warehouse.bind(pool, scope).find("p4-1");
+        Ok(None) <- Warehouse.bind(pool, scope).find("p4-2");
+        Ok(10) <- links.query().count()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    verify(pool).
+
+assert(run());
+println("Factory pivot attachments, defaults, generated targets and rollback passed").

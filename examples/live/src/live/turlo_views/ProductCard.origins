@@ -1,0 +1,7 @@
+slot product.title views/product-card.terl.html:13:24
+slot product.quantity views/product-card.terl.html:14:17
+slot product.description views/product-card.terl.html:16:47
+handler check_stock views/product-card.terl.html:18:21
+key product.code views/product-card.terl.html:18:33
+handler reserve views/product-card.terl.html:19:22
+key product.code views/product-card.terl.html:19:30

@@ -1,0 +1,66 @@
+#!/usr/bin/env -S terlc run
+import std.core.{Error, String, Result}.
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.http.Request.
+import std.io.Console.println.
+import tasks.{Configuration, Http, Store}.
+import tasks.TaskRow.{contains_title, TaskRowDescending}.
+import tasks.Store.{TaskQuery, ReadTasks, Task, TaskPage}.
+import turlo.orm.Pagination.{Page, Cursor}.
+import turlo.testing.TestClient.TestClient.
+
+type UnexpectedRead.
+counted(selection: TaskQuery, page: Page): Result[TaskPage, Error] ->
+    let project = selection.scope;
+    let matching = case selection.predicates { [predicate] -> predicate.same_as(contains_title("Sam's")); _ -> false };
+    if {
+        project == "listing" and selection.order == TaskRowDescending and matching ->
+            Ok({data: [], total: 0});
+        project == "listing" and page.number() == 2 and page.limit() == 2 and page.offset() == 2 ->
+            Ok({data: [{id: 3, project: project, title: "Third"}], total: 3});
+        page.number() == 10 -> Ok({data: [], total: 3});
+        page.number() == 3 -> Ok({data: [], total: 100});
+        _ -> Err(Error(UnexpectedRead, "Private read failure"))
+    }.
+seek(selection: TaskQuery, cursor: Cursor): Result[List[Task], Error] ->
+    if {
+        selection.scope == "listing" and cursor.boundary() == Some(3) and cursor.fetch_limit() == 2 ->
+            Ok([{id: 4, project: "listing", title: "Fourth"}, {id: 6, project: "listing", title: "Sixth"}]);
+        cursor.boundary() == Some(4) -> Ok([{id: 4, project: "listing", title: "Repeated"}]);
+        _ -> Err(Error(UnexpectedRead, "Private cursor failure"))
+    }.
+type FakeReader.
+impl ReadTasks for FakeReader {
+    (reader: FakeReader) counted(selection: TaskQuery, page: Page): Result[TaskPage, Error] -> counted(selection, page).
+    (reader: FakeReader) seek(selection: TaskQuery, cursor: Cursor): Result[List[Task], Error] -> seek(selection, cursor).
+}.
+let settings = Configuration.parse(Some(Hash.sha256("listing-token")), Some("listing"), None);
+let client = TestClient(Http.router_with(settings, Store.writer(None), FakeReader));
+let headers = [{"authorization", "Bearer listing-token"}];
+let cursor_response = client.send(Request(path = "/projects/listing/tasks", query_string = "cursor=3&per_page=1", headers = headers));
+assert(cursor_response.body_text() == Some(Json.encode({data: [{id: 4, project: "listing", title: "Fourth"}], per_page: 1, next_cursor: 4}).to_string()));
+assert(client.send(Request(path = "/projects/listing/tasks", query_string = "cursor=4", headers = headers)).status_code() == 503);
+assert(client.send(Request(path = "/projects/listing/tasks", query_string = "cursor=start", headers = headers)).status_code() == 503);
+assert(client.send(Request(path = "/projects/other/tasks", query_string = "cursor=bad", headers = headers)).status_code() == 403);
+assert(client.send(Request(path = "/projects/listing/tasks", query_string = "title=Sam%27s&sort=-id", headers = headers)).status_code() == 200);
+assert(client.send(Request(path = "/projects/listing/tasks", query_string = "sort=unknown", headers = headers)).status_code() == 422);
+assert(client.send(Request(path = "/projects/other/tasks", query_string = "sort=unknown", headers = headers)).status_code() == 403);
+let response = client.send(Request(path = "/projects/listing/tasks", query_string = "page=2&per_page=2", headers = headers));
+assert(response.status_code() == 200);
+assert(response.body_text() == Some(Json.encode({data: [{id: 3, project: "listing", title: "Third"}], page: 2, per_page: 2, total: 3, last_page: 2, has_more: false}).to_string()));
+let empty = client.send(Request(path = "/projects/listing/tasks", query_string = "page=10&per_page=2", headers = headers));
+assert(empty.body_text() == Some(Json.encode({data: [], page: 10, per_page: 2, total: 3, last_page: 2, has_more: false}).to_string()));
+let inconsistent = client.send(Request(path = "/projects/listing/tasks", query_string = "page=3", headers = headers));
+assert(inconsistent.status_code() == 503);
+assert(inconsistent.body_text() == Some(Json.encode({error: "storage_unavailable"}).to_string()));
+assert(client.send(Request(path = "/projects/listing/tasks", query_string = "page=0")).status_code() == 401);
+assert(client.send(Request(path = "/projects/other/tasks", query_string = "page=0", headers = headers)).status_code() == 403);
+assert(client.send(Request(path = "/projects/listing/tasks", query_string = "page=0", headers = headers)).status_code() == 422);
+let failure = client.send(Request(path = "/projects/listing/tasks", headers = headers));
+assert(failure.status_code() == 503);
+assert(failure.body_text() == Some(Json.encode({error: "storage_unavailable"}).to_string()));
+println("Task listing pagination, injected reads, authorization order, empty pages, and storage failures passed").

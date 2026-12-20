@@ -1,0 +1,70 @@
+/** Per-suite event and queue fakes that never start workers or contact a broker. */
+module turlo.testing.EventTesting.
+
+import std.collections.List.
+import std.core.{Error, Result, String, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.io.{Directory, File}.
+import turlo.events.Events.{Listener, EventQueue}.
+
+/** Capture only the JSON projection selected by the test, in separate delivery logs. */
+pub struct Recorder[T] { #root: String, #project: (T) -> Json }.
+
+/** Allocate private logs. Call close after making assertions. */
+pub record[T](project: (T) -> Json): Result[Recorder[T], Error] ->
+    when { Ok(root) <- Directory.create_temporary("turlo-events") }
+    else { Err(reason) -> Err(Error(reason.code, reason.message)) };
+    Ok(Recorder { #root: root, #project: project }).
+
+/** Append a compact JSON value as one line. */
+append[T](recorder: Recorder[T], channel: String, event: T): Result[Unit, Error] ->
+    let project = recorder.#project;
+    case File.append_text(recorder.#root + channel, project(event).to_string() + "\n") {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(Error(reason.code, reason.message))
+    }.
+
+/** Capture synchronous deliveries in order. */
+pub impl Listener[T] for Recorder[T] {
+    /** Record the projected event once per listener invocation. */
+    (recorder: Recorder[T]) handle(event: T): Result[Unit, Error] -> append(recorder, "/events", event).
+}.
+
+/** Capture queue handoffs independently of synchronous delivery. */
+pub impl EventQueue[T] for Recorder[T] {
+    /** Record the handoff without running a worker. */
+    (recorder: Recorder[T]) enqueue(event: T): Result[Unit, Error] -> append(recorder, "/jobs", event).
+}.
+
+/** Encode expectations using the same projection as the recorder. */
+lines[T](recorder: Recorder[T], expected: List[T]): String ->
+    let project = recorder.#project;
+    case expected {
+        [] -> "";
+        [item | rest] -> project(item).to_string() + "\n" + lines(recorder, rest)
+    }.
+
+/** Compare every projected delivery including order and multiplicity. */
+matches[T](recorder: Recorder[T], channel: String, expected: List[T]): Bool ->
+    let path = recorder.#root + channel;
+    if {
+        not File.exists(path) -> case Directory.entries(recorder.#root) {
+            Ok(_) -> expected.is_empty();
+            Err(_) -> false
+        };
+        _ -> File.read_text(path) == Ok(lines(recorder, expected))
+    }.
+
+/** Assert the complete sequence of synchronous deliveries. */
+pub (recorder: Recorder[T]) heard[T](expected: List[T]): Bool -> matches(recorder, "/events", expected).
+
+/** Assert the complete sequence of queue submissions. */
+pub (recorder: Recorder[T]) queued[T](expected: List[T]): Bool -> matches(recorder, "/jobs", expected).
+
+/** Remove both logs and their test-owned directory. */
+pub (recorder: Recorder[T]) close[T](): Result[Unit, Error] ->
+    case Directory.remove_all(recorder.#root) {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(Error(reason.code, reason.message))
+    }.

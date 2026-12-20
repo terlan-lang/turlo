@@ -1,0 +1,96 @@
+#!/usr/bin/env -S terlc run
+/** Check that nested locks cannot escape the transaction requirement through typed SQL. */
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import postgres.Driver.connect.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.io.Console.println.
+import std.system.Environment.
+
+/** An autocommit SQL expression cannot own a row lock. */
+type TransactionRequired = Atom["transaction_required"].
+
+/** PostgreSQL rejected an otherwise valid statement during execution. */
+type QueryFailed = Atom["query_failed"].
+
+/** The product identity selected by each lock probe. */
+struct ProductCode { code: String }.
+
+/** A read-only outer query still depends on the lock taken by its CTE. */
+picked(project: String): Result[List[ProductCode], Error] ->
+    sql[ProductCode] {
+        WITH candidates AS (
+            SELECT code FROM products WHERE project = ${project}
+            ORDER BY code LIMIT 1 FOR UPDATE SKIP LOCKED
+        )
+        SELECT code FROM candidates
+    }.
+
+/** The nested shared lock must block an autocommit write before it changes stock. */
+adjust(project: String): Result[List[ProductCode], Error] ->
+    sql[ProductCode] {
+        UPDATE products AS p SET quantity = p.quantity + 1
+        WHERE p.project = ${project} AND p.code IN (
+            SELECT code FROM products WHERE project = ${project} FOR SHARE
+        )
+        RETURNING p.code
+    }.
+
+/** A zero divisor exercises database errors. A unit divisor checks the original balance. */
+balance(project: String, divisor: Int): Result[List[ProductCode], Error] ->
+    sql[ProductCode] {
+        SELECT code FROM products
+        WHERE project = ${project} AND code = 'a' AND quantity / ${divisor} = 5
+    }.
+
+/** The inner shared lock must require a transaction even with a pool receiver. */
+on_pool(pool: Pool, project: String): Result[List[ProductCode], Error] ->
+    pool.sql[ProductCode] {
+        SELECT code FROM products p WHERE p.project = ${project} AND p.code = 'a'
+        AND EXISTS (SELECT code FROM products q WHERE q.project = p.project AND q.code = p.code FOR SHARE)
+    }.
+
+/** Execute the identical statement on a live transaction. */
+on_connection(connection: Connection, project: String): Result[List[ProductCode], Error] ->
+    connection.sql[ProductCode] {
+        SELECT code FROM products p WHERE p.project = ${project} AND p.code = 'a'
+        AND EXISTS (SELECT code FROM products q WHERE q.project = p.project AND q.code = p.code FOR SHARE)
+    }.
+
+/** Try to lock the row from a different session without waiting. */
+available(connection: Connection): Result[List[ProductCode], Error] ->
+    connection.sql[ProductCode] {
+        SELECT code FROM products WHERE project = 'gamma' AND code = 'a' FOR UPDATE SKIP LOCKED
+    }.
+
+held(connection: Connection, observer: Pool): Result[Bool, Error] ->
+    when {
+        Ok([product]) <- on_connection(connection, "gamma");
+        Ok([]) <- transaction[List[ProductCode]](observer, available)
+    } else { Err(reason) -> Err(reason); _ -> Ok(false) };
+    Ok(product.code == "a").
+
+verify(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(observer) <- connect(url);
+        Err(outside) <- on_pool(pool, "gamma");
+        true <- outside.code == TransactionRequired;
+        Ok(true) <- transaction[Bool](pool, (tx) -> held(tx, observer));
+        Ok([released]) <- transaction[List[ProductCode]](observer, available);
+        true <- released.code == "a";
+        Err(read) <- picked("gamma");
+        true <- read.code == TransactionRequired;
+        Err(write) <- adjust("gamma");
+        true <- write.code == TransactionRequired;
+        Err(failed) <- balance("gamma", 0);
+        true <- failed.code == QueryFailed and failed.message.contains("division by zero");
+        Ok([product]) <- balance("gamma", 1)
+    } else { _ -> false };
+    product.code == "a".
+
+assert(verify());
+println("Nested locks required a transaction and left committed stock unchanged").

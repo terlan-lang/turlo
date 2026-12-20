@@ -1,0 +1,139 @@
+#!/usr/bin/env -S terlc run
+/** Check keyed arithmetic with a scope, policy, revision guard and query listener. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{NewProduct, ProductChange}.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.{Unit, Error, Result}.
+import std.time.Clock.
+import std.vm.{Message, Process}.
+import std.vm.Process.Process.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Connection, Pool, transaction, query_one}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Capture SQL shape only. */
+struct Trace { path: String }.
+
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        let result = File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(result == Ok(Unit));
+        Unit.
+}.
+
+/** Failed database commands leave the row and query log unchanged. */
+adjust(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "adjust");
+    let key = "last ' bolt";
+    let traced = products.observing(QueryEvents().listen(Trace(path = path))).query();
+    let remaining = Product.field_quantity().greater_than(0);
+    when {
+        Ok(_) <- Warehouse.bind(pool, "adjust").create(NewWarehouse("main", "North"));
+        Ok(first) <- products.create(NewProduct(key, "main").with_quantity(1));
+        Ok(false) <- traced.adjust_quantity(key, 0);
+        false <- File.exists(path);
+        Ok(true) <- traced.filter(remaining).filter(Product.by_revision(first.revision)).adjust_quantity(key, -1);
+        Ok(sql) <- File.read_text(path);
+        true <- sql.starts_with("5 UPDATE public.products SET revision = revision + 1, quantity = quantity + $2") and not sql.contains(key);
+        [_, ""] <- sql.split("\n");
+        Ok(false) <- products.query().filter(remaining).adjust_quantity(key, -1);
+        Ok(false) <- products.query().filter(Product.by_revision(first.revision)).adjust_quantity(key, 2);
+        Ok(false) <- Product.bind(pool, "other").query().adjust_quantity(key, 2);
+        Err(_) <- traced.adjust_quantity(key, -1);
+        Ok(true) <- products.query().adjust_quantity(key, 3);
+        Err(_) <- traced.adjust_quantity(key, 9223372036854775807);
+        true <- File.read_text(path) == Ok(sql);
+        Ok(Some(saved)) <- products.find(key)
+    } else { _ -> false };
+    saved.value.quantity == 3 and saved.revision == first.revision + 2.
+
+type Keyed.
+type ReturningUpdate.
+type ReturningDelete.
+type Operation = Keyed | ReturningUpdate | ReturningDelete.
+
+/** Each buyer uses an independent connection. */
+struct Buyer { url: String, reply: Process[Int], operation: Operation }.
+
+reserve(url: String, operation: Operation): Int ->
+    when { Ok(pool) <- connect(url) } else { _ -> -1 };
+    let available = Product.bind(pool, "adjust").query().filter(Product.field_quantity().greater_than(0));
+    let last = available.filter(Product.by_code("last"));
+    case operation {
+        Keyed -> case available.adjust_quantity("last", -1) {
+            Ok(true) -> 1; Ok(false) -> 0; Err(_) -> -1
+        };
+        ReturningUpdate -> case last.update_returning_first(ProductChange().add_quantity(-1), Product.column_quantity()) {
+            Ok(Some(0)) -> 1; Ok(None) -> 0; _ -> -1
+        };
+        ReturningDelete -> case last.delete_returning_first(Product.column_quantity()) {
+            Ok(Some(1)) -> 1; Ok(None) -> 0; _ -> -1
+        }
+    }.
+
+/** Attempt exactly one reservation and report whether it matched. */
+pub spawn_813(): Unit ->
+    let buyer = Message.unwrap[Buyer](Process.receive[Buyer]());
+    Process.send[Int](buyer.reply, Message.wrap[Int](reserve(buyer.url, buyer.operation))).
+
+/** Require actual contention, independent of the order in which the VM schedules buyers. */
+waiting(connection: Connection, attempts: Int): Bool ->
+    when {
+        true <- attempts > 0;
+        Ok(Some(_)) <- connection.query_one("SELECT 1 AS cleared FROM pg_stat_clear_snapshot()", []);
+        Ok(Some(row)) <- connection.query_one("SELECT count(*) AS waiting FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND (query LIKE 'UPDATE public.products SET %quantity = quantity + %' OR query LIKE 'WITH changed AS (UPDATE public.products %LIMIT 1' OR query LIKE 'WITH changed AS (DELETE FROM public.products %LIMIT 1')", []);
+        Ok(count) <- row.int("waiting")
+    } else { _ -> false };
+    if {
+        count == 2 -> true;
+        _ -> let _delay = Clock.sleep_ms(25);
+            waiting(connection, attempts - 1)
+    }.
+
+/** Lock the last unit until both generated updates are waiting, then commit. */
+hold(connection: Connection, buyer: Buyer): Result[Bool, Error] ->
+    when {
+        Ok(_) <- connection.query_one("SELECT code FROM products WHERE project='adjust' AND code='last' FOR UPDATE", [])
+    } else { Err(reason) -> Err(reason) };
+    let a = Process.entry[Buyer](813).spawn();
+    let b = Process.entry[Buyer](813).spawn();
+    _ <- Process.send[Buyer](a, Message.wrap[Buyer](buyer));
+    _ <- Process.send[Buyer](b, Message.wrap[Buyer](buyer));
+    Ok(waiting(connection, 200)).
+
+race(pool: Pool, url: String, operation: Operation): Bool ->
+    let products = Product.bind(pool, "adjust");
+    let buyer = Buyer(url = url, reply = Process.current[Int](), operation = operation);
+    when {
+        Ok(_) <- products.create(NewProduct("last", "main").with_quantity(1));
+        Ok(true) <- transaction[Bool](pool, (connection) -> hold(connection, buyer));
+        first <- Message.unwrap[Int](Process.receive[Int]());
+        second <- Message.unwrap[Int](Process.receive[Int]());
+        true <- (first == 1 and second == 0) or (first == 0 and second == 1);
+        Ok(result) <- products.find("last")
+    } else { _ -> false };
+    case result {
+        None -> operation == ReturningDelete;
+        Some(saved) -> operation != ReturningDelete and saved.value.quantity == 0 and saved.revision == 2
+            and products.query().filter(Product.by_code("last")).delete_all() == Ok(1)
+    }.
+
+/** Keep the statement log private to the test. */
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-adjustments")
+    } else { _ -> false };
+    let passed = adjust(pool, root + "/trace") and race(pool, url, Keyed)
+        and race(pool, url, ReturningUpdate) and race(pool, url, ReturningDelete);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Competing keyed adjustments, first update and delete results, guards, listeners and constraint failures passed").

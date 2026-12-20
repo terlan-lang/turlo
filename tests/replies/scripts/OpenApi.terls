@@ -1,0 +1,8 @@
+#!/usr/bin/env -S terlc run
+import replies.Http.
+import std.data.Json.
+import std.io.Console.println.
+import turlo.http.OpenApi.
+
+let paths = OpenApi.paths(Json.object(), Http.routes());
+println(OpenApi.document("Reports", "1", paths, Json.object()).to_string()).

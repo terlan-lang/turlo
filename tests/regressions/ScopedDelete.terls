@@ -1,0 +1,27 @@
+#!/usr/bin/env -S terlc run
+/** Compile a captured query inside a trait-specialized callback without opening a database. */
+import std.core.{Error, Result}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import turlo.database.PostgresSessions.
+import turlo.orm.ReadModels.{Relation, ScopedUpdates}.
+
+struct Pending { id: Int, attempt: Int }.
+pub trait Sender[Owner] {
+    (owner: Owner) deliver(): Result[Int, Error].
+}.
+type Inbox.
+impl Sender for Inbox {
+    (owner: Inbox) deliver(): Result[Int, Error] -> Ok(1).
+}.
+remove(pool: Pool, mail: Sender): Result[Int, Error] ->
+    let table = Relation[Pending]("pending");
+    let lease = table.scoped(table.integer("id").equal_to(1));
+    when {
+        Ok(_) <- mail.deliver();
+        Ok(n) <- PostgresSessions.transaction[Int](pool, (connection) -> lease.delete_in(connection))
+    } else { Err(reason) -> Err(reason) };
+    Ok(n).
+
+accept(worker: (Pool) -> Result[Int, Error]): Bool -> true.
+assert(accept((pool: Pool) -> remove(pool, Inbox))).

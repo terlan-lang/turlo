@@ -1,0 +1,218 @@
+#!/usr/bin/env -S terlc run
+/** Exercise encrypted HTTP boundaries over real scoped queries. */
+import inventory.{Delivery, Product}.
+import inventory.Delivery.NewDelivery.
+import inventory.Product.{ProductRecord, ProductDescending}.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.crypto.Entropy.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.encoding.Base64.
+import std.http.{Request, Response, Router}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.CursorPages.{CursorPages, InvalidCursor}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+import turlo.orm.Timestamps.
+import turlo.testing.TestClient.TestClient.
+
+code(row: ProductRecord): String -> row.key.code.
+
+key(): String -> Base64.encode_url_unpadded_bytes(Entropy.bytes(32)).
+
+request(query: String): Request -> Request(path = "/products", query_string = query).
+
+walk(pool: Pool, pages: CursorPages): Bool ->
+    let custom = pages.with_path("/catalog").append("q", "cup & 茶");
+    let query = Product.bind(pool, "gamma").query().order_by_description(true).order_by_quantity().order_by(ProductDescending);
+    when {
+        Ok(offset) <- Pagination(2, name = "stock").with_path("/catalog").append("q", "cup & 茶").read(request("stock=2"));
+        Ok(counted) <- query.fetch(offset);
+        ["d", "a"] <- counted.map(code).linked_body().data;
+        Some(1) <- counted.scroll().previous_page;
+        None <- counted.scroll().next_page;
+        Ok(window) <- query.simple(offset);
+        Ok(simple) <- offset.navigation(window);
+        ["d", "a"] <- simple.map(code).body().data;
+        None <- simple.scroll().next_page;
+        true <- simple.map(code).body().first_page_url == "/catalog?q=cup%20%26%20%E8%8C%B6&per_page=2&stock=1";
+        Ok(custom_first) <- query.paginate(request("%71=old&q=stale&per_page=2"), custom);
+        Some(custom_url) <- custom_first.next_page_url;
+        true <- custom_first.path == "/catalog" and custom_url.starts_with("/catalog?q=cup%20%26%20%E8%8C%B6&per_page=2&stock=");
+        Some({"/catalog", custom_query}) <- custom_url.split_once("?");
+        Err(_) <- query.paginate(request(custom_query), custom);
+        Ok(custom_last) <- query.paginate(Request(path = "/catalog", query_string = custom_query), custom);
+        ["d", "a"] <- custom_last.map(code).data;
+        Err(_) <- query.paginate(request(""), pages.with_path("//outside"));
+        Ok(first) <- query.paginate(request("q=a%26b&q=c&per_page=2&other=xyz"), pages);
+        ["c", "b"] <- first.map(code).data;
+        None <- first.prev_cursor;
+        None <- first.prev_page_url;
+        true <- first.on_first_page() and first.has_more() and first.scroll().page_name == "stock";
+        None <- first.scroll().current_page;
+        Some(next) <- first.next_cursor;
+        Some(url) <- first.next_page_url;
+        true <- url == "?q=a%26b&q=c&other=xyz&per_page=2&stock=" + next;
+        Some(text) <- Response().json(first.map(code).body()).body_text();
+        Ok(json) <- Json.parse(text);
+        Ok(previous) <- json.get("prev_cursor");
+        true <- previous.is_null();
+        Ok(cursor) <- json.get("next_cursor");
+        Ok(encoded) <- cursor.as_string();
+        true <- encoded == next;
+        Some({"", query_string}) <- url.split_once("?");
+        Ok(last) <- query.paginate(request(query_string), pages);
+        ["d", "a"] <- last.map(code).data;
+        None <- last.next_cursor;
+        true <- not last.on_first_page() and not last.has_more() and last.map(code).scroll().current_page == Some(next);
+        Some(left) <- last.prev_cursor;
+        Some(back) <- last.prev_page_url;
+        true <- back == "?q=a%26b&q=c&other=xyz&per_page=2&stock=" + left;
+        Ok(again) <- query.paginate(request("stock=" + left + "&per_page=2"), pages);
+        ["c", "b"] <- again.map(code).data;
+        None <- again.prev_cursor
+    } else { _ -> false };
+    true.
+
+/** Invalid boundaries must be rejected before the mapper executes a statement. */
+struct NoReads { enabled: Bool }.
+impl QueryListener for NoReads {
+    (guard: NoReads) executed(event: ExecutedQuery): Unit ->
+        assert(not guard.enabled);
+        Unit.
+}.
+
+reject(pool: Pool, pages: CursorPages): Bool ->
+    let hooks = QueryEvents().listen(NoReads(enabled = true));
+    let query = Product.bind(pool, "gamma").observing(hooks).query().filter(Product.by_quantity(5));
+    when {
+        Ok(first) <- Product.bind(pool, "gamma").query().filter(Product.by_quantity(5)).paginate(request("per_page=1"), pages);
+        Some(token) <- first.next_cursor;
+        Err(altered) <- query.paginate(request("stock=" + token + "x"), pages);
+        true <- altered.code == InvalidCursor;
+        Err(_) <- query.paginate(request("stock=" + token + "&%73tock=" + token), pages);
+        Err(_) <- query.paginate(request("stock=" + token), CursorPages(key(), name = "stock"));
+        Err(_) <- query.paginate(Request(path = "/other", query_string = "stock=" + token), pages);
+        Err(_) <- Product.bind(pool, "alpha").observing(hooks).query().filter(Product.by_quantity(5)).paginate(request("stock=" + token), pages);
+        Err(_) <- Product.bind(pool, "gamma").observing(hooks).query().filter(Product.by_quantity(6)).paginate(request("stock=" + token), pages);
+        Err(_) <- query.order_by(ProductDescending).paginate(request("stock=" + token), pages);
+        Err(_) <- query.paginate(request("page=2"), pages);
+        Err(_) <- query.paginate(request("per_page=101"), pages);
+        Err(_) <- query.paginate(request("stock="), pages);
+        Err(_) <- query.paginate(request(""), CursorPages("bad"))
+    } else { _ -> false };
+    true.
+
+/** Use projection-only responses for authenticated forward and reverse pages. */
+projected(pool: Pool): Bool ->
+    let pages = CursorPages(key(), default_size = 1);
+    let query = Product.bind(pool, "gamma").query().order_by_quantity();
+    let ranked = query.rank_by([Product.by_code("d")]);
+    let code_only = Product.column_code();
+    when {
+        Ok(first) <- query.paginate_projected(request(""), pages, code_only);
+        ["a"] <- first.data;
+        Some(token) <- first.next_cursor;
+        Ok(second) <- query.paginate_projected(request("cursor=" + token), pages, code_only);
+        ["b"] <- second.body().data;
+        Some(back) <- second.prev_cursor;
+        Ok(again) <- query.paginate_projected(request("cursor=" + back), pages, code_only);
+        ["a"] <- again.data;
+        Err(_) <- query.paginate_projected(request("cursor=" + token), pages, Product.column_warehouse());
+        Err(_) <- ranked.paginate_projected(request("cursor=" + token), pages, code_only);
+        Ok(top) <- ranked.paginate_projected(request(""), pages, code_only);
+        ["d"] <- top.data;
+        Some(next) <- top.next_cursor;
+        Ok(last) <- ranked.paginate_projected(request("cursor=" + next), pages, code_only);
+        ["a"] <- last.data
+    } else { _ -> false };
+    true.
+
+ranked(pool: Pool): Bool ->
+    let pages = CursorPages(key(), default_size = 1);
+    let query = Product.bind(pool, "gamma").query();
+    when {
+        Ok(first) <- query.rank_by([Product.by_code("d")]).paginate(request("private=hidden"), pages);
+        ["d"] <- first.map(code).data;
+        Some(token) <- first.next_cursor;
+        Some(link) <- first.next_page_url;
+        true <- link == "?per_page=1&cursor=" + token;
+        Ok(second) <- query.rank_by([Product.by_code("d")]).paginate(request("cursor=" + token), pages);
+        ["a"] <- second.map(code).data;
+        Err(_) <- query.rank_by([Product.by_code("a")]).paginate(request("cursor=" + token), pages)
+    } else { _ -> false };
+    true.
+
+/** Keep a normalized label and its bound fallback in the authenticated cursor identity. */
+normalized(pool: Pool): Bool ->
+    let pages = CursorPages(key(), default_size = 2);
+    let rows = Product.bind(pool, "gamma").query();
+    let place = Product.field_backup().uppercase();
+    let labels = rows.order_by(place.coalesce("ZZ"));
+    when {
+        Ok(first) <- labels.paginate(request(""), pages);
+        ["b", "c"] <- first.map(code).data;
+        Some(token) <- first.next_cursor;
+        Ok(second) <- labels.paginate(request("cursor=" + token), pages);
+        ["a", "d"] <- second.map(code).data;
+        Err(_) <- rows.order_by(place.coalesce("AA")).paginate(request("cursor=" + token), pages)
+    } else { _ -> false };
+    true.
+
+/** Verify the generated integer key decoder on a mapped identity column. */
+integer_keys(pool: Pool): Bool ->
+    let deliveries = Delivery.bind(pool, "cursor-dates");
+    let pages = CursorPages(key(), default_size = 1);
+    let query = deliveries.query().order_by_sent_at();
+    when {
+        Some(instant) <- Timestamps.parse("2025-01-03T10:00:00Z");
+        Ok(a) <- deliveries.create(NewDelivery(instant));
+        Ok(b) <- deliveries.create(NewDelivery(instant));
+        Ok(first) <- query.paginate(Request(path = "/deliveries"), pages);
+        [start] <- first.data;
+        Some(next) <- first.next_cursor;
+        Ok(last) <- query.paginate(Request(path = "/deliveries", query_string = "cursor=" + next), pages);
+        [end] <- last.data
+    } else { _ -> false };
+    start.key == a.key and end.key == b.key.
+
+/** Dispatch a request and expose only the generated public projection. */
+listing(url: String, pages: CursorPages, input: Request): Response ->
+    when { Ok(pool) <- connect(url) } else { _ -> Response.text("Unavailable", 503) };
+    case Product.bind(pool, "gamma").query().paginate(input, pages) {
+        Ok(page) -> Response().json(page.map(Product.public_json).body());
+        Err(reason) -> if { reason.code == InvalidCursor -> Response.text("Invalid cursor", 422); _ -> Response.text("Failed", 500) }
+    }.
+
+routed(database: String, pages: CursorPages): Bool ->
+    let client = TestClient(Router().get("/products", (input: Request) -> listing(database, pages, input)));
+    when {
+        Some(text) <- client.send(request("per_page=2")).body_text();
+        Ok(json) <- Json.parse(text);
+        Ok(link) <- json.get("next_page_url");
+        Ok(url) <- link.as_string();
+        Some({"", query_string}) <- url.split_once("?");
+        Some(next) <- client.send(request(query_string)).body_text();
+        Ok(body) <- Json.parse(next);
+        Ok(data) <- body.get("data");
+        Ok(2) <- data.length();
+        Ok(item) <- data.at(0);
+        Ok(id) <- item.get("code");
+        Ok("c") <- id.as_string();
+        true <- not item.to_string().contains("gamma")
+    } else { _ -> false };
+    client.send(request("stock=invalid")).status_code() == 422.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    let pages = CursorPages(key(), name = "stock").with_query_string();
+    walk(pool, pages) and reject(pool, pages) and projected(pool) and ranked(pool)
+        and normalized(pool) and integer_keys(pool) and routed(url, pages).
+
+assert(run());
+println("Authenticated HTTP cursor traversal, mapping, links, filter isolation and ranked pages passed").

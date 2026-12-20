@@ -1,0 +1,56 @@
+#!/usr/bin/env -S terlc run
+import std.collections.{List, Map}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.data.Json.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Process}.
+import middleware.Http.
+
+check(base: String, method: String, path: String, item: Json): Bool ->
+    let options = if { method == "HEAD" -> ["--head"]; _ -> ["--include", "--request", method] };
+    let args = ["--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "10"]
+        .concat(options).concat(["--write-out", "\nHTTP %{http_code}", base + path]);
+    case Process.command("curl").with_arguments(args).with_timeout_ms(12_000).run() {
+        Err(error) -> let _printed = eprintln(error.message); false;
+        Ok(output) ->
+            let valid = when {
+                Some({headers, payload}) <- output.stdout.split_once("\r\n\r\n");
+                Some({body, status}) <- payload.split_once("\nHTTP ")
+            } else { _ -> false };
+                output.status == 0 and status == "200" and headers.lowercase().contains("x-method: " + method.lowercase())
+                    and if {
+                        method == "HEAD" -> body == "";
+                        _ -> case Json.parse(body) {
+                            Ok(value) -> value.to_string() == Json.encode({method: method, item: item}).to_string();
+                            _ -> false
+                        }
+                    };
+            if { valid -> true; _ -> let _printed = eprintln(method + " " + path + ": " + output.stdout + output.stderr); false }
+    }.
+
+all_methods(base: String, methods: List[String], path: String): Bool ->
+    case methods {
+        [] -> true;
+        [method | rest] -> check(base, method, path, Json.null()) and all_methods(base, rest, path)
+    }.
+
+assert(case Arguments.get(0) {
+    Some(base) -> when {
+        Ok(root) <- Http.route_set().url("verbs.get", Map[String, String]());
+        Ok(item) <- Http.route_set().url("verbs.item", Map({"item", "café/+?#%"}));
+        Ok(files) <- Http.route_set().url("verbs.files", Map({"*", "docs/café +?#%.txt"}));
+        Ok(empty) <- Http.route_set().url("verbs.files", Map({"*", ""}));
+        Ok(percent) <- Http.route_set().url("verbs.files", Map({"*", "a/%2F/b"}));
+        Ok(report) <- Http.route_set().url("verbs.report", Map({"file", "café/+?#%.tar.gz"}))
+    } else { _ -> false };
+        all_methods(base, ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"], root)
+            and check(base, "GET", item, Json.encode("café/+?#%"))
+            and check(base, "GET", files, Json.encode("docs/café +?#%.txt"))
+            and check(base, "GET", empty, Json.encode(""))
+            and check(base, "GET", percent, Json.encode("a/%2F/b"))
+            and check(base, "GET", report, Json.encode("café/+?#%.tar.gz"));
+    None -> false
+});
+println("All seven route methods and named URL, wildcard, and suffix capture round-trips passed").

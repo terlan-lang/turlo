@@ -1,0 +1,79 @@
+#!/usr/bin/env -S terlc run
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Hash.
+import std.crypto.Password.
+import std.http.Request.
+import std.io.Console.println.
+import turlo.auth.Identity.
+import turlo.orm.Factories.{Factory, Fake, Fixtures}.
+import turlo.auth.Identity.{Account, ByLogin, ByToken, Guard, Lookup, Rejected, Unavailable, Users}.
+
+struct Tokens { expected: String, role: Int }.
+type Offline.
+
+struct Members { encoded: String, sequence: Int }.
+impl Users[Int] for Members {
+    (db: Members) find_user(key: Lookup): Result[Option[Account[Int]], Error] ->
+        case key {
+            ByLogin("ann") -> Ok(Some(Account[Int](id = "ann", encoded = db.encoded, actor = 7)));
+            ByLogin("offline") -> Err(Error(Offline, "private"));
+            _ -> Ok(None)
+        }.
+}.
+
+/** Hash once per fixture setup. The draft closure captures only the encoded value. */
+members(encoded: String, _seed: Int): Factory[Members] ->
+    Factory((fake: Fake) -> Members(encoded = encoded, sequence = fake.sequence)).
+
+attempts(): Bool ->
+    let users = Fixtures(Password.hash("exact bytes "));
+    when {
+        Ok(first) <- users.take(members, 2);
+        [db, other] <- first.values;
+        true <- db.encoded == other.encoded;
+        Ok(second) <- first.rest.with_provider(Password.hash("other login")).take(members);
+        [changed] <- second.values;
+        true <- changed.sequence == 3 and changed.encoded != db.encoded
+    }
+    else { _ -> false };
+    let guard = Guard(realm = "members");
+    when {
+        Ok(identity) <- guard.attempt({login: "ann", password: "exact bytes "}, db);
+        Ok(_) <- guard.attempt({login: "ann", password: "other login"}, changed);
+        Err(Rejected) <- guard.attempt({login: "ann", password: "exact bytes "}, changed);
+        Err(Rejected) <- guard.attempt({login: "ann", password: "exact bytes"}, db);
+        Err(Rejected) <- guard.attempt({login: "missing", password: "exact bytes "}, db);
+        Err(Unavailable) <- guard.attempt({login: "offline", password: "exact bytes "}, db)
+    } else { _ -> false };
+    identity.actor == 7.
+
+impl Users[Int] for Tokens {
+    (db: Tokens) find_user(key: Lookup): Result[Option[Account[Int]], Error] ->
+        case key {
+            ByToken(digest) -> if {
+                digest == db.expected -> Ok(Some(Account[Int](id = "key", encoded = "", actor = db.role)));
+                _ -> Ok(None)
+            };
+            _ -> Err(Error(Offline, "unexpected lookup"))
+        }.
+}.
+
+status(header: String, db: Tokens): Int ->
+    case Identity.token_user(Request(headers = [{"authorization", header}]), db) {
+        Err(response) -> response.status_code();
+        Ok(actor) -> actor
+    }.
+
+let one = Tokens(expected = Hash.sha256("token-1"), role = 7);
+assert(attempts());
+let two = Tokens(expected = Hash.sha256("token-2"), role = 9);
+assert(status("bEaReR token-1", one) == 7);
+assert(status("Bearer token-1", two) == 401);
+assert(status("Bearer token-2", two) == 9);
+assert(status("Bearer token-2", one) == 401);
+assert(status("Basic token-1", one) == 401);
+assert(status("Bearer token-1,token-2", one) == 401);
+assert(status("Bearer ", one) == 401);
+println("Fresh application resolved typed token actors through isolated providers").

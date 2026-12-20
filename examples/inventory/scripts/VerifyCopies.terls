@@ -1,0 +1,102 @@
+#!/usr/bin/env -S terlc run
+/** Check scoped identity, ordered keys and typed replication against PostgreSQL. */
+import inventory.{Warehouse, Product, Profile, Delivery}.
+import inventory.Warehouse.{NewWarehouse, WarehouseChange}.
+import inventory.Profile.NewProfile.
+import inventory.Product.{Product, ProductChange}.
+import inventory.Delivery.NewDelivery.
+import postgres.Driver.connect.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Records.{Loaded, RevisionConflict, keys}.
+import turlo.orm.Timestamps.
+
+/** Revision changes preserve identity. The same local key in another tenant does not. */
+identity(pool: Pool): Bool ->
+    let warehouses = Warehouse.bind(pool, "replica");
+    let other = Warehouse.bind(pool, "replica-other");
+    when {
+        Ok(source) <- warehouses.create(NewWarehouse("main", "Original"));
+        Ok(saved) <- source.update(WarehouseChange().set_label("Changed"), warehouses);
+        true <- source.same_record(saved) and source.value.label == "Original" and saved.revision == 2;
+        Err(RevisionConflict) <- source.update(WarehouseChange().set_label("Stale"), warehouses);
+        Ok(copy) <- warehouses.create(saved.value.replicate("second"));
+        Ok(foreign) <- other.create(saved.value.replicate("main").with_label("Elsewhere"));
+        false <- saved.same_record(copy) or saved.same_record(foreign);
+        true <- copy.value.label == "Changed" and copy.revision == 1 and foreign.value.label == "Elsewhere";
+        true <- copy.value.created_at != saved.value.created_at and copy.value.updated_at == copy.value.created_at;
+        true <- keys([foreign, saved, copy, source]) == [foreign.key, saved.key, copy.key, saved.key]
+    } else { _ -> false };
+    true.
+
+/** Never copy a selected read-only foreign key. Omission, null and a supplied value differ. */
+defaults(pool: Pool): Bool ->
+    let products = Product.bind(pool, "replica");
+    when {
+        Ok(Some(original)) <- Product.bind(pool, "through").find("one");
+        true <- original.value.backup == Some("west");
+        Ok(first) <- products.create(original.value.replicate("a").with_description(None));
+        true <- first.value.backup == None and first.value.quantity == original.value.quantity;
+        true <- first.value.description == None and first.key.project == "replica";
+        Ok(second) <- products.create(first.value.replicate("b").with_warehouse_key("second"));
+        true <- second.value.description == None and second.value.warehouse == "second";
+        Ok(third) <- products.create(first.value.replicate("c").with_quantity(99).default_quantity().default_description());
+        true <- third.value.quantity == 0 and third.value.description == Some("Unclassified");
+        Ok(fourth) <- products.create(first.value.replicate("d").default_quantity().with_quantity(11));
+        true <- fourth.value.quantity == 11 and first.value.quantity == 5;
+        Err(_) <- products.create(first.value.replicate("a"));
+        Ok(Some(stored)) <- products.find("a");
+        Ok(cleared) <- third.update(ProductChange().set_description(None).set_quantity(0), products);
+        Some(delta) <- cleared.changed(third, (product: Product) -> product.description);
+        true <- delta.previous == Some("Unclassified") and delta.current == None;
+        None <- cleared.changed(third, (product: Product) -> product.quantity);
+        None <- cleared.changed(first, (product: Product) -> product.quantity);
+        Ok(filled) <- cleared.update(ProductChange().set_description(Some("New")), products);
+        Some(reversed) <- filled.changed(cleared, (product: Product) -> product.description);
+        true <- reversed.previous == None and reversed.current == Some("New")
+    } else { _ -> false };
+    stored == first.
+
+/** Explicit timestamps are writable, while a generated identity must be fresh. */
+instants(pool: Pool): Bool ->
+    let deliveries = Delivery.bind(pool, "replica");
+    when {
+        Some(sent) <- Timestamps.parse("2026-03-29T04:30:00+03:00");
+        Ok(original) <- deliveries.create(NewDelivery(sent).with_received_at(Some(sent)));
+        Ok(copy) <- deliveries.create(original.value.replicate());
+        false <- copy.same_record(original);
+        true <- copy.value.sent_at == original.value.sent_at and copy.value.received_at == original.value.received_at
+    } else { _ -> false };
+    true.
+
+/** A replicated JSON null remains a document and an SQL NULL remains absent. */
+documents(pool: Pool): Bool ->
+    let profiles = Profile.bind(pool, "replica");
+    when {
+        Some(team) <- Profile.visibility("team");
+        Ok(first) <- profiles.create(NewProfile("first", Json.encode({mode: "copy"})).with_visibility(team).with_notes(Some(Json.null())));
+        Ok(second) <- profiles.create(first.value.replicate("second"));
+        Some(note) <- second.value.notes;
+        true <- note.is_null() and second.value.visibility == "team";
+        Ok(mode) <- second.value.settings.get("mode");
+        Ok("copy") <- mode.as_string();
+        Ok(third) <- profiles.create(second.value.replicate("third").with_notes(None).default_visibility());
+        Ok(last) <- profiles.create(third.value.replicate("last"))
+    } else { _ -> false };
+    last.value.visibility == "private" and last.value.notes == None.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    assert(identity(pool));
+    assert(defaults(pool));
+    assert(instants(pool));
+    assert(documents(pool));
+    true.
+
+assert(run());
+println("Scoped record identity, ordered keys, replication, managed fields and insert defaults passed").

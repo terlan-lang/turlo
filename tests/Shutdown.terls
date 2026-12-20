@@ -1,0 +1,57 @@
+#!/usr/bin/env -S terlc run
+/** Check listener closure while a known admitted request is still in flight. */
+import std.core.Int.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.io.Console.{println, eprintln}.
+import std.io.File.
+import std.system.{Arguments, Process}.
+import std.time.Clock.
+
+/** A single occupied slot returns 503. curl status 7 means the listener closed. */
+probe(base: String, closing: Bool, left: Int): Bool ->
+    when {
+        true <- left > 0;
+        Ok(output) <- Process.command("curl").with_arguments([
+            "--disable", "--silent", "--noproxy", "*", "--max-time", "1",
+            "--output", "/dev/null", "--write-out", "%{http_code}", base + "/public"
+        ]).with_timeout_ms(1500).run()
+    } else { _ -> false };
+    if {
+        closing and output.status == 7 -> true;
+        not closing and output.status == 0 and output.stdout == "503" -> true;
+        _ -> let _wait = Clock.sleep_ms(15); probe(base, closing, left - 1)
+    }.
+
+/** Pass only a positive server PID to the system signal command. */
+signal(pid: String, name: String): Bool ->
+    when {
+        Some(id) <- Int.from_string(pid);
+        true <- id > 1;
+        Ok(output) <- Process.command("kill").with_arguments([name, id.to_string()]).with_timeout_ms(1000).run()
+    } else { _ -> false };
+    output.status == 0.
+
+/** The Make fixture starts the slow client after compilation and owns both processes. */
+check(): Bool ->
+    when {
+        Some(base) <- Arguments.get(0);
+        Some(pid) <- Arguments.get(1);
+        Some(root) <- Arguments.get(2);
+        Some(mode) <- Arguments.get(3);
+        Ok(_) <- File.write_text(root + "/ready", "ready");
+        true <- probe(base, false, 50)
+    } else { _ -> let _error = eprintln("No admitted slow request"); false };
+    let start = Clock.monotonic_time_ns();
+    when {
+        true <- signal(pid, "-TERM");
+        true <- probe(base, true, 30);
+        true <- mode != "drain" or signal(pid, "-USR1");
+        true <- mode != "repeat" or signal(pid, "-INT");
+        true <- Clock.monotonic_time_ns() - start < 1_000_000_000
+    } else { _ -> let _error = eprintln("Listener did not close promptly"); false };
+    println("Stopped new connections during " + mode);
+    true.
+
+assert(check());
+Unit.

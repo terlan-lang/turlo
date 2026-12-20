@@ -1,0 +1,105 @@
+#!/usr/bin/env -S terlc run
+/** Check first-match ranking and scoped related counts on offset and cursor pages. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{ProductRecord, ProductDescending}.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{String, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Keysets.IncompatibleCursor.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Check statement structure without exposing the caller's priority value. */
+struct Trace { expected: Int }.
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(event.parameter_count == trace.expected);
+        assert(event.sql.contains("CASE WHEN code IS NOT DISTINCT FROM $2") and event.sql.contains("quantity < ($3)"));
+        assert(event.sql.contains("quantity > ($4)") and event.sql.contains("LIMIT $5 OFFSET $6"));
+        assert(not event.sql.contains("Sam's bolt") and not event.sql.contains("gamma"));
+        Unit.
+}.
+
+/** The priority list and root filters share one parameter sequence. */
+bound(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(expected = 6)));
+    let quantity = Product.field_quantity();
+    when {
+        Ok(page) <- Pagination().page();
+        Ok(result) <- products.query().filter(quantity.greater_than(0)).order_by_quantity()
+            .rank_by([Product.by_code("Sam's bolt"), quantity.less_than(5)]).fetch(page)
+    } else { _ -> false };
+    result.body().total == 4.
+
+codes(rows: List[ProductRecord]): String -> String.concat([row.key.code | row <- rows]).
+
+priorities(pool: Pool): Bool ->
+    let query = Product.bind(pool, "gamma").query().filter(Product.field_quantity().greater_than(0)).order_by(ProductDescending);
+    let sorted = query.rank_by([Product.by_code("b"), Product.by_quantity(5)]);
+    when {
+        Ok(page) <- Pagination(default_size = 2).page();
+        Ok(second) <- Pagination(default_size = 2).page(2);
+        Ok(start) <- sorted.fetch(page);
+        true <- start.body().total == 4 and codes(start.body().data) == "bc";
+        Ok(end) <- sorted.simple(second);
+        true <- not end.has_more and codes(end.data) == "ad";
+        Ok(first) <- sorted.keyset(2);
+        true <- codes(first.data) == "bc";
+        Some(_) <- first.next;
+        Err(other) <- query.rank_by([Product.by_code("a"), Product.by_quantity(5)]).keyset(2, first.next);
+        true <- other.code == IncompatibleCursor;
+        Err(_) <- query.keyset(2, first.next);
+        Ok(last) <- sorted.keyset(2, first.next);
+        true <- codes(last.data) == "ad";
+        None <- last.next;
+        Some(_) <- last.previous;
+        Ok(back) <- sorted.keyset_before(2, last.previous);
+        true <- codes(back.data) == "bc";
+        None <- back.previous;
+        Ok(none) <- Pagination(default_size = 2).page(3);
+        Ok(outside) <- sorted.fetch(none);
+        true <- outside.body().total == 4 and outside.body().data == [];
+        Ok(nullable) <- query.reorder().order_by_quantity(true)
+            .rank_by([Product.by_code("b"), Product.by_description(None), Product.by_code("b")]).keyset(2);
+        true <- codes(nullable.data) == "bd";
+        Ok(rest) <- query.reorder().order_by_quantity(true)
+            .rank_by([Product.by_code("b"), Product.by_description(None), Product.by_code("b")]).keyset(2, nullable.next);
+        true <- codes(rest.data) == "ca";
+        Ok(plain) <- query.rank_by([]).keyset(4)
+    } else { _ -> false };
+    codes(plain.data) == "dcba".
+
+counts(pool: Pool): Bool ->
+    let stores = Warehouse.bind(pool, "gamma").query();
+    let depot = Warehouse.field_depot();
+    let products = Product.field_warehouse().values([Product.field_quantity().at_least(6)]);
+    let busiest = stores.order_by_count(depot, products, descending = true);
+    when {
+        Ok(page) <- Pagination().page();
+        Ok(all) <- stores.order_by_count(depot, products).fetch(page);
+        [empty, one] <- all.body().data;
+        true <- empty.key.depot == "main" and one.key.depot == "west";
+        Ok(first) <- busiest.keyset(1);
+        [west] <- first.data;
+        Some(_) <- first.next;
+        Err(_) <- stores.order_by_count(depot, products).keyset(1, first.next);
+        Ok(duplicates) <- stores.order_by_count(depot, Product.field_warehouse().values([Product.by_quantity(5)])).fetch(page);
+        [smaller, larger] <- duplicates.body().data;
+        true <- smaller.key.depot == "west" and larger.key.depot == "main";
+        Ok(last) <- busiest.keyset(1, first.next);
+        [main] <- last.data
+    } else { _ -> false };
+    west.key.depot == "west" and main.key.depot == "main".
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    priorities(pool) and counts(pool) and bound(pool).
+
+assert(run());
+println("Typed priority lists, scoped count ranking, tie-breakers and bidirectional cursors passed").

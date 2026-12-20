@@ -1,0 +1,54 @@
+#!/bin/sh
+# Export only the runtime, generators and their inputs. No checkout or build caches.
+set -eu
+source_root=$1
+destination=$2
+mkdir -p "$destination/vendor"
+cd "$destination/vendor"
+mkdir turlo
+mkdir -p turlo/src/turlo
+cp "$source_root/terlan.toml" "$source_root/LICENSE" turlo/
+# Use the release inventory even when an older installation left extra modules.
+# A source checkout has no installed inventory.
+modules="$source_root/distribution/modules.list"
+if [ ! -f "$modules" ] && [ "${TURLO_NATIVE_PROJECT:-0}" != 1 ]; then
+    modules="$PWD/turlo/modules.list"
+    (cd "$source_root" && find src/turlo -mindepth 2 -type f -name '*.terl' -print) >"$modules"
+fi
+test -s "$modules" || { echo 'turlo: missing release modules.list' >&2; exit 1; }
+while IFS= read -r path; do
+    case "$path" in *../*|*//*) exit 1 ;; src/turlo/*/*.terl) ;; *) exit 1 ;; esac
+    mkdir -p "turlo/${path%/*}"
+    cp "$source_root/$path" "turlo/$path"
+done <"$modules"
+if [ "$modules" = "$PWD/turlo/modules.list" ]; then rm -- "$modules"; fi
+for part in storage mail notifications; do
+    mkdir -p "turlo/packages/$part/src/turlo_$part"
+    cp "$source_root/packages/$part/terlan.toml" "turlo/packages/$part/"
+    cp "$source_root/packages/$part/src/turlo_$part/"*.terl "turlo/packages/$part/src/turlo_$part/"
+done
+mkdir turlo/browser
+cp "$source_root"/browser/angular-ts.esm.js "$source_root"/browser/auto.js "$source_root"/browser/workspace.js "$source_root"/browser/live.js "$source_root"/browser/LICENSE "$source_root"/browser/README.md turlo/browser/
+if [ "${TURLO_NATIVE_PROJECT:-0}" = 1 ]; then
+    # Keep migration sources with the framework version that owns the tables.
+    mkdir turlo/scripts
+    for schema in Accounts Broadcast Cache Diagnostics Jobs Notifications Scheduler Workflows; do
+        cp "$source_root/scripts/$schema.terls" turlo/scripts/
+    done
+    (cd turlo && "$source_root/bin/fingerprint") >turlo.sha256
+    exit 0
+fi
+mkdir -p turlo/bin turlo/scripts turlo/distribution
+for tool in browser fingerprint generate-migration model new-app resource restore schema-baseline seed-package snapshot turlo upgrade views; do
+    cp "$source_root/bin/$tool" turlo/bin/
+done
+cp "$source_root"/scripts/*.terls turlo/scripts/
+cp "$source_root/scripts/Publish.mjs" turlo/scripts/
+cp "$source_root/distribution/terlan-postgres.rev" "$source_root/distribution/terlan-postgres.bundle" turlo/distribution/
+for kind in api resource model; do
+    mkdir -p "turlo/templates/$kind"
+    cp "$source_root/templates/$kind/"*.in "turlo/templates/$kind/"
+done
+(cd turlo && bin/fingerprint) >turlo.sha256
+cp turlo/templates/api/turlo.in ../turlo
+chmod +x ../turlo

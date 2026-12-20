@@ -1,0 +1,26 @@
+#!/usr/bin/env -S terlc run
+import inventory.Reports.{Balance, Item, items, restock}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+
+type QueryFailed = Atom["query_failed"].
+
+verify(): Bool ->
+    when {
+        Ok([a, b]) <- items();
+        true <- a == Item(code = "a", label = "Bolt", quantity = Some(3), available = Some(5));
+        true <- b == Item(code = "b", label = "Nut", quantity = None, available = None);
+        Ok([]) <- restock("missing", 1);
+        Ok([first]) <- restock("a", 7);
+        true <- first == Balance(sku = "a", units = Some(7), ready = Some(5));
+        Ok([second]) <- restock("b", 9);
+        true <- second == Balance(sku = "b", units = Some(9), ready = None);
+        Err(rejected) <- restock("b", -1);
+        true <- rejected.code == QueryFailed and rejected.message.contains("units_check");
+        Ok([updated_a, updated_b]) <- items()
+    } else { _ -> false };
+    updated_a.quantity == first.units and updated_b.quantity == second.units.
+
+assert(verify());
+println("Domain reads, bound updates and nullable cast results in RETURNING passed").

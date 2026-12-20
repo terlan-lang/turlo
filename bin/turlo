@@ -1,0 +1,402 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    echo 'Usage: turlo <command>'
+    echo "  install           Restore pinned dependencies and check the application."
+    echo "  upgrade           Check and replace the framework in a generated PostgreSQL app."
+    echo "  config check [--database|--resources]  Validate application settings and PostgreSQL."
+    echo '  check             Type-check the current application.'
+    echo '  build             Build the current application executable.'
+    echo '  serve [options]   Build and run the application with server options.'
+    echo '  new DIRECTORY --database postgres|mysql [--rev COMMIT] [--checkout DIRECTORY]'
+    echo "  make resource MODEL TABLE FIELD:TYPE,...   Scaffold scoped CRUD with text, int or bool fields."
+    echo "  model generate|check [APP.Model TABLE SCOPE KEY FIELDS [--columns FIELD=COLUMN,...] [--embed NAME=FIELD+FIELD,...] [--codec FIELD=Codec,...] [--write FIELDS|--write-selected] [--public FIELDS] [--rules FIELD=RULE,...] [--belongs-to FIELD=Model,...]]"
+    echo "                     Omit arguments to use db/models and db/resources/*.model."
+    echo '  openapi export   Export the application’s OpenAPI document as JSON.'
+    echo '  route list [--json]  List mounted methods and paths in registration order.'
+    echo '  command [NAME [ARG...]]  List or run registered application commands.'
+    echo "  schedule list     List recurring tasks as JSON."
+    echo "  schedule run      Dispatch tasks due in the current UTC minute."
+    echo "  workflow start|show|cancel ID"
+    echo "  workflow signal ID VERSION REVISION NAME"
+    echo "  workflow work --once"
+    echo "  queue work --once  Run the application worker once."
+    echo "  queue work --max-jobs=N  Run a registered worker with a job limit when supported."
+    echo "  queue failed      List failed jobs as JSON."
+    echo "  queue stats       Show queue depth by delivery state as JSON."
+    echo "  trace show ID     Inspect committed application spans as JSON."
+    echo "  queue retry ID [DELAY_MS]  Requeue one failed job."
+    echo '  seed [arguments] Run the application seeder.'
+    echo '  migrate          Apply pending migrations in db/migrations.'
+    echo '  migrate apply [--baseline FILE] [--database-url URL] [directory]'
+    echo '  migrate squash --output FILE [--database-url URL] [directory]'
+    echo '  migrate new NAME [directory]'
+    echo '  migrate generate NAME SCRIPT.terls [directory]'
+    echo '  migrate generate NAME --package [directory]'
+    echo '  migrate inspect [TABLE] [--snapshot FILE]'
+    echo '  migrate init [project] --adapter MODULE'
+    echo '  migrate validate [directory]'
+    echo '  migrate plan [directory] [--history FILE|-]'
+    echo '  migrate status [--database-url URL] [directory]'
+    echo '  migrate snapshot [--check] [--output FILE] [--database-url URL] [directory]'
+    echo '  migrate rebuild|reset --dev --confirm [--database-url URL] [directory]'
+    echo '    Drops and recreates the public schema on a local development database.'
+}
+
+migration_tool() {
+    export TERLAN_MIGRATIONS=${TERLAN_MIGRATIONS:-terlan-migrations}
+}
+
+if [ "${1-}:${2-}" = config:check ]; then
+    shift 2
+    if [ "$#" -eq 0 ]; then
+        for mapping in db/resources/*.model; do
+            if [ -f "$mapping" ]; then set -- --resources; break; fi
+        done
+    fi
+    set -- command config:check "$@"
+fi
+
+# Prefer registered commands when a feature has no older standalone script.
+# Keep each original argument intact, including --once and empty strings.
+if [ -f scripts/Console.terls ]; then
+    legacy=''
+    case "${1-}:${2-}" in
+        route:list) legacy=Routes ;;
+        openapi:export) legacy=OpenApi ;;
+        seed:*) legacy=Seed ;;
+        schedule:list|schedule:run) legacy=Schedule ;;
+        workflow:start|workflow:show|workflow:cancel|workflow:signal|workflow:work) legacy=Workflow ;;
+        queue:work) legacy=QueueWorker ;;
+        queue:failed|queue:stats|queue:retry) legacy=QueueAdmin ;;
+        trace:show) legacy=Trace ;;
+    esac
+    if [ -n "$legacy" ] && [ ! -f "scripts/$legacy.terls" ]; then
+        if [ "$1" = seed ]; then
+            set -- command "$@"
+        else
+            name=$1:$2
+            shift 2
+            set -- command "$name" "$@"
+        fi
+    fi
+fi
+
+case "$#:${1-}:${2-}" in
+    0::|1:--help:|1:-h:|1:help:) usage; exit 0 ;;
+    2:serve:--help|2:serve:-h)
+        echo 'Usage: turlo serve [--host HOST] [--port PORT] [--request-timeout-ms MS] [--shutdown-grace-ms MS]'
+        echo 'Build the current application and pass server options to its executable.'
+        exit 0 ;;
+    1:install:|1:upgrade:) : ;;
+    *:new:*) : ;;
+    *:model:*|*:make:resource) : ;;
+    *:command:*) : ;;
+    4:migrate:generate|5:migrate:generate) migration_tool ;;
+    1:check:|1:build:|*:serve:*)
+        if [ ! -f terlan.toml ]; then
+            echo 'turlo: run from an application containing terlan.toml' >&2
+            exit 1
+        fi
+        ;;
+    *:seed:*) shift; set -- run scripts/Seed.terls -- "$@" ;;
+    2:openapi:export) set -- run scripts/OpenApi.terls ;;
+    2:route:list) set -- run scripts/Routes.terls ;;
+    2:schedule:list|2:schedule:run) set -- run scripts/Schedule.terls -- "$2" ;;
+    3:workflow:start|3:workflow:show|3:workflow:cancel|6:workflow:signal)
+        shift; set -- run scripts/Workflow.terls -- "$@" ;;
+    3:workflow:work)
+        if [ "$3" != --once ]; then usage >&2; exit 2; fi
+        set -- run scripts/Workflow.terls -- work ;;
+    2:queue:failed|2:queue:stats) set -- run scripts/QueueAdmin.terls -- "$2" ;;
+    3:trace:show) set -- run scripts/Trace.terls -- "$3" ;;
+    3:queue:retry|4:queue:retry) shift; set -- run scripts/QueueAdmin.terls -- "$@" ;;
+    3:queue:work)
+        if [ "$3" != --once ]; then usage >&2; exit 2; fi
+        set -- run scripts/QueueWorker.terls
+        ;;
+    *)
+        if [ "${1-}" != migrate ]; then usage >&2; exit 2; fi
+        shift
+        case "${1-}" in
+            --help|-h) usage; exit 0 ;;
+            inspect)
+                shift
+                table=''
+                snapshot=db/schema.snapshot.json
+                if [ "$#" -gt 0 ] && [ "$1" != --snapshot ]; then
+                    case "$1" in ''|-*) usage >&2; exit 2 ;; esac
+                    table=$1
+                    shift
+                fi
+                if [ "$#" -ne 0 ]; then
+                    if [ "$#" -ne 2 ] || [ "$1" != --snapshot ] || [ -z "$2" ]; then usage >&2; exit 2; fi
+                    snapshot=$2
+                fi
+                framework=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+                set -- run "$framework/scripts/Inspect.terls" --out-dir _build/turlo-inspect -- "$snapshot" "$table"
+                ;;
+            new|validate|plan|init)
+                migration_tool
+                exec "$TERLAN_MIGRATIONS" "$@"
+                ;;
+            ''|apply|status|snapshot|squash|rebuild|reset)
+                action=${1:-apply}
+                if [ "$#" -gt 0 ]; then shift; fi
+                directory=db/migrations
+                directory_seen=false
+                development=false
+                confirmed=false
+                snapshot_output=
+                baseline=
+                snapshot_check=false
+                while [ "$#" -gt 0 ]; do
+                    case "$1" in
+                        --baseline)
+                            if [ "$action" != apply ] || [ -n "$baseline" ] || [ "$#" -lt 2 ] || [ -z "$2" ]; then usage >&2; exit 2; fi
+                            baseline=$2
+                            shift 2
+                            ;;
+                        --output)
+                            case "$action" in snapshot|squash) ;; *) usage >&2; exit 2 ;; esac
+                            if [ -n "$snapshot_output" ] || [ "$#" -lt 2 ] || [ -z "$2" ]; then usage >&2; exit 2; fi
+                            case "$2" in -*) usage >&2; exit 2 ;; esac
+                            snapshot_output=$2
+                            shift 2
+                            ;;
+                        --check)
+                            if [ "$action" != snapshot ] || [ "$snapshot_check" = true ]; then usage >&2; exit 2; fi
+                            snapshot_check=true
+                            shift
+                            ;;
+                        --dev|--confirm)
+                            case "$action" in rebuild|reset) ;; *) usage >&2; exit 2 ;; esac
+                            if [ "$1" = --dev ]; then development=true; else confirmed=true; fi
+                            shift
+                            ;;
+                        --database-url)
+                            if [ "$#" -lt 2 ] || [ -z "$2" ]; then usage >&2; exit 2; fi
+                            export TERLAN_DATABASE_URL=$2
+                            shift 2
+                            ;;
+                        -*) usage >&2; exit 2 ;;
+                        *)
+                            if [ "$directory_seen" = true ]; then usage >&2; exit 2; fi
+                            directory=$1
+                            directory_seen=true
+                            shift
+                            ;;
+                    esac
+                done
+                case "$action" in
+                    rebuild|reset)
+                        if [ "$development" != true ] || [ "$confirmed" != true ]; then
+                            echo "turlo: migrate $action requires --dev and --confirm" >&2
+                            exit 2
+                        fi
+                        ;;
+                esac
+                migration_tool
+                if [ -z "${TERLAN_DATABASE_URL:-}" ]; then
+                    if [ "$action" = status ]; then
+                        exec "$TERLAN_MIGRATIONS" status "$directory"
+                    fi
+                    echo 'turlo: set TERLAN_DATABASE_URL or pass --database-url' >&2
+                    exit 1
+                fi
+                if [ "$action" = squash ]; then
+                    if [ -z "$snapshot_output" ]; then usage >&2; exit 2; fi
+                    exec "$(dirname "$0")/schema-baseline" squash "$directory" "$snapshot_output"
+                fi
+                if [ -n "$baseline" ]; then
+                    [ -f scripts/Migrate.terls ] || { echo 'turlo: expected scripts/Migrate.terls' >&2; exit 1; }
+                    "$(dirname "$0")/schema-baseline" install "$directory" "$baseline"
+                fi
+                if [ "$action" = snapshot ]; then
+                    if [ -z "$snapshot_output" ]; then snapshot_output="$(dirname -- "$directory")/schema.snapshot.json"; fi
+                    set -- run scripts/Migrate.terls -- snapshot "$directory" "$snapshot_output" "$snapshot_check"
+                else
+                    set -- run scripts/Migrate.terls -- "$action" "$directory" "$development" "$confirmed"
+                fi
+                ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        ;;
+esac
+
+if [ "$1" = run ] && [ ! -f "$2" ]; then
+    echo "turlo: run from an application containing $2" >&2
+    exit 1
+fi
+compiler=${TERLC:-terlc}
+# Keep the compiler's excerpt and type details. Only translate isolated captures
+# in generated modules, never similarly named comments in application sources.
+compile_app() {
+    if [ ! -d views ]; then "$compiler" "$1" .; return; fi
+    diagnostics=$(mktemp)
+    trap 'rm -- "$diagnostics"' EXIT
+    status=0
+    "$compiler" "$1" . 2>"$diagnostics" || status=$?
+    # Resolve each message before printing its header. Some compiler errors
+    # refer to the enclosing function and identify the expression only by name.
+    awk '
+        function lookup(kind, name,    line, cols, result, path, count) {
+            while ((getline line < origins) > 0) {
+                split(line, cols, " ")
+                if (cols[1] != kind) continue
+                if (kind == "handler" || name ~ /[.]/) {
+                    if (cols[2] != name) continue
+                } else {
+                    count = split(cols[2], path, /[.]/)
+                    if (path[count] != name) continue
+                }
+                result = cols[3]
+                break
+            }
+            close(origins)
+            return result
+        }
+        NR == FNR {
+            if ($0 ~ /^error\[/) header = 0
+            if (match($0, /src\/[a-z][a-z0-9_]*\/turlo_views\/[A-Z][A-Za-z0-9_]*\.terl:[0-9]+:[0-9]+$/) && $0 ~ / --> /) {
+                header = FNR
+                parts_count = split($0, position, ":")
+                column = position[parts_count]
+                origins = substr($0, RSTART, RLENGTH)
+                sub(/\.terl:.*/, ".origins", origins)
+                context = ""
+            }
+            if (!header) next
+            if (/^[[:space:]]*[0-9]+ \|/) {
+                context = $0
+                excerpt = $0
+                sub(/^[[:space:]]*[0-9]+ \| /, "", excerpt)
+                call = substr(excerpt, column)
+                if (call ~ /^Endpoint\((Get|Post), "[a-z0-9_]+[.]turlo_views[.]/) {
+                    split(call, args, ", ")
+                    sub(/\).*/, "", args[3])
+                    source[header] = lookup("handler", args[3])
+                }
+            }
+            if (/^[[:space:]]*[0-9]+ \| +[a-z][a-z0-9_.]* \/\/ turlo-key views\/[a-zA-Z0-9_-]+\.terl(\.html)?:[0-9]+:[0-9]+$/) {
+                source[header] = $NF
+                strip[FNR] = 1
+            }
+            if (source[header] || !/^[[:space:]]+= /) next
+            split($0, parts, "`")
+            if (/uses invalid field path `/) source[header] = lookup("slot", parts[4])
+            else if (context ~ /\| (pub )?(snapshot|render|turlo_actions|child|render_page|page)\(/) {
+                if (/ = (unknown|unresolved) value `/) source[header] = lookup("handler", parts[2])
+                else if (/ = unknown field [a-z]/) {
+                    kind = context ~ /\| snapshot\(/ ? "slot" : "key"
+                    source[header] = lookup(kind, $4)
+                    if (!source[header] && kind == "slot") source[header] = lookup("key", $4)
+                } else if (/ = field `/ && /Json.encode/) source[header] = lookup("slot", parts[2])
+            }
+            next
+        }
+        source[FNR] { print "  --> " source[FNR]; sub(/^.*--> /, "   = generated at ") }
+        strip[FNR] { sub(/ \/\/ turlo-key .*/, "") }
+        { print }
+    ' "$diagnostics" "$diagnostics" >&2
+    rm -- "$diagnostics"
+    trap - EXIT
+    return "$status"
+}
+case "$1" in
+    check|build|serve)
+        framework=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+        "$framework/bin/views" "$framework" "$compiler"
+        if grep -Eq '^directory[[:space:]]*=[[:space:]]*"_build/turlo-ui"' terlan.toml; then
+            "$framework/bin/browser" "$framework" "$compiler"
+        fi ;;
+esac
+case "$1" in
+    upgrade)
+        framework=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+        exec "$framework/bin/upgrade" "$framework" "$compiler" ;;
+    install)
+        framework=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+        exec "$framework/bin/restore" "$framework" "$compiler" ;;
+    command)
+        shift
+        [ -f scripts/Console.terls ] || { echo 'turlo: expected scripts/Console.terls' >&2; exit 1; }
+        # Run the generated entry point directly. A script calling Main.main
+        # would add a second main/0 to the VM image. Preserve custom consoles.
+        framework=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+        app=$(sed -n 's/^namespace = "\([a-z][a-z0-9_]*\)"$/\1/p' terlan.toml)
+        if [ -n "$app" ] && [ -f "src/$app/Main.terl" ] &&
+            sed "s/__APP__/$app/g" "$framework/templates/api/NativeConsole.terls.in" | cmp -s - scripts/Console.terls; then
+            "$compiler" build .
+            launcher=$("$compiler" run "$framework/scripts/Executable.terls" --out-dir _build/turlo-launch)
+            exec "_build/$launcher" "$@"
+        fi
+        stage=$(mktemp -d)
+        trap 'rm -r -- "$stage"' EXIT
+        # terlc starts a separate VM. Isolate both processes before forwarding
+        # cancellation so the calling shell and other commands remain untouched.
+        child=''
+        pending=''
+        grouped=false
+        stop_command() {
+            if [ -z "$child" ]; then pending=$1; return; fi
+            trap '' HUP INT TERM
+            case "$1" in HUP) status=129 ;; INT) status=130 ;; TERM) status=143 ;; esac
+            if [ "$grouped" = true ]; then
+                kill -"$1" "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || :
+            else
+                kill -TERM "$child" 2>/dev/null || :
+            fi
+            wait "$child" 2>/dev/null || :
+            exit "$status"
+        }
+        trap 'stop_command HUP' HUP
+        trap 'stop_command INT' INT
+        trap 'stop_command TERM' TERM
+        set -- "$compiler" run scripts/Console.terls --out-dir _build/turlo-console -- "$@"
+        if command -v setsid >/dev/null 2>&1 && env --default-signal=INT true 2>/dev/null; then
+            grouped=true
+            set -- setsid env --default-signal=INT "$@"
+        fi
+        TURLO_COMMAND_STATUS="$stage/status" "$@" <&0 &
+        child=$!
+        if [ -n "$pending" ]; then stop_command "$pending"; fi
+        wait "$child"
+        trap - HUP INT TERM
+        [ -f "$stage/status" ] || { echo 'turlo: command returned no exit code' >&2; exit 1; }
+        code=$(cat "$stage/status")
+        case "$code" in ''|*[!0-9]*|????*) exit 1 ;; esac
+        [ "$code" -le 255 ] || exit 1
+        exit "$code"
+        ;;
+    migrate)
+        shift 2
+        exec "$(dirname "$0")/generate-migration" "$compiler" "$TERLAN_MIGRATIONS" "$@"
+        ;;
+    make)
+        shift 2
+        framework=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+        exec "$framework/bin/resource" "$framework" "$compiler" scaffold "$@"
+        ;;
+    model)
+        shift
+        framework=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+        exec "$framework/bin/model" "$framework" "$compiler" "$@"
+        ;;
+    check|build) compile_app "$1"; exit 0 ;;
+    serve)
+        shift
+        framework=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+        compile_app build
+        # Isolate script artifacts so the application build metadata stays intact.
+        launcher=$("$compiler" run "$framework/scripts/Executable.terls" --out-dir _build/turlo-launch)
+        exec "_build/$launcher" "$@"
+        ;;
+esac
+if [ "$1" = new ]; then
+    shift
+    framework=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+    exec "$framework/bin/new-app" "$framework" "$compiler" "$@"
+fi
+exec "$compiler" "$@"

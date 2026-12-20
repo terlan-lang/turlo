@@ -1,0 +1,11 @@
+#app {
+  max-width: 42rem;
+  margin: 12vh auto;
+  padding: 2rem;
+  font-family: system-ui, sans-serif;
+  border-top: 0.25rem solid #16745a;
+}
+
+#app h1 {
+  letter-spacing: -0.035em;
+}

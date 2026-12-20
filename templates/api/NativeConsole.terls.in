@@ -1,0 +1,5 @@
+#!/usr/bin/env -S terlc run
+import __APP__.Main.
+import turlo.console.Console.
+
+Console.report(Main.main()).

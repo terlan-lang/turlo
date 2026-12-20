@@ -1,0 +1,121 @@
+/** Named UTC schedules. Each tick evaluates one Unix minute. */
+module turlo.scheduling.Scheduling.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.time.Clock.
+
+/** A name was empty or had outer whitespace, or the recurrence was invalid. */
+pub type InvalidSchedule.
+/** Another entry in this schedule already uses the proposed name. */
+pub type DuplicateSchedule.
+/** Registration failed because the name or interval was invalid or the name was already
+ * registered.
+ */
+pub type ScheduleError = InvalidSchedule | DuplicateSchedule.
+/** A stable task name and a positive recurrence interval measured in whole UTC minutes. */
+pub type Entry = { name: String, minutes: Int }.
+/** Recurrence in minutes with a zero-based offset from the Unix epoch. */
+pub type ScheduleRule = { name: String, minutes: Int, offset: Int }.
+/** An immutable set of UTC rules kept in registration order. */
+pub struct Schedule { #rules: List[ScheduleRule] }.
+/** One scheduled dispatch. Use the task name and Unix minute together as the durable
+ * deduplication key.
+ */
+pub struct Occurrence { name: String, minute: Int }.
+/** The provider accepted the occurrence and committed its work. */
+pub type Dispatched.
+/** The provider found an existing occurrence and skipped duplicate work. */
+pub type AlreadyDispatched.
+/** The provider either committed new work or recognized an occurrence already handled. */
+pub type Dispatch = Dispatched | AlreadyDispatched.
+/** A single occurrence together with the provider's dispatch decision or error. */
+pub struct Run { occurrence: Occurrence, result: Result[Dispatch, Error] }.
+
+/** A provider that dispatches application work for each due occurrence. */
+pub trait ScheduledTask[Provider] {
+    /** Commit the occurrence key together with the associated work. Report a duplicate when
+     * another scheduler has already committed it.
+     */
+    (provider: Provider) dispatch(occurrence: Occurrence): Result[Dispatch, Error].
+}.
+
+/** Construct an empty schedule ready for typed task registration. */
+pub constructor Schedule {
+    /** Begin with no entries. Registration returns a new schedule and preserves this one. */
+    (): Schedule -> Schedule { #rules: List[ScheduleRule]() }
+}.
+
+/** Return the registered names and minute intervals in declaration order for offline
+ * inspection.
+ */
+pub (schedule: Schedule) entries(): List[Entry] ->
+    [{name: rule.name, minutes: rule.minutes} | rule <- schedule.#rules].
+
+/** Inspect all intervals and offsets in registration order. */
+pub (schedule: Schedule) rules(): List[ScheduleRule] -> schedule.#rules.
+
+/** Add a unique name and a positive interval. Reject empty names, surrounding whitespace and
+ * duplicates. A task is due at multiples of its interval.
+ */
+pub (schedule: Schedule) every_minutes(name: String, minutes: Int): Result[Schedule, ScheduleError] ->
+    schedule.register(name, minutes, 0).
+
+/** Run at a minute from 0 through 59 in every UTC hour. */
+pub (schedule: Schedule) hourly_at(name: String, minute: Int): Result[Schedule, ScheduleError] ->
+    schedule.register(name, 60, minute).
+
+/** Run every day at a 24-hour UTC time. */
+pub (schedule: Schedule) daily_at(name: String, hour: Int, minute: Int): Result[Schedule, ScheduleError] ->
+    if {
+        valid_time(hour, minute) -> schedule.register(name, 1440, hour * 60 + minute);
+        _ -> Err(InvalidSchedule)
+    }.
+
+/** Run weekly at a UTC time. ISO weekdays range from Monday (1) through Sunday (7). */
+pub (schedule: Schedule) weekly_at(name: String, weekday: Int, hour: Int, minute: Int): Result[Schedule, ScheduleError] ->
+    if {
+        weekday < 1 or weekday > 7 or not valid_time(hour, minute) -> Err(InvalidSchedule);
+        _ -> let days_since_thursday = (weekday + 3) rem 7;
+            schedule.register(name, 10080, days_since_thursday * 1440 + hour * 60 + minute)
+    }.
+
+/** Reject out-of-range fields before converting them into a minute offset. */
+valid_time(hour: Int, minute: Int): Bool ->
+    hour >= 0 and hour < 24 and minute >= 0 and minute < 60.
+
+/** Keep names unique across calendar and interval registrations. */
+(schedule: Schedule) register(name: String, minutes: Int, offset: Int): Result[Schedule, ScheduleError] ->
+    if {
+        name == "" or name.trim() != name or offset < 0 or offset >= minutes -> Err(InvalidSchedule);
+        [rule | rule <- schedule.#rules, rule.name == name].length() > 0 -> Err(DuplicateSchedule);
+        _ -> let rule = {name: name, minutes: minutes, offset: offset};
+            Ok(Schedule { #rules: schedule.#rules.concat([rule]) })
+    }.
+
+/** Normalize the remainder for Unix minutes before 1970. */
+matches_minute(rule: ScheduleRule, minute: Int): Bool ->
+    let remainder = minute rem rule.minutes;
+    if {
+        remainder < 0 -> remainder + rule.minutes == rule.offset;
+        _ -> remainder == rule.offset
+    }.
+
+/** Select occurrences for exactly this Unix minute without dispatching them or replaying
+ * earlier minutes.
+ */
+pub (schedule: Schedule) due_at(minute: Int): List[Occurrence] ->
+    [Occurrence(name = entry.name, minute = minute) | entry <- schedule.#rules, matches_minute(entry, minute)].
+
+/** Dispatch each due entry in registration order at the supplied Unix minute. Keep all
+ * results and continue after provider errors. Use a fixed minute in tests.
+ */
+pub (schedule: Schedule) run_at(minute: Int, provider: ScheduledTask): List[Run] ->
+    [Run(occurrence = item, result = provider.dispatch(item)) | item <- schedule.due_at(minute)].
+
+/** Read the UTC wall clock once and dispatch the current minute. Invoke periodically from an
+ * external scheduler. Missed intervals are skipped.
+ */
+pub (schedule: Schedule) run(provider: ScheduledTask): List[Run] ->
+    schedule.run_at(Clock.unix_time_ns() div 60_000_000_000, provider).

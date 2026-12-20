@@ -1,0 +1,44 @@
+/** A guarded PostgreSQL update shared by independent browser sessions. */
+module tickets.Stock.
+
+import std.core.{Error, Result, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import tickets.StockItem.
+import tickets.StockItem.StockItemFilter.
+import tickets.StockGrant.
+import std.db.Postgres.{Connection, transaction}.
+import std.http.{Request, Response}.
+import std.system.Environment.
+import tickets.Database.
+
+/** The list and the guarded write share the same stock eligibility rule. */
+pub available(): StockItemFilter ->
+    StockItem.by_permitted(true).and_where(StockItem.field_quantity().greater_than(0)).
+
+/** Update the value and cursor in one transaction. The response carries no model data. */
+pub change(request: Request, code: String, publish: (Connection, String) -> Result[Unit, Error]): Response ->
+    when { Some("Bearer fixture-member") <- request.header("authorization") }
+    else { _ -> Response().with_status(403).json({error: "denied"}) };
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- Database.connect_default(url) }
+    else { _ -> Response().with_status(503).json({error: "unavailable"}) };
+    case transaction[Bool](pool, (connection) -> write(connection, code, publish)) {
+        Ok(true) -> Response().json({reserved: true});
+        Ok(false) -> Response().with_status(409).json({error: "unavailable"});
+        Err(_) -> Response().with_status(503).json({error: "unavailable"})
+    }.
+
+/** A failed publication rolls back the stock change as well. */
+write(connection: Connection, code: String, publish: (Connection, String) -> Result[Unit, Error]): Result[Bool, Error] ->
+    let grants = StockGrant.field_member_id().values([StockGrant.by_project("shop"), StockGrant.by_permitted(true)]);
+    let eligible = StockItem.bind(connection, "member").query()
+        .filter(StockItem.field_member_id().in_set(grants))
+        .filter(available());
+    case eligible.adjust_quantity(code, -1) {
+        Ok(true) -> case publish(connection, code) {
+            Ok(_) -> Ok(true);
+            Err(reason) -> Err(reason)
+        };
+        Ok(false) -> Ok(false);
+        Err(reason) -> Err(reason)
+    }.

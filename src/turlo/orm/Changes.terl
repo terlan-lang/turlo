@@ -1,0 +1,66 @@
+/** Compare pending assignments using the column's PostgreSQL semantics. */
+module turlo.orm.Changes.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.Row.
+import turlo.orm.Inserts.Assignment.
+import turlo.orm.Subqueries.Statement.
+
+/** Compare a JSON or JSONB document by value, including JSON null. */
+pub type DocumentValue.
+/** Compare an instant at PostgreSQL timestamp precision across offsets. */
+pub type InstantValue.
+/** Column types that require a database comparison. */
+pub type ComparisonKind = DocumentValue | InstantValue.
+/** A generated field name, its physical column and its comparison type.
+ * Both names must come from the validated schema mapping. */
+pub type ComparisonColumn = {name: String, column: String, kind: ComparisonKind}.
+
+/** Extend a locking SELECT with null-safe comparisons for supplied fields.
+ * Values are separate bound parameters. Omitted columns require no casts. */
+pub project(columns: List[ComparisonColumn], fields: List[Assignment], plan: Statement): Statement ->
+    when { [column | rest] <- columns } else { _ -> plan };
+    when { [value] <- [field.value | field <- fields, field.name == column.name] }
+    else { _ -> project(rest, fields, plan) };
+    let cast = case column.kind { DocumentValue -> "::jsonb"; InstantValue -> "::timestamptz" };
+    let slot = "$" + (plan.params.length() + 1).to_string();
+    let test = ", (" + column.column + cast + " IS DISTINCT FROM " + slot + cast + ") AS __dirty_" + rest.length().to_string();
+    project(rest, fields, {sql: plan.sql + test, params: plan.params.concat([value])}).
+
+/** A preparer that adds or replaces a document or instant needs a new
+ * comparison. Passing through a previously compared value needs no read. */
+pub needs_check(columns: List[ComparisonColumn], checked: List[Assignment], fields: List[Assignment]): Bool ->
+    when { [column | rest] <- columns } else { _ -> false };
+    when { [value] <- [field.value | field <- fields, field.name == column.name] }
+    else { _ -> needs_check(rest, checked, fields) };
+    when {
+        [before] <- [field.value | field <- checked, field.name == column.name];
+        true <- before.to_string() == value.to_string()
+    } else { _ -> true };
+    needs_check(rest, checked, fields).
+
+/** Short positional aliases also support long user-facing field names. */
+comparison_alias(columns: List[ComparisonColumn], name: String): String ->
+    when { [column | rest] <- columns } else { _ -> "" };
+    if { column.name == name -> "__dirty_" + rest.length().to_string(); _ -> comparison_alias(rest, name) }.
+
+/** Keep relative changes and absolute assignments that differ from storage.
+ * Read the null-safe comparisons from the locked row. */
+pub pending(columns: List[ComparisonColumn], row: Row, fields: List[Assignment],
+    stored: List[Assignment], increments: List[String]): Result[List[Assignment], Error] ->
+    when { [field | rest] <- fields } else { _ -> Ok([]) };
+    when { Ok(tail) <- pending(columns, row, rest, stored, increments) } else { Err(reason) -> Err(reason) };
+    when { [] <- [item | item <- increments, item == field.name] } else { _ -> Ok([field | tail]) };
+    let alias = comparison_alias(columns, field.name);
+    when { true <- alias == "" } else {
+        _ -> when { Ok(changed) <- row.bool(alias) } else { Err(reason) -> Err(reason) };
+            if { changed -> Ok([field | tail]); _ -> Ok(tail) }
+    };
+    when {
+        [previous] <- [entry.value | entry <- stored, entry.name == field.name];
+        true <- previous.to_string() == field.value.to_string()
+    } else { _ -> Ok([field | tail]) };
+    Ok(tail).

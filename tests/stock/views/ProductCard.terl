@@ -1,0 +1,52 @@
+import std.core.Result.Ok.
+import tickets.StockItem.
+import std.system.Environment.
+import tickets.Database.
+import tickets.Stock.
+
+pub struct ProductReserved { code: String, message: String }.
+
+/** Read the event journal in the same database as stock. */
+database(): Option[Pool] ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- Database.connect_default(url) }
+    else { _ -> None };
+    Some(pool).
+
+/** Publish in the reservation transaction using the generated typed channel. */
+pub reserve(request: Request, code: String): Response ->
+    Stock.change(request, code, (connection, key) ->
+        reserved(connection, key, ProductReserved(code = key, message = "Reserved one"))).
+
+/** The private note and record identity must stay out of both browser snapshots. */
+pub struct Product { code: String, title: String, quantity: Int, revision: Int, note: String }.
+
+/** Recheck the requesting member's grant on each read, including reconnects. */
+load(request: Request, code: String): Option[Product] ->
+    when {
+        Some("Bearer fixture-member") <- request.header("authorization");
+        Some(pool) <- database();
+        Ok(Some(row)) <- StockItem.bind(pool, "member").find(code);
+        true <- row.value.permitted
+    } else { _ -> None };
+    Some(Product(code = code, title = row.value.title, quantity = row.value.quantity, revision = row.revision, note = "private")).
+
+template ProductCard {
+    product: Live[Product],
+    reserved: Channel[ProductReserved],
+} -> html {
+    <article ng-app>
+        <h1>{product.title}</h1>
+        <p>In stock: {product.quantity}</p>
+        <output>{product.quantity}</output>
+        <button ng-post={reserve(product.code)}>Reserve one</button>
+        <label><input type="checkbox" ng-model="hideFirst"> Hide first</label>
+        <label><input type="checkbox" ng-model="hideSecond"> Hide second</label>
+        <div ng-if="!hideFirst">
+            <section ng-channel={reserved} aria-live="polite"><span ng-bind="message"></span></section>
+        </div>
+        <div ng-if="!hideSecond">
+            <section ng-channel={reserved}><span ng-bind="message"></span></section>
+        </div>
+    </article>
+    <script defer src="/static/js/static/index.js"></script>
+}.

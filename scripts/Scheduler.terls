@@ -1,0 +1,8 @@
+#!/usr/bin/env -S terlc run
+/** Generate the ledger of successfully committed schedule occurrences. */
+import std.io.Console.println.
+
+println("-- +terlan Up\nCREATE TABLE public.turlo_schedule_runs (\n"
+    + "    scope text NOT NULL, name text NOT NULL, minute bigint NOT NULL,\n"
+    + "    PRIMARY KEY (scope, name, minute)\n"
+    + ");").

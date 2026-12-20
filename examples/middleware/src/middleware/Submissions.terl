@@ -1,0 +1,55 @@
+module middleware.Submissions.
+
+import std.core.{Result, String}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import turlo.routing.Filters.{JsonFilter, read_input}.
+import turlo.validation.Input.{InputError, InvalidFields, error_response, required_text, required_text_responses}.
+import turlo.validation.Validation.{Validation, ValueRule, Nonblank}.
+import turlo.http.OpenApi.
+
+pub struct Submission { title: String, text: String }.
+pub type PublicTitle.
+pub type SubmissionInput.
+
+/** An application rule with no dependency on HTTP or JSON decoding. */
+pub impl ValueRule[String] for PublicTitle {
+    (rule: PublicTitle) violations(value: String): List[String] ->
+        if { value.trim() == "system" -> ["reserved"]; _ -> [] }.
+}.
+
+pub (submission: Submission) validate(): Result[Submission, Validation] ->
+    Validation()
+        .check("title", submission.title, Nonblank)
+        .check("title", submission.title, PublicTitle)
+        .check("text", submission.text, Nonblank)
+        .finish(submission).
+
+pub impl JsonFilter[Submission] for SubmissionInput {
+    (decoder: SubmissionInput) decode_input(body: Json): Result[Submission, InputError] ->
+        when { Ok(title) <- required_text(body, "title"); Ok(text) <- required_text(body, "text") }
+        else { Err(error) -> Err(error) };
+        case Submission(title = title, text = text).validate() {
+            Ok(value) -> Ok(value);
+            Err(validation) -> Err(InvalidFields(validation))
+        }.
+}.
+
+pub preview(request: Request): Response ->
+    case read_input[SubmissionInput, Submission](SubmissionInput, request) {
+        Err(error) -> error_response(error);
+        Ok(value) -> Response().json({title: value.title, text: value.text})
+    }.
+
+submission_schema(): Json -> OpenApi.object_schema(Json.encode({
+    title: OpenApi.typed("string").put("description", "Nonblank; trimmed title must not be system"),
+    text: OpenApi.typed("string").put("description", "Nonblank text"),
+}), ["title", "text"]).
+
+pub describe(): Json ->
+    let schema = submission_schema();
+    let responses = required_text_responses(["title", "text"])
+        .put("200", OpenApi.response("Validated submission", schema));
+    Json.encode({operationId: "previewSubmission",
+        requestBody: {required: true, content: OpenApi.content(schema)}, responses: responses}).

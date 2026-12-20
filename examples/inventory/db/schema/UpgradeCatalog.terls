@@ -1,0 +1,12 @@
+#!/usr/bin/env -S terlc run
+/** Add an initial quantity to existing items and preserve their titles. */
+import std.core.Option.Some.
+import turlo.database.Schema.
+import turlo.database.Schema.{Table, AlterTable}.
+
+Schema.emit([
+    Table("items", AlterTable).rename_column("title", "description")
+        .integer("quantity", false, Some(0)).flag("active", true)
+        .document("settings", nullable = true).timestamp("created_at", false, true)
+        .index("active_items", ["project", "active"])
+]).

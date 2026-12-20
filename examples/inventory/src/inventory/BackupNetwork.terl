@@ -1,0 +1,23 @@
+/** Trace the warehouses reachable through product backup assignments. */
+module inventory.BackupNetwork.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+
+/** A reachable warehouse within the selected project, including the starting point. */
+pub struct Depot { code: String }.
+
+/** Follow backup links transitively. UNION deduplicates shared routes and stops cycles. */
+pub reachable(project: String, origin: String): Result[List[Depot], Error] ->
+    sql[Depot] {
+        WITH RECURSIVE network(tenant, depot) AS (
+            SELECT home.project, home.code FROM warehouses home
+            WHERE home.project = ${project} AND home.code = ${origin}
+            UNION
+            SELECT backup.project, backup.code
+            FROM network n
+            JOIN products p ON p.project = n.tenant AND p.warehouse = n.depot
+            JOIN warehouses backup ON backup.project = p.project AND backup.code = p.backup
+        )
+        SELECT depot AS code FROM network ORDER BY depot
+    }.

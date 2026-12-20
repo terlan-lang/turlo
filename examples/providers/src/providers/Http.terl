@@ -1,0 +1,30 @@
+/** Serve the provider application's default or customized release page. */
+module providers.Http.
+
+import providers.Startup.
+import status_extension.Release.{Details, Release}.
+import std.collections.Map.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.http.Router.
+import std.template.Template.
+
+template Edition from "./edition.terl.html" { details: Details, }.
+
+/** Use the package input type and asset link in the application's own template. */
+pub edition(details: Details): Template.Html -> Edition(details = details).
+
+/** Select a package presentation for this application instance only. */
+pub configure_router(environment: Map[String, String]): Router ->
+    let release = case environment.get("TURLO_EDITION") {
+        Some(version) -> Release(version).view(edition).stylesheet(".edition { color: navy; }");
+        _ -> Release("0.1.0")
+    };
+    when {
+        Ok(plan) <- Startup.application(environment, release);
+        Ok(app) <- plan.boot(environment)
+    } else { _ -> Router() };
+    app.router().
+
+/** Discover the same routes offline without any deployment settings. */
+pub router(): Router -> configure_router(Map[String, String]()).

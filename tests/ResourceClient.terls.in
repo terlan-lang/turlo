@@ -1,0 +1,64 @@
+#!/usr/bin/env -S terlc run
+/** Exercise the two scaffolded resources using the isolated test database. */
+import std.collections.Map.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import postgres.Driver.connect.
+import std.crypto.Hash.
+import std.data.Json.
+import std.http.Request.
+import std.io.Console.println.
+import std.system.Environment.
+import store.{Http, Widget}.
+import turlo.orm.Subqueries.{TextFunction, IntegerFunction, BinaryFunction, SqlText, SqlInteger}.
+import turlo.testing.TestClient.TestClient.
+
+/** Reuse the generated mapper against the record created through HTTP. */
+labels(url: String): Bool ->
+    when {
+        Ok(pool) <- connect(url);
+        Ok(strip) <- TextFunction("ltrim");
+        Ok(reverse) <- TextFunction("reverse");
+        Ok(common) <- IntegerFunction("gcd");
+        Ok(prefix) <- BinaryFunction("left", SqlText(), SqlInteger(), SqlText())
+    } else { _ -> false };
+    let key = Widget.field_name().apply_text_with(strip, "C").apply_text(reverse);
+    let batch = Widget.field_quantity().apply_integer_with(common, 6);
+    when {
+        Ok([{"c1", Some("Ca")}]) <- Widget.bind(pool, "client").query()
+            .select(Widget.column_code(), Widget.field_name().apply_binary(prefix, batch));
+        Ok([{"c1", Some(2)}]) <- Widget.bind(pool, "client").query()
+            .filter(batch.greater_than(1)).select(Widget.column_code(), batch);
+        Ok([{"c1", Some("elba")}]) <- Widget.bind(pool, "client").query()
+            .filter(key.equal_to("elba")).select(Widget.column_code(), key);
+        Ok([]) <- Widget.bind(pool, "demo").query().filter(key.equal_to("elba")).select(Widget.column_code())
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL") } else { _ -> false };
+    let settings = Map[String, String]();
+    settings.put("TERLAN_DATABASE_URL", url);
+    settings.put("TURLO_PROJECT", "client");
+    settings.put("TURLO_TOKEN_SHA256", Hash.sha256("client-token"));
+    let client = TestClient(Http.configure_router(settings));
+    let headers = [{"authorization", "Bearer client-token"}, {"content-type", "application/json"}];
+    let collection = "/projects/client/widgets";
+    let member = collection + "/c1";
+    let create = Json.encode({code: "c1", name: "Cable", quantity: 2, active: true}).to_string();
+    let patch = Json.encode({revision: 1, quantity: 3}).to_string();
+    let changed = Json.encode({code: "c1", name: "Cable", quantity: 3, active: true, revision: 2}).to_string();
+    let remove = Json.encode({revision: 2}).to_string();
+    assert(client.send(Request(path = collection)).status_code() == 401);
+    assert(client.send(Request(path = collection, method = "POST", headers = headers, body = create)).status_code() == 201);
+    assert(labels(url));
+    assert(client.send(Request(path = collection, headers = headers)).status_code() == 200);
+    assert(client.send(Request(path = member, headers = headers, method = "PATCH", body = patch)).status_code() == 200);
+    assert(client.send(Request(path = member, headers = headers)).body_text() == Some(changed));
+    assert(client.send(Request(path = "/projects/demo/widgets/c1", headers = headers)).status_code() == 403);
+    assert(client.send(Request(path = member, headers = headers, method = "DELETE", body = remove)).status_code() == 200);
+    assert(client.send(Request(path = member, headers = headers)).status_code() == 404);
+    client.send(Request(path = "/projects/client/brands", headers = headers)).status_code() == 200.
+
+assert(run());
+println("In-process resource lifecycle and scope checks passed").

@@ -1,0 +1,109 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.{Error, Int, Result}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import turlo.orm.Factories.{Fake, Factory, Parents, Choices, Numbers, InvalidSeed, InvalidRange, UniqueExhausted, InvalidCount, InvalidStart, SequenceOverflow}.
+/** Named states are ordinary functions on the generated draft type. */
+checked(value: String): String -> value + "!".
+
+save(storage: String, scope: String, rows: List[String]): Result[List[String], Error] ->
+    Ok([storage + scope + value | value <- rows]).
+
+let contacts = Factory((fake: Fake) -> fake.email(fake.choose("owner", ["agent"])));
+let reviewed = contacts.state(checked).state((value: String) -> "[" + value + "]");
+assert(reviewed.drafts(3, 2) == Ok(["[agent2@example.test!]", "[owner3@example.test!]", "[agent4@example.test!]"]));
+assert(contacts.drafts(3, 2) == Ok(["agent2@example.test", "owner3@example.test", "agent4@example.test"]));
+assert(contacts.insert(save, "saved", ":") == Ok(["saved:owner1@example.test"]));
+let varied = contacts.after_making(checked)
+    .sequence((fake: Fake, value: String, index: Int) -> value + fake.numbered("/") + "/" + index.to_string())
+    .state(checked)
+    .sequence((fake: Fake, value: String, index: Int) -> "[" + value + "]")
+    .after_making((value: String) -> value + ".");
+assert(varied.drafts(2, 4) == Ok(["[agent4@example.test!/4/0]!.", "[owner5@example.test!/5/1]!."]));
+assert(varied.insert(save, "saved", ":", 1, 5) == Ok(["saved:[owner5@example.test!/5/0]!."]));
+assert(varied.drafts(0) == Ok([]));
+assert(varied.drafts(2, 9223372036854775807) == Err(SequenceOverflow));
+assert(contacts.drafts(0) == Ok([]));
+assert(contacts.drafts(-1) == Err(InvalidCount));
+assert(contacts.drafts(1001) == Err(InvalidCount));
+assert(contacts.drafts(1, 0) == Err(InvalidStart));
+assert(contacts.drafts(2, 9223372036854775807) == Err(SequenceOverflow));
+assert(contacts.drafts(1, 9223372036854775807) == Ok(["owner9223372036854775807@example.test"]));
+let parents = Parents("north", "south", "west");
+assert(Parents("north").including(["south", "west"]).values() == parents.values());
+assert(parents.including(["east"]).values() == ["north", "south", "west", "east"]);
+assert(parents.values() == ["north", "south", "west"]);
+let numbers = Factory((fake: Fake) -> fake.sequence);
+assert(parents.drafts(numbers, 4, 3) == Ok([{parent: "west", draft: 3}, {parent: "north", draft: 4},
+    {parent: "south", draft: 5}, {parent: "west", draft: 6}]));
+assert(Parents("one").drafts(numbers, 2) == Ok([{parent: "one", draft: 1}, {parent: "one", draft: 2}]));
+let full = Parents("one").drafts(numbers, 1000);
+assert(case full { Ok(rows) -> rows.length() == 1000; _ -> false });
+assert(parents.drafts(numbers, 0) == Ok([]));
+assert(parents.drafts(numbers, 1, 0) == Err(InvalidStart));
+assert(parents.drafts(numbers, 1, 9223372036854775807) == Ok([{parent: "north", draft: 9223372036854775807}]));
+assert(parents.drafts(numbers, 2, 9223372036854775807) == Err(SequenceOverflow));
+let names = Choices("Ada", "Lin", "Ada", "Jo", "Lin");
+assert(names.cycle().drafts(6) == Ok(["Ada", "Lin", "Ada", "Jo", "Lin", "Ada"]));
+let distinct = names.unique();
+assert(distinct.drafts(3) == Ok(["Ada", "Lin", "Jo"]));
+assert(distinct.drafts(2, 2) == Ok(["Lin", "Jo"]));
+assert(distinct.drafts(4) == Err(UniqueExhausted));
+assert(distinct.drafts(1, 4) == Err(UniqueExhausted));
+assert(distinct.drafts(0, 4) == Ok([]));
+assert(Choices(5, 5, 2, 2).unique().drafts(2) == Ok([5, 2]));
+let people = distinct.state(checked).sequence((fake: Fake, name: String, i: Int) -> name + i.to_string())
+    .after_making(checked).map((fake: Fake, name: String) -> fake.email(name));
+assert(people.drafts(2, 2) == Ok(["Lin!0!2@example.test", "Jo!1!3@example.test"]));
+assert(people.insert(save, "saved", ":", 4) == Err(UniqueExhausted));
+assert(people.drafts(2, 2) == Ok(["Lin!0!2@example.test", "Jo!1!3@example.test"]));
+assert(Numbers(3, 2).unique().drafts() == Err(InvalidRange));
+assert(Numbers(3, 2).cycle().drafts() == Err(InvalidRange));
+assert(Numbers(-2, 1).cycle().drafts(5, 3) == Ok([0, 1, -2, -1, 0]));
+assert(Numbers(-2, 1).unique().drafts(4) == Ok([-2, -1, 0, 1]));
+assert(Numbers(-2, 1).unique().drafts(4, 2) == Err(UniqueExhausted));
+assert(Numbers(9223372036854775807, 9223372036854775807).unique().drafts(2) == Err(UniqueExhausted));
+assert(Numbers(9223372036854775807, 9223372036854775807).cycle().drafts(1, 9223372036854775807) == Ok([9223372036854775807]));
+assert(Numbers(-9223372036854775807, 9223372036854775807).cycle().drafts(1, 9223372036854775807) == Ok([-1]));
+let samples = Numbers(-3, 5).sample(17);
+let addresses = Choices("owner", "agent").sample(9).map((fake: Fake, role: String) -> fake.email(role));
+assert(case addresses.drafts(3) {
+    Ok([a, b, c]) -> a.ends_with("1@example.test") and b.ends_with("2@example.test") and c.ends_with("3@example.test");
+    _ -> false
+});
+let percent = Numbers(1, 100).sample(7);
+let featured = percent.map((fake: Fake, draw: Int) -> draw <= 25);
+assert(case percent.drafts(100) {
+    Ok(draws) -> featured.drafts(100) == Ok([draw <= 25 | draw <- draws])
+        and [draw | draw <- draws, draw <= 25] != [] and [draw | draw <- draws, draw > 25] != [];
+    _ -> false
+});
+let labels = Choices("Ada", "Lin", "Jo").sample(18);
+let combined = labels.after_making(checked).combine(samples,
+    (fake: Fake, name: String, score: Int) -> fake.numbered(name) + "/" + score.to_string());
+assert(combined.drafts(40) == combined.drafts(40));
+assert(case combined.drafts(4) {
+    Ok([a, b, c, d]) -> combined.drafts(2) == Ok([a, b]) and combined.drafts(2, 3) == Ok([c, d]);
+    _ -> false
+});
+assert(case samples.drafts(1000) {
+    Ok(rows) -> rows.length() == 1000 and [v | v <- rows, v < -3 or v > 5] == []
+        and [v | v <- rows, v == -3] != [] and [v | v <- rows, v == 5] != [];
+    _ -> false
+});
+assert(samples.drafts(20) != Numbers(-3, 5).sample(18).drafts(20));
+assert(labels.drafts(20) != Choices("Ada", "Lin", "Jo").sample(19).drafts(20));
+assert(Numbers(0, 0).sample(0).drafts() == Ok([0]));
+assert(Choices("only").sample(9223372036854775807).drafts(1, 9223372036854775807) == Ok(["only"]));
+assert(Numbers(9223372036854775807, 9223372036854775807).sample(17).drafts(1, 9223372036854775807) == Ok([9223372036854775807]));
+let minimum = -9223372036854775807 - 1;
+assert(Numbers(minimum, minimum).sample(0).drafts() == Ok([minimum]));
+assert(case Numbers(minimum, 9223372036854775807).sample(0).drafts(2) { Ok([_, _]) -> true; _ -> false });
+assert(Numbers(9, 1).sample(0).drafts() == Err(InvalidRange));
+assert(Numbers(1, 9).sample(-1).drafts() == Err(InvalidSeed));
+assert(Choices(1).sample(-1).drafts(0) == Ok([]));
+let bounded = labels.combine(Numbers(1, 2).unique(), (fake: Fake, name: String, score: Int) -> name);
+assert(bounded.drafts(3) == Err(UniqueExhausted));
+assert(Choices("only").sample(-1).combine(samples, (fake: Fake, name: String, value: Int) -> value).drafts() == Err(InvalidSeed));
+println("Factory states, provider composition, seeded replay, range limits and uniqueness exhaustion passed").

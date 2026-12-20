@@ -1,0 +1,77 @@
+#!/usr/bin/env -S terlc run
+/** Exercise bounded traversal with readers that reject any unintended calls. */
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import turlo.orm.Pagination.{Page, SimplePage, chunks, visit_loaded, InvalidPageResult}.
+
+type FailedRead.
+type FailedVisit.
+
+read(page: Page): Result[SimplePage[Int], Error] ->
+    if {
+        page.number() == 1 and page.offset() == 0 -> Ok({data: [1, 2], page: 1, per_page: 2, has_more: true});
+        page.number() == 2 and page.offset() == 2 -> Ok({data: [3], page: 2, per_page: 2, has_more: false});
+        _ -> Err(Error(FailedRead, "unexpected page"))
+    }.
+
+empty(page: Page): Result[SimplePage[Int], Error] ->
+    Ok({data: [], page: page.number(), per_page: page.limit(), has_more: false}).
+
+invalid(page: Page): Result[SimplePage[Int], Error] ->
+    Ok({data: [1], page: page.number(), per_page: page.limit(), has_more: true}).
+
+unavailable(page: Page): Result[SimplePage[Int], Error] ->
+    Err(Error(FailedRead, "read failed")).
+
+accept(items: List[Int]): Result[Bool, Error] ->
+    if { items == [1, 2] or items == [3] -> Ok(true); _ -> Err(Error(FailedVisit, "wrong order")) }.
+
+stop(items: List[Int]): Result[Bool, Error] -> Ok(false).
+
+reject(items: List[Int]): Result[Bool, Error] -> Err(Error(FailedVisit, "visit failed")).
+
+/** A loading error must prevent the visitor from running. */
+failed_load(items: List[Int]): Result[List[String], Error] ->
+    Err(Error(FailedRead, "loader failed")).
+
+/** Reject a partial batch even if the visitor could consume it. */
+drop_rows(items: List[Int]): Result[List[String], Error] -> Ok([]).
+
+/** Convert integer batches without modifying their order. */
+labels(items: List[Int]): Result[List[String], Error] -> Ok([item.to_string() | item <- items]).
+
+/** Fail if a malformed or empty batch reaches application code. */
+failed_visit(items: List[String]): Result[Bool, Error] -> Err(Error(FailedVisit, "visitor failed")).
+
+/** Loader and visitor failures remain distinguishable. */
+batches(): Bool ->
+    when {
+        Ok(true) <- visit_loaded[Int, String]([], failed_load, failed_visit);
+        Err(problem) <- visit_loaded[Int, String]([1, 2], failed_load, failed_visit);
+        true <- problem == Error(FailedRead, "loader failed");
+        Err(Error {code: InvalidPageResult, message: _}) <- visit_loaded[Int, String]([1, 2], drop_rows, failed_visit);
+        Err(reason) <- visit_loaded[Int, String]([1, 2], labels, failed_visit);
+        true <- reason == Error(FailedVisit, "visitor failed");
+        Ok(false) <- visit_loaded[Int, String]([1, 2], labels, (items: List[String]) -> Ok(items != ["1", "2"]))
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Ok(3) <- chunks[Int](2, read, accept);
+        Ok(2) <- chunks[Int](2, read, stop);
+        Ok(0) <- chunks[Int](2, empty, reject);
+        Err(_) <- chunks[Int](0, read, accept);
+        Err(_) <- chunks[Int](-1, read, accept);
+        Err(_) <- chunks[Int](9223372036854775807, read, accept);
+        Err(bad) <- chunks[Int](2, invalid, reject);
+        Err(source) <- chunks[Int](2, unavailable, accept);
+        Err(sink) <- chunks[Int](2, read, reject)
+    } else { _ -> false };
+    bad.message == "Invalid chunk window" and source.message == "read failed" and sink.message == "visit failed".
+
+assert(run());
+assert(batches());
+println("Ordered chunks, early stop, empty input, invalid windows and read or consumer failures passed").

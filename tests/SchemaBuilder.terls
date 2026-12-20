@@ -1,0 +1,74 @@
+#!/usr/bin/env -S terlc run
+/** Validate schema shapes before the CLI publishes any migration. */
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import turlo.database.Schema.
+import turlo.database.Schema.{Table, AlterTable}.
+import std.collections.List.
+
+rejected(plans: List[Table]): Bool ->
+    case Schema.render(plans) { Err(_) -> true; Ok(_) -> false }.
+
+empty_plans(): List[Table] -> [].
+empty_names(): List[String] -> [].
+
+check(): Bool ->
+    let plan = Table("notes").model().text("product", true).text("warehouse", true)
+        .exclusive(["warehouse", "product"]).index("notes_by_product", ["project", "product"]);
+    let changes = Table("notes", AlterTable).rename_column("product", "item")
+        .integer("count", false, Some(4)).nullable("warehouse", false).drop_column("item");
+    when {
+        true <- rejected(empty_plans());
+        true <- rejected([Table("empty")]);
+        true <- rejected([Table("t").identity().primary(["id"])]);
+        true <- rejected([Table("t").identity().identity("other")]);
+        true <- rejected([Table("t").text("key").primary(["key"]).identity()]);
+        true <- rejected([Table("t", AlterTable).primary(["a"]).primary(["b"])]);
+        true <- rejected([Table("empty", AlterTable)]);
+        true <- rejected([Table("new_table").identity().truncate()]);
+        true <- rejected([Table("public.events", AlterTable).truncate()]);
+        true <- rejected([Table("events", AlterTable).truncate(), Table("bad;sql", AlterTable).truncate()]);
+        Ok(reset) <- Schema.render([Table("order", AlterTable).truncate().text("source")]);
+        true <- reset == "-- +terlan Up\nTRUNCATE TABLE public.\"order\" RESTART IDENTITY RESTRICT;\nALTER TABLE public.\"order\" ADD \"source\" text NOT NULL;\n";
+        true <- rejected([Table("broken").model().text("code")]);
+        true <- rejected([Table("bad; DROP TABLE notes").model()]);
+        true <- rejected([Table("t").text("ñ")]);
+        true <- rejected([Table("t").model().index("unsafe", ["project", "project"])]);
+        true <- rejected([Table("t").model().unique(empty_names())]);
+        true <- rejected([Table("t").model().references(["project"], "other", ["scope", "id"])]);
+        true <- rejected([Table("t").model().rename_column("code", "name")]);
+        true <- rejected([Table("t").model().exclusive(["code"])]);
+        Ok(sql) <- Schema.render([plan, changes, Table("events").identity().document("data")])
+    } else { _ -> false };
+    sql.starts_with("-- +terlan Up\nCREATE TABLE public.\"notes\"")
+        and sql.contains("CHECK (num_nonnulls(\"warehouse\", \"product\") = 1)")
+        and sql.contains("CREATE INDEX \"notes_by_product\"")
+        and sql.contains("RENAME COLUMN \"product\" TO \"item\"")
+        and sql.contains("ADD \"count\" bigint NOT NULL DEFAULT 4")
+        and sql.contains("ALTER COLUMN \"warehouse\" SET NOT NULL")
+        and sql.contains("DROP COLUMN \"item\"")
+        and sql.contains("GENERATED ALWAYS AS IDENTITY PRIMARY KEY").
+
+/** Reject operator names that would introduce tokens, comments or a second schema. */
+operators(): Bool ->
+    when {
+        Ok("OPERATOR(\"pg_catalog\".||)") <- Schema.operator_name("pg_catalog", "||");
+        Ok("OPERATOR(\"inventory\".@-)") <- Schema.operator_name("inventory", "@-");
+        Ok(_) <- Schema.operator_name("pg_catalog", "-");
+        Err(_) <- Schema.operator_name("bad.schema", "+");
+        Err(_) <- Schema.operator_name("public", "");
+        Err(_) <- Schema.operator_name("public", "LIKE");
+        Err(_) <- Schema.operator_name("public", "÷");
+        Err(_) <- Schema.operator_name("public", "++");
+        Err(_) <- Schema.operator_name("public", "=-");
+        Err(_) <- Schema.operator_name("public", "#--");
+        Err(_) <- Schema.operator_name("public", "/*");
+        Err(_) <- Schema.operator_name("public", "+) OR true");
+        Err(_) <- Schema.operator_name("public", "################################################################")
+    } else { _ -> false };
+    true.
+
+assert(operators());
+assert(check());
+println("Schema definitions, constraints, alterations and invalid inputs passed").

@@ -1,0 +1,55 @@
+/** Built-in offline commands for applications using the shared console registry. */
+module turlo.console.Discovery.
+
+import std.collections.List.
+import std.core.{Error, Int, Result, String, Unit}.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.io.Console.println.
+import std.system.Arguments.
+import turlo.foundation.Application.Bootstrap.
+import turlo.console.Commands.{Input, Signature}.
+import turlo.console.Console.
+import turlo.console.Console.ExitStatus.
+import turlo.routing.Routes.RouteSet.
+
+/** Print the ordered method and path pairs. Preserve route names in JSON. */
+list(routes: RouteSet, input: Input): Result[Int, Error] ->
+    let entries = routes.entries;
+    let text = String.join([entry.method_name() + " " + entry.path | entry <- entries], "\n");
+    let rows = [{method: entry.method_name(), path: entry.path, name: entry.name} | entry <- entries];
+    let _printed = println(input.output(text, rows));
+    Ok(0).
+
+/** Write the application document to stdout without mixing in diagnostics. */
+export_document(document: Json): Result[Int, Error] ->
+    let _printed = println(document.to_string());
+    Ok(0).
+
+/** Register route:list and openapi:export alongside ordinary application
+ * commands. Both callbacks receive the same services as other commands.
+ * Duplicate names are rejected by the bootstrap before service creation. */
+pub register[C, S](plan: Bootstrap[C, S], routes: (S) -> RouteSet, document: (S) -> Json): Bootstrap[C, S] ->
+    plan.command("route:list", Signature("List registered routes").flag("json").handler(
+        (services: S, input: Input) -> list(routes(services), input)))
+        .command("openapi:export", Signature("Export the OpenAPI document").handler(
+            (services: S, _input: Input) -> export_document(document(services)))).
+
+/** Identify commands that inspect declarations without application startup hooks. */
+pub offline(): Bool ->
+    case Arguments.get(0) {
+        Some("route:list") -> true;
+        Some("openapi:export") -> true;
+        _ -> false
+    }.
+
+/** Run the extended registry. Offline discovery always uses the same empty
+ * environment as router discovery. Only other commands receive the allowed keys. */
+pub dispatch[C, S](plan: Bootstrap[C, S], routes: (S) -> RouteSet, document: (S) -> Json, keys: List[String]): ExitStatus ->
+    let allowed = if { offline() -> List[String](); _ -> keys };
+    Console.dispatch(register(plan, routes, document), allowed).
+
+/** Run offline commands from a development script with a status file. */
+pub run[C, S](plan: Bootstrap[C, S], routes: (S) -> RouteSet, document: (S) -> Json, keys: List[String]): Unit ->
+    Console.report(dispatch(plan, routes, document, keys)).

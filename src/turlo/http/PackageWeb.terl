@@ -1,0 +1,109 @@
+/** Compile package pages and fixed public assets into ordinary application routes. */
+module turlo.http.PackageWeb.
+
+import std.collections.List.
+import std.data.Json.
+import std.http.{Request, Response}.
+import std.template.Template.
+import turlo.routing.Routes.{Get, Route, RouteSet}.
+
+/** CSS text delivered with the browser stylesheet MIME type. */
+pub type Stylesheet.
+/** JavaScript source delivered as a browser script. */
+pub type Script.
+/** Scalable vector graphic supplied by the package. */
+pub type Svg.
+/** UTF-8 assets that can be embedded in the package value. */
+pub type TextAsset = Stylesheet | Script | Svg.
+/** PNG image stored at a deployment path. */
+pub type Png.
+/** JPEG image stored at a deployment path. */
+pub type Jpeg.
+/** Kinds accepted by a file-backed public asset. */
+pub type Media = TextAsset | Png | Jpeg.
+
+/** A fixed public filename with an application-selected source. Requests
+ * never supply a filesystem path. */
+pub struct Asset { #name: String, #media: Media, #serve: () -> Response }.
+
+/** Map a closed media type to the HTTP representation. */
+content_type(media: Media): String ->
+    case media {
+        Stylesheet -> "text/css; charset=utf-8";
+        Script -> "text/javascript; charset=utf-8";
+        Svg -> "image/svg+xml";
+        Png -> "image/png";
+        Jpeg -> "image/jpeg"
+    }.
+
+/** Embed a text asset in the application without any deployment file. */
+pub constructor Asset {
+    /** Use the standard bounded response stream for UTF-8 content. */
+    (name: String, media: TextAsset, contents: String): Asset ->
+        Asset { #name: name, #media: media,
+            #serve: () -> Response.stream([contents], 200, content_type(media), 16384, 128) }
+}.
+
+/** A public asset backed by a file deployed alongside the server. */
+pub type AssetFile = Asset.
+
+/** Map a literal URL suffix to one trusted deployment path. */
+pub constructor AssetFile {
+    /** Only the selected route reads the file. The host controls file access. */
+    (name: String, media: Media, path: String): AssetFile ->
+        Asset { #name: name, #media: media, #serve: () -> Response.file(path, 200, content_type(media)) }
+}.
+
+/** Refer to the same package-scoped URL from a typed template and the route table. */
+pub (asset: Asset) url(namespace: String): String ->
+    "/vendor/" + namespace + "/" + asset.#name.
+
+/** Allow stable ASCII filenames and nested paths without route patterns,
+ * escapes, empty segments or dot traversal. */
+segment(value: String): Bool ->
+    value != "" and not value.starts_with(".") and
+        [c | c <- value.codepoints(), not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+            or (c >= 48 and c <= 57) or c == 45 or c == 95 or c == 46)].is_empty().
+
+/** Validate all public path components before constructing a router. */
+valid(asset: Asset): Bool ->
+    asset.#name != "" and not asset.#name.ends_with("/") and
+        [part | part <- asset.#name.split("/"), not segment(part)].is_empty().
+
+/** Keep public pages and assets independent from the package's API route builder. */
+pub struct Pages { #assets: List[Asset], #views: RouteSet }.
+
+/** Start an empty set of template and asset contributions. */
+pub constructor Pages {
+    /** An empty declaration contributes no routes. */
+    (): Pages -> Pages { #assets: [], #views: RouteSet() }
+}.
+
+/** Add a fixed asset without reading any file. */
+pub (pages: Pages) asset(item: Asset): Pages ->
+    Pages { #assets: pages.#assets.concat([item]), #views: pages.#views }.
+
+/** Describe the public response without evaluating a template or asset. */
+describe(media: String): Json ->
+    let content = Json.object().put(media, {schema: {"type": "string"}});
+    Json.encode({responses: {"200": {description: "Package resource", content: content}}}).
+
+/** Defer the typed template until a matching request arrives. */
+pub (pages: Pages) view(path: String, render: (Request) -> Template.Html): Pages ->
+    let route = Route(Get, path, (request: Request) -> Response.html(render(request)), () -> describe("text/html"));
+    Pages { #assets: pages.#assets, #views: pages.#views.add(route) }.
+
+/** Require a single package namespace and static paths for every asset. */
+pub (pages: Pages) valid_paths(namespace: String): Bool ->
+    (pages.#assets.is_empty() or segment(namespace)) and
+        [asset | asset <- pages.#assets, not valid(asset)].is_empty() and
+        [route | route <- pages.#views.entries, not route.path.starts_with("/") or route.path.starts_with("//")].is_empty().
+
+/** Capture one asset so the handler has no access to any other file. */
+asset_route(asset: Asset, namespace: String): Route ->
+    let serve = asset.#serve;
+    Route(Get, asset.url(namespace), (_request: Request) -> serve(), () -> describe(content_type(asset.#media))).
+
+/** Append asset routes in declaration order for ordinary conflict checking. */
+pub (pages: Pages) routes(namespace: String): RouteSet ->
+    RouteSet(pages.#views.entries.concat([asset_route(asset, namespace) | asset <- pages.#assets])).

@@ -1,0 +1,80 @@
+#!/usr/bin/env -S terlc run
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import std.io.Console.println.
+import turlo.http.OpenApi.
+import turlo.routing.Routes.{Route, RouteSet, Get, Post, Put, Patch, Delete, Head, Options}.
+
+handler(request: Request): Response -> Response().json({method: request.method()}).
+describe(): Json -> Json.encode({operationId: "download", responses: {"200": {description: "File"}}}).
+missing(): Json -> Json.encode({responses: {"404": {description: "Not found"}}}).
+file_description(): Json -> missing().put("parameters", [
+    Json.encode({name: "file", required: true, schema: OpenApi.typed("string")}).put("in", "path"),
+]).
+
+files(): RouteSet -> RouteSet()
+    .add(Route(Get, "/files/*", handler, describe).named("files"))
+    .add(Route(Post, "/files/*", handler, missing)).
+
+remaining(): RouteSet -> RouteSet()
+    .add(Route(Put, "/*", handler, missing))
+    .add(Route(Patch, "/files/*/", handler, missing))
+    .add(Route(Delete, "/files/*", handler, missing))
+    .add(Route(Head, "/files/*", handler, missing))
+    .add(Route(Options, "/files/*", handler, missing))
+    .add(Route(Get, "/files/:file", handler, file_description))
+    .add(Route(Get, "/reports/:file.tar.gz", handler, file_description))
+    .add(Route(Get, "*", handler, missing).named("fallback")).
+
+expected_entries(): Json -> Json.encode([
+    {pattern: "/projects/:project/files/*", method: "get", name: "files", operation: describe()},
+    {pattern: "/projects/:project/files/*", method: "post", name: "", operation: missing()},
+    {pattern: "/*", method: "put", name: "", operation: missing()},
+    {pattern: "/files/*/", method: "patch", name: "", operation: missing()},
+    {pattern: "/files/*", method: "delete", name: "", operation: missing()},
+    {pattern: "/files/*", method: "head", name: "", operation: missing()},
+    {pattern: "/files/*", method: "options", name: "", operation: missing()},
+]).
+
+extensions_match(second: Json): Bool ->
+    case second.get("x-turlo-catch-all") {
+        Ok(entries) -> entries.to_string() == expected_entries().to_string(); _ -> false
+    } and case second.get("x-turlo-fallbacks") {
+        Ok(entries) -> entries.to_string() == Json.encode([
+            {pattern: "*", method: "get", name: "fallback", operation: missing()},
+        ]).to_string();
+        _ -> false
+    }.
+
+has(paths: Json, name: String): Bool -> case paths.get(name) { Ok(_) -> true; _ -> false }.
+
+ordinary_paths(second: Json): Bool ->
+    second.object_length() == Ok(5)
+        and has(second, "/health") and has(second, "/files/{file}") and has(second, "/reports/{file}.tar.gz")
+        and not has(second, "/projects/{project}/files/*") and not has(second, "/*") and not has(second, "*").
+
+composition(second: Json): Bool ->
+    case OpenApi.paths(second, RouteSet()).get("x-turlo-catch-all") {
+        Ok(entries) -> entries.to_string() == expected_entries().to_string(); _ -> false
+    }.
+
+document_round_trip(second: Json): Bool ->
+    let document = OpenApi.document("Routes", "1", second, Json.object());
+    case Json.parse(document.to_string()) {
+        Ok(parsed) -> case parsed.get("paths") {
+            Ok(paths) -> paths.to_string() == second.to_string(); _ -> false
+        };
+        _ -> false
+    }.
+
+let seed = Json.object().put("/health", {get: {responses: {"200": {description: "Healthy"}}}});
+let grouped = RouteSet().group("/projects/:project", files());
+let first = OpenApi.paths(seed, grouped);
+assert(case first.get("x-turlo-catch-all") { Ok(entries) -> entries.length() == Ok(2); _ -> false });
+let second = OpenApi.paths(first, remaining());
+assert(extensions_match(second));
+assert(ordinary_paths(second));
+assert(composition(second));
+assert(document_round_trip(second));
+println("OpenAPI catch-all and fallback extensions preserve route patterns, methods, operations, order, and composition").

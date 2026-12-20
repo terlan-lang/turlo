@@ -1,0 +1,139 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.Request.
+import std.io.Console.println.
+import turlo.orm.Pagination.{Page, Pagination}.
+import turlo.orm.Queries.{Query, QueryProvider, Group}.
+import turlo.orm.ReadModels.{Relation, SkipDuplicate, InvalidRelationWrite, ScopedUpdates, Upsert}.
+
+type Ascending.
+type Descending.
+type Order = Ascending | Descending.
+type Selection = Query[String, Int, Order].
+type Reader.
+type UnexpectedQuery.
+impl QueryProvider[String, Int, Order, String] for Reader {
+    (reader: Reader) fetch_page(selection: Selection, page: Page): Result[String, Error] ->
+        if {
+            selection.scope == "alpha" and selection.predicates == [2, 5]
+                and selection.order == Descending and page.offset() == 3 -> Ok("matched");
+            _ -> Err(Error(UnexpectedQuery, "unexpected query"))
+        }.
+}.
+
+base(): Selection -> Query(scope = "alpha", predicates = [], order = Ascending).
+run(): Bool ->
+    when { Ok(page) <- Pagination().read(Request(query_string = "page=2&per_page=3")) }
+    else { _ -> false };
+    let original = base();
+    let filtered = original.filter(2).filter(5);
+    let ordered = filtered.order_by(Descending);
+    original.predicates == [] and filtered.order == Ascending
+        and ordered.fetch(page, Reader) == Ok("matched")
+        and ordered.order_by(Ascending).fetch(page, Reader) == Err(Error(UnexpectedQuery, "unexpected query")).
+/** Parentheses retain the order of user composition. An operator-shaped value stays data. */
+grouping(): Bool ->
+    let original = Group("one");
+    let either = original.or_where(Group(" OR "));
+    let both = either.and_where(Group("three"));
+    let parts = both.negate().parts();
+    let values = [value | part <- parts, Some(value) <- [part.operand]];
+    let symbols = [part.symbol | part <- parts, part.operand == None];
+    original.parts().length() == 1 and either.parts().length() == 5
+        and values == ["one", " OR ", "three"]
+        and symbols == ["NOT (", "(", "(", " OR ", ")", " AND ", ")", ")"].
+
+/** A write binds assignments before filters and cannot cross a relation boundary. */
+mapped_writes(): Bool ->
+    let items = Relation[Reader]("items");
+    let other = Relation[Reader]("other");
+    let count = items.integer("count");
+    let name = items.text("owner\"s label");
+    let pick = name.equal_to("owner's code");
+    let query = items.scoped(pick).filter(count.equal_to(3));
+    let edit = count.increment_by(2);
+    let label = name.set("a, b");
+    let joined = items.join_scoped(other, count, other.integer("count"), pick);
+    let ready = items.timestamp("ready");
+    let failed = items.timestamp("failed");
+    let ordered = query.filter(failed.is_null()).filter(ready.available()).order_by([ready.ascending(), count.descending()]);
+    let selection = items.fields(["count"]).statement(ordered);
+    let delivery = items.scoped(pick).filter(count.less_than(3)).filter(ready.ready_now()).filter(failed.unexpired());
+    when {
+        Ok(lease) <- delivery.update_statement([ready.schedule_after_seconds(60)]);
+        true <- lease.sql.contains("clock_timestamp() + $1::bigint * interval '1 second'");
+        true <- lease.sql.contains("\"count\" < $3 AND public.\"items\".\"ready\" <= clock_timestamp() AND public.\"items\".\"failed\" > clock_timestamp()");
+        true <- Json.encode(lease.params).to_string() == Json.encode([Json.int(60), Json.string("owner's code"), Json.int(3)]).to_string();
+        true <- selection.sql.contains("IS NULL AND public.\"items\".\"ready\" <= CURRENT_TIMESTAMP ORDER BY public.\"items\".\"ready\", public.\"items\".\"count\" DESC");
+        Ok(reset) <- query.update_statement([failed.clear(), ready.schedule_after_ms(500)]);
+        true <- reset.sql.contains("\"failed\" = NULL, \"ready\" = clock_timestamp() + $1::bigint * interval '1 millisecond' WHERE ");
+        true <- Json.encode(reset.params).to_string() == Json.encode([Json.int(500), Json.string("owner's code"), Json.int(3)]).to_string();
+        Ok(removal) <- query.delete_statement();
+        true <- removal.sql == "DELETE FROM public.\"items\" WHERE public.\"items\".\"owner\"\"s label\" = $1 AND public.\"items\".\"count\" = $2";
+        true <- Json.encode(removal.params).to_string() == Json.encode([Json.string("owner's code"), Json.int(3)]).to_string();
+        Err(_) <- ordered.delete_statement();
+        Err(_) <- joined.delete_statement();
+        Ok(insert) <- items.insert_statement([label, count.set(3)], conflict = SkipDuplicate);
+        true <- insert.sql == "INSERT INTO public.\"items\" (\"owner\"\"s label\", \"count\") VALUES ($1, $2) ON CONFLICT DO NOTHING";
+        true <- Json.encode(insert.params).to_string() == Json.encode([Json.string("a, b"), Json.int(3)]).to_string();
+        Ok(update) <- query.update_statement([edit, label]);
+        true <- update.sql == "UPDATE public.\"items\" SET \"count\" = public.\"items\".\"count\" + $1::bigint, \"owner\"\"s label\" = $2 WHERE public.\"items\".\"owner\"\"s label\" = $3 AND public.\"items\".\"count\" = $4";
+        true <- Json.encode(update.params).to_string() == Json.encode([Json.int(2), Json.string("a, b"), Json.string("owner's code"), Json.int(3)]).to_string();
+        Err(Error {code: InvalidRelationWrite, message: _}) <- items.insert_statement([edit]);
+        Err(_) <- items.insert_statement([label, label]);
+        Err(_) <- items.insert_statement([]);
+        Err(_) <- items.insert_statement([other.integer("count").set(2)]);
+        Err(_) <- query.update_statement([edit, count.set(1)]);
+        Err(_) <- query.update_statement([]);
+        Err(_) <- query.update_statement([other.integer("count").set(2)]);
+        Err(_) <- query.order_by([count.ascending()]).update_statement([edit]);
+        Err(_) <- joined.update_statement([edit])
+    } else { _ -> false };
+    true.
+
+/** Reject bad keys and alternate branches before opening a database. */
+mapped_conflicts(): Bool ->
+    let items = Relation[Reader]("items");
+    let other = Relation[Reader]("other");
+    let count = items.integer("count");
+    let label = items.text("owner\"s label").set("a, b");
+    let edit = count.increment_by(2);
+    let failed = items.timestamp("failed");
+    let merge = Upsert(items, [label], [count.set(1)], [edit]);
+    when {
+        Ok(guarded) <- merge.when_matched(count.less_than(4)).statement();
+        true <- guarded.sql.contains("ON CONFLICT (\"owner\"\"s label\") DO UPDATE SET \"count\" = public.\"items\".\"count\" + $3::bigint WHERE public.\"items\".\"count\" < $4");
+        true <- Json.encode(guarded.params).to_string() == Json.encode([Json.string("a, b"), Json.int(1), Json.int(2), Json.int(4)]).to_string();
+        Err(_) <- Upsert(items, [], [label], [edit]).statement();
+        Err(_) <- Upsert(items, [label], [label], [edit]).statement();
+        Err(_) <- Upsert(items, [label], [count.set(1)], [label]).statement();
+        Err(_) <- Upsert(items, [label], [count.set(1)], []).statement();
+        Err(_) <- Upsert(items, [label], [count.set(1)], [other.integer("count").set(2)]).statement();
+        Err(_) <- merge.when_matched(count.less_than(4), [failed.clear()]).statement()
+    } else { _ -> false };
+    true.
+
+/** Alias quoting and parameter order across two deferred projections and an outer scope. */
+mapped_first(): Bool ->
+    let parents = Relation[Reader]("parents");
+    let items = Relation[Reader]("items");
+    let quantity = items.integer("quantity");
+    let matching = items.scoped(items.integer("parent").same_as(parents.integer("id")))
+        .filter(quantity.at_most(8)).order_by([quantity.descending(), items.integer("id").ascending()]);
+    let fields = parents.fields(["id"]).with_flag("valid", parents.integer("id").greater_than(0))
+        .with_first_or("owner\"s label", matching, items.text("name"), "owner's fallback");
+    let plan = fields.statement(parents.scoped(parents.text("name").equal_to("alpha")));
+    plan.sql.contains("public.\"items\".\"quantity\" <= $2 ORDER BY public.\"items\".\"quantity\" DESC, public.\"items\".\"id\" LIMIT 1), $3) AS \"owner\"\"s label\"")
+        and plan.sql.contains("WHERE public.\"parents\".\"name\" = $4")
+        and Json.encode(plan.params).to_string() == Json.encode([Json.int(0), Json.int(8), Json.string("owner's fallback"), Json.string("alpha")]).to_string().
+
+assert(mapped_first());
+assert(mapped_conflicts());
+assert(mapped_writes());
+assert(grouping());
+assert(run());
+println("Immutable scoped queries, composed predicates, ordering, page forwarding and provider errors passed").

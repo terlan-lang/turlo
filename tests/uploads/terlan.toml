@@ -1,0 +1,10 @@
+[package]
+name = "uploads"
+version = "0.1.0"
+
+[build]
+source_roots = ["src"]
+artifact = "terlan-vm"
+
+[dependencies]
+turlo = { path = "../.." }

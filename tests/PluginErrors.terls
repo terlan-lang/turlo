@@ -1,0 +1,104 @@
+#!/usr/bin/env -S terlc run
+/** Exercise error and logging composition in a generated consumer. */
+import std.collections.Map.
+import std.core.Unit.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.http.{Request, Response}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.service.Context.{RequestContext, Source}.
+import turlo.foundation.Extensions.{Extension, Package, Packages}.
+import turlo.http.Failures.{FailurePolicy, Incident, Reporter}.
+import turlo.http.Problems.JsonProblem.
+import turlo.observability.Logging.{Entry, LogHandler, Warning, ServerFailure}.
+
+struct Audit { path: String, label: String, limit: Int }.
+
+impl Extension for Audit {
+    (audit: Audit) contribute(): Package -> Package(audit.label).log(audit).
+}.
+
+impl Reporter for Audit {
+    (audit: Audit) report(event: Incident): Unit ->
+        assert(event.request_id == "request-42");
+        assert(File.append_text(audit.path, audit.label) == Ok(Unit));
+        Unit.
+}.
+
+impl LogHandler for Audit {
+    (audit: Audit) handle(entry: Entry, next: (Entry) -> Unit): Unit ->
+        when { true <- audit.label != "C" or entry.level != Warning } else { _ -> Unit };
+        if {
+            entry.level == ServerFailure -> assert(entry.request_id == "request-42" and entry.incident != None);
+            _ -> assert(entry.incident == None and entry.operation == "started")
+        };
+        assert(File.append_text(audit.path, "+" + audit.label) == Ok(Unit));
+        next(entry).
+}.
+
+policy(audit: Audit): FailurePolicy[Int] ->
+    FailurePolicy[Int]()
+        .on((number: Int) -> number <= audit.limit,
+            JsonProblem(status = 503, code = audit.label, description = "Unavailable", headers = []))
+        .report_to(audit)
+        .ignore((event: Incident) -> audit.label == "A" and event.operation == "quiet")
+        .adjust((_event: Incident, response: Response) -> response.with_header("X-Order", audit.label))
+        .without_input(audit.label).
+
+request(): Request ->
+    let identity = RequestContext(request_id = "request-42", connection_id = "private-connection",
+        route_id = "private-route", handler_id = "private-handler", release_id = "test", actor_id = None,
+        source = Source(module_name = "orders", function_name = "handler", file = "private-file", line = 1),
+        trace = None);
+    Request(path = "/private-path", headers = [{"authorization", "private-token"}], body = "private-body").with_context(identity).
+
+exercise(path: String): Bool ->
+    let env = Map[String, String]();
+    let first = Audit(path = path, label = "A", limit = 3);
+    let second = Audit(path = path, label = "B", limit = 2);
+    let local = Audit(path = path, label = "C", limit = 1);
+    let base = Packages().log(local).errors(first, policy);
+    let services = base.errors(second, policy);
+    when {
+        Ok(resolved) <- services.resolve_failures(env);
+        Ok(plan) <- services.bootstrap(env);
+        Ok(app) <- plan.boot(env);
+        Ok(other) <- base.bootstrap(env);
+        Ok(isolated) <- other.boot(env)
+    } else { _ -> false };
+    let active = app.services.failures(policy(local));
+    let alternate = isolated.services.failures();
+    let doc = active.document(Json.object()).to_string();
+    assert(doc.contains("anyOf") and not File.exists(path));
+    assert(active.old_input([{"A", "private"}, {"B.card", "private"}, {"C[id]", "private"}, {"D", "safe"}]) == [{"D", "safe"}]);
+    let req = request();
+    assert(resolved.respond(req, "quiet", 1).body_text() == Some("{\"error\":\"B\"}"));
+    let quiet = active.respond(req, "quiet", 1);
+    assert(quiet.body_text() == Some("{\"error\":\"C\"}"));
+    assert(quiet.header_values("x-order") == ["A", "B", "C"]);
+    assert(active.respond(req, "quiet", 2).body_text() == Some("{\"error\":\"B\"}"));
+    assert(active.respond(req, "quiet", 3).body_text() == Some("{\"error\":\"A\"}"));
+    assert(alternate.respond(req, "quiet", 1).body_text() == Some("{\"error\":\"A\"}"));
+    _ <- app.services.logger.warning("ignored");
+    assert(not File.exists(path));
+    _ <- app.services.logger.info("started");
+    assert(File.read_text(path) == Ok("+C+B+A"));
+    let response = active.respond(req, "load", 4);
+    assert(response.body_text() == Some("{\"error\":\"internal_error\"}"));
+    assert(File.read_text(path) == Ok("+C+B+AABC+C+B+A"));
+    let rejected = active.rejected(req, "load", Response.text("private", 500));
+    assert(rejected.header_values("x-order") == ["A", "B", "C"]);
+    assert(rejected.body_text() == Some("{\"error\":\"internal_error\"}"));
+    _ <- isolated.services.logger.info("started");
+    File.read_text(path) == Ok("+C+B+AABC+C+B+AABC+C+B+A+C+A") and app.shutdown() == Ok(Unit) and isolated.shutdown() == Ok(Unit).
+
+run(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-reports") } else { _ -> false };
+    let passed = exercise(root + "/events");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Plugin failure precedence, redacted reports, logging order, suppression and application isolation passed").

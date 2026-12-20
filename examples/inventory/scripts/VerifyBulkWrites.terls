@@ -1,0 +1,290 @@
+#!/usr/bin/env -S terlc run
+/** Check generated selection mutations and returned snapshots on PostgreSQL. */
+import inventory.{Product, Warehouse, Stock}.
+import inventory.Stock.{NewStock, StockChange}.
+import inventory.Product.{NewProduct, ProductChange, ProductRecord}.
+import turlo.database.PostgresSessions.{PooledSession, Updated}.
+import inventory.Warehouse.{NewWarehouse, WarehouseChange}.
+import postgres.Driver.connect.
+import std.core.{Unit, Error, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Record one line per successful SQL statement without parameter values. */
+struct Trace { path: String }.
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        let result = File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(result == Ok(Unit));
+        Unit.
+}.
+
+type Undo.
+
+/** A single-record relative change passes the locked and saved values to the listener. */
+struct Audit { path: String, delta: Int, reject: Bool }.
+
+impl Updated[ProductRecord] for Audit {
+    (audit: Audit) updated(connection: Connection, previous: ProductRecord, saved: ProductRecord): Result[Unit, Error] ->
+        when {
+            true <- previous.key == saved.key and saved.revision == previous.revision + 1;
+            true <- saved.value.quantity == previous.value.quantity + audit.delta;
+            Ok(Some(row)) <- Product.bind(connection, saved.key.project).find(saved.key.code);
+            true <- row == saved;
+            Ok(_) <- File.append_text(audit.path, audit.delta.to_string())
+        } else { _ -> Err(Error(Undo, "invalid listener result")) };
+        if { audit.reject -> Err(Error(Undo, "rejected")); _ -> Ok(Unit) }.
+}.
+
+/** A transaction failure must restore both the updated and deleted rows. */
+rollback(connection: Connection): Result[Unit, Error] ->
+    let all = Product.bind(connection, "bulk").query();
+    when {
+        Ok(3) <- all.update_all(ProductChange().add_quantity(1));
+        Ok([_, _, _]) <- all.delete_returning()
+    } else { _ -> Err(Error(Undo, "unexpected count")) };
+    Err(Error(Undo, "rollback")).
+
+/** The outer LIMIT restricts only the returned row, including in a transaction. */
+rollback_first(connection: Connection): Result[Unit, Error] ->
+    let all = Product.bind(connection, "bulk").query().order_by_quantity(descending = true);
+    when {
+        Ok(Some(top)) <- all.update_returning_first(ProductChange().add_quantity(1));
+        true <- top.key.code == "b" and top.value.quantity == 8 and top.revision == 2;
+        Ok(3) <- all.filter(Product.by_revision(2)).count();
+        Ok(Some(removed)) <- all.delete_returning_first();
+        true <- removed == top;
+        Ok(0) <- all.count();
+        Ok(None) <- all.delete_returning_first();
+        Ok(None) <- all.update_returning_first(ProductChange().add_quantity(1))
+    } else { _ -> Err(Error(Undo, "unexpected first record")) };
+    Err(Error(Undo, "rollback")).
+
+/** Reuse the same natural keys in two independent scopes. */
+prepare(pool: Pool): Bool ->
+    let products = Product.bind(pool, "bulk");
+    when {
+        Ok(_) <- Warehouse.bind(pool, "bulk").create(NewWarehouse("main", "Old"));
+        Ok(_) <- Warehouse.bind(pool, "outside").create(NewWarehouse("main", "Old"));
+        Ok(_) <- products.create(NewProduct("a", "main").with_quantity(3));
+        Ok(_) <- products.create(NewProduct("b", "main").with_quantity(7));
+        Ok(_) <- products.create(NewProduct("c", "main").with_quantity(1));
+        Ok(_) <- Product.bind(pool, "outside").create(NewProduct("a", "main").with_quantity(3));
+        Err(failure) <- transaction[Unit](pool, rollback);
+        true <- failure.message == "rollback";
+        Err(reverted) <- transaction[Unit](pool, rollback_first);
+        true <- reverted.message == "rollback";
+        Ok(3) <- products.query().filter(Product.by_revision(1)).count();
+        Err(_) <- products.query().update_all(ProductChange().add_quantity(-2));
+        Ok(3) <- products.query().filter(Product.by_revision(1)).count()
+    } else { _ -> false };
+    true.
+
+/** A returned row can leave the predicate. Use new values for ordering. */
+edits(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "bulk");
+    let all = products.observing(QueryEvents().listen(Trace(path = path))).query();
+    let places = Warehouse.field_depot().values([Warehouse.by_label("Old")]);
+    let matching = Product.field_quantity().greater_than(4).or_where(Product.by_code("a"));
+    let selected = all.filter(Product.field_warehouse().in_set(places)).filter(matching)
+        .filter(Product.by_revision(1)).order_by_quantity(descending = true);
+    let change = ProductChange().set_quantity(100).add_quantity(-2).set_description(Some("Sam's stock"));
+    when {
+        Err(_) <- all.update_all(ProductChange());
+        Err(_) <- all.update_returning(ProductChange());
+        false <- File.exists(path);
+        Ok([b, a]) <- selected.update_returning(change);
+        true <- b.key.code == "b" and a.key.code == "a";
+        true <- b.value.quantity == 5 and a.value.quantity == 1;
+        true <- a.revision == 2 and b.revision == 2 and a.value.description == Some("Sam's stock");
+        Ok(sql) <- File.read_text(path);
+        [_, ""] <- sql.split("\n");
+        true <- sql.starts_with("7 WITH changed AS (UPDATE public.products") and not sql.contains("Sam's");
+        Ok([]) <- selected.update_returning(change);
+        Ok(0) <- selected.update_all(change);
+        Ok(2) <- products.query().filter(Product.by_revision(2)).update_all(ProductChange().add_quantity(8).set_quantity(4).set_description(None));
+        Ok(Some(saved)) <- products.find("a");
+        true <- saved.value.quantity == 4 and saved.revision == 3 and saved.value.description == None;
+        Err(_) <- Product.update_with(PooledSession(pool), saved.key, saved.revision, ProductChange().add_quantity(2),
+            Audit(path = path + ".events", delta = 2, reject = true));
+        Ok(Some(unchanged)) <- products.find("a");
+        true <- unchanged == saved;
+        Ok(edited) <- Product.update_with(PooledSession(pool), saved.key, saved.revision, ProductChange().add_quantity(-1),
+            Audit(path = path + ".events", delta = -1, reject = false));
+        Ok("2-1") <- File.read_text(path + ".events");
+        true <- edited.value.quantity == 3 and edited.revision == 4;
+        Ok(Some(other)) <- Product.bind(pool, "outside").find("a")
+    } else { _ -> false };
+    other.revision == 1 and other.value.quantity == 3.
+
+/** Filtered deletes preserve original revisions and return the removed snapshots. */
+removals(pool: Pool): Bool ->
+    let all = Product.bind(pool, "bulk").query();
+    let selected = all.filter(Product.field_quantity().at_least(3)).order_by_quantity(descending = true);
+    let places = Warehouse.bind(pool, "bulk");
+    when {
+        Err(_) <- places.query().delete_all();
+        Ok([b, a]) <- selected.delete_returning();
+        true <- b.key.code == "b" and b.revision == 3 and a.key.code == "a" and a.revision == 4;
+        Ok([]) <- selected.delete_returning();
+        Ok(0) <- selected.delete_all();
+        Ok(1) <- all.delete_all();
+        Ok(0) <- all.count();
+        Ok(1) <- Product.bind(pool, "outside").query().count();
+        Ok(Some(old)) <- places.find("main");
+        Ok([newer]) <- places.query().update_returning(WarehouseChange().set_label("New"));
+        true <- newer.value.label == "New" and newer.value.updated_at != old.value.updated_at;
+        Ok(1) <- places.query().delete_all()
+    } else { _ -> false };
+    true.
+
+/** Changes can reorder rows. Distinguish an absent result from a stored SQL NULL. */
+first_results(pool: Pool, path: String): Bool ->
+    let items = Product.bind(pool, "first-write");
+    let all = items.observing(QueryEvents().listen(Trace(path = path))).query().order_by_quantity(descending = true);
+    let codes = Product.column_code().and_select(Product.column_quantity());
+    let edit = ProductChange().set_quantity(5).set_description(None);
+    when {
+        Ok(_) <- Warehouse.bind(pool, "first-write").create(NewWarehouse("main", "First"));
+        Ok(_) <- items.create(NewProduct("b", "main").with_quantity(9));
+        Ok(_) <- items.create(NewProduct("a", "main").with_quantity(2));
+        Err(_) <- all.update_returning_first(ProductChange(), codes);
+        Err(_) <- all.update_returning_first(ProductChange().add_quantity(-3), codes);
+        false <- File.exists(path);
+        Ok(Some({"a", 5})) <- all.filter(Product.by_revision(1)).update_returning_first(edit, codes);
+        Ok(None) <- all.filter(Product.by_revision(1)).update_returning_first(edit, codes);
+        Ok(2) <- items.query().filter(Product.by_revision(2)).count();
+        Ok(Some(None)) <- all.update_returning_first(ProductChange().add_quantity(1), Product.column_description());
+        Ok(Some(None)) <- all.delete_returning_first(Product.column_description());
+        Ok(None) <- all.delete_returning_first(Product.column_description());
+        Ok(0) <- items.query().count();
+        Ok(1) <- Product.bind(pool, "outside").query().count();
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.split("\n").length() == 6 and sql.split(" LIMIT 1\n").length() == 6
+        and sql.contains("SELECT description, __null_description FROM changed ORDER BY __order_quantity DESC, __order_code ASC LIMIT 1")
+        and not sql.contains("first-write").
+
+/** Successful and skipped rows must stay inside the caller's transaction. */
+rollback_insert(connection: Connection): Result[Unit, Error] ->
+    let items = Product.bind(connection, "ignore");
+    when {
+        Ok(1) <- items.create_many_or_ignore([NewProduct("a", "main"), NewProduct("undo", "main")]);
+        Ok(Some(_)) <- items.find("undo")
+    } else { _ -> Err(Error(Undo, "unexpected insert count")) };
+    Err(Error(Undo, "rollback")).
+
+/** Skip existing and within-batch duplicates. Keep every other error observable. */
+skip_duplicates(pool: Pool, path: String): Bool ->
+    let items = Product.bind(pool, "ignore");
+    let traced = items.observing(QueryEvents().listen(Trace(path = path)));
+    let first = NewProduct("a", "main").with_quantity(3);
+    let second = NewProduct("Sam's", "main").with_quantity(8).with_description(None);
+    let places = Warehouse.bind(pool, "ignore");
+    let links = Stock.bind(pool, "ignore");
+    let link = NewStock("a", "main");
+    when {
+        Ok(0) <- traced.create_many_or_ignore([]);
+        false <- File.exists(path);
+        Ok(true) <- places.create_or_ignore(NewWarehouse("main", "North"));
+        Ok(3) <- traced.create_many_or_ignore([first, second,
+            first.with_quantity(99), NewProduct("c", "main").with_description(Some("")).with_quantity(2)]);
+        Ok(sql) <- File.read_text(path);
+        [_, ""] <- sql.split("\n");
+        true <- sql.starts_with("15 INSERT INTO public.products (project, code, warehouse, product_description, quantity)");
+        true <- sql.contains("($1, $2, $3, DEFAULT, $4)") and sql.contains("ON CONFLICT DO NOTHING");
+        false <- sql.contains("Sam's");
+        Ok(0) <- traced.create_many_or_ignore([first, second]);
+        Ok(false) <- traced.create_or_ignore(first.with_quantity(11));
+        Ok(observed) <- File.read_text(path);
+        true <- observed.split("\n").length() == 4;
+        Ok(Some(a)) <- items.find("a");
+        true <- a.value.quantity == 3 and a.value.description == Some("Unclassified") and a.revision == 1;
+        Ok(Some(b)) <- items.find("Sam's");
+        true <- b.value.quantity == 8 and b.value.description == None;
+        Ok(Some(c)) <- items.find("c");
+        true <- c.value.quantity == 2 and c.value.description == Some("");
+        Ok(1) <- links.create_many_or_ignore([link, link]);
+        Ok(false) <- links.create_or_ignore(link);
+        Ok(1) <- links.query().count();
+        Err(_) <- traced.create_many_or_ignore([NewProduct("discard", "main"), NewProduct("bad", "absent")]);
+        Err(_) <- traced.create_or_ignore(NewProduct("negative", "main").with_quantity(-1));
+        true <- File.read_text(path) == Ok(observed);
+        Ok(None) <- items.find("discard");
+        Err(failure) <- transaction[Unit](pool, rollback_insert);
+        true <- failure.message == "rollback";
+        Ok(None) <- items.find("undo");
+        Ok(3) <- items.query().count();
+        Ok(Some(other)) <- Product.bind(pool, "outside").find("a")
+    } else { _ -> false };
+    other.revision == 1 and other.value.quantity == 3.
+
+/** Exercise generated keys and renamed columns inside the caller's transaction. */
+rollback_conditional(connection: Connection): Result[Unit, Error] ->
+    let selected = Stock.bind(connection, "replenish").query()
+        .filter(Stock.by_product("a").and_where(Stock.by_warehouse("main")));
+    let draft = NewStock("a", "main").with_priority(4);
+    let edit = StockChange().add_priority(2).set_bin(Some("aisle 1"));
+    when {
+        Ok(1) <- selected.update_or_insert(edit, draft);
+        Ok(Some(first)) <- selected.first();
+        true <- first.key.id > 0 and first.value.priority == 4 and first.value.bin == Some("aisle 1");
+        Ok(1) <- selected.update_or_insert(edit, draft);
+        Ok(Some(saved)) <- selected.first();
+        true <- saved.key == first.key and saved.value.priority == 6 and saved.revision == 2
+    } else { _ -> Err(Error(Undo, "unexpected conditional write")) };
+    Err(Error(Undo, "rollback")).
+
+/** A nonunique match edits both rows. A miss merges absolute edits into
+ * the insert, while an empty change only inserts if the scope has no match. */
+conditional(pool: Pool, path: String): Bool ->
+    let items = Product.bind(pool, "replenish");
+    let traced = items.observing(QueryEvents().listen(Trace(path = path)));
+    let main = traced.query().filter(Product.by_warehouse("main"));
+    let draft = NewProduct("a", "main").with_quantity(3);
+    let edit = ProductChange().set_quantity(7).set_description(Some("Sam's stock"));
+    when {
+        Ok(_) <- Warehouse.bind(pool, "replenish").create(NewWarehouse("main", "New"));
+        Ok(1) <- main.update_or_insert(edit, draft);
+        Ok(Some(first)) <- items.find("a");
+        true <- first.value.quantity == 7 and first.value.description == Some("Sam's stock") and first.revision == 1;
+        Ok(_) <- items.create(NewProduct("b", "main").with_quantity(2));
+        Ok(2) <- main.update_or_insert(ProductChange().add_quantity(1).set_description(None), draft);
+        Ok(0) <- main.update_or_insert(ProductChange(), draft);
+        Ok(Some(a)) <- items.find("a");
+        Ok(Some(b)) <- items.find("b");
+        true <- a.value.quantity == 8 and b.value.quantity == 3 and a.value.description == None;
+        true <- a.revision == 2 and b.revision == 2;
+        Ok(Some(other)) <- Product.bind(pool, "outside").find("a");
+        true <- other.revision == 1 and other.value.quantity == 3;
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 4 and not sql.contains("Sam's");
+        Err(_) <- main.update_or_insert(ProductChange().add_quantity(-4), draft);
+        Ok(Some(unchanged)) <- items.find("a");
+        true <- unchanged == a;
+        Ok(1) <- items.query().filter(Product.by_code("c")).update_or_insert(ProductChange(), NewProduct("c", "main"));
+        Ok(3) <- items.query().count();
+        Err(failure) <- transaction[Unit](pool, rollback_conditional);
+        true <- failure.message == "rollback";
+        Ok(0) <- Stock.bind(pool, "replenish").query().count()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-bulk")
+    } else { _ -> false };
+    let passed = prepare(pool) and conditional(pool, root + "/conditional") and edits(pool, root + "/trace") and removals(pool)
+        and first_results(pool, root + "/first") and skip_duplicates(pool, root + "/ignore");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Scoped bulk writes, first and missing results, ordered snapshots, rollback and listener checks passed").

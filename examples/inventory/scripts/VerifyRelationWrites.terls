@@ -1,0 +1,170 @@
+#!/usr/bin/env -S terlc run
+/** Check mapped writes on compound inventory keys using the application's driver. */
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Pool, Row, transaction}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.ReadModels.{Relation, SkipDuplicate, InvalidRelationWrite, ScopedUpdates, Upsert}.
+
+type Depot.
+type Unexpected.
+struct Stock { quantity: Int, available: Bool }.
+
+/** Use both an ordinary column and a bound predicate in the returning list. */
+decode(row: Row): Result[Stock, Error] ->
+    when { Ok(quantity) <- row.int("quantity"); Ok(available) <- row.bool("available") }
+    else { Err(reason) -> Err(reason) };
+    Ok(Stock(quantity = quantity, available = available)).
+
+/** A duplicate on a later write must roll back earlier edits in that transaction. */
+seed(connection: Connection, project: String): Result[Unit, Error] ->
+    let depots = Relation[Depot]("warehouses");
+    let edits = [depots.text("project").set(project), depots.text("code").set("main"),
+        depots.text("display_name").set("Owner's depot")];
+    when {
+        Ok(1) <- depots.insert_in(connection, edits);
+        Ok(0) <- depots.insert_in(connection, edits, conflict = SkipDuplicate)
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Unexpected insert count")) };
+    Ok(Unit).
+
+/** Bind one child value list across both selected parent keys. */
+populate(pool: Pool): Bool ->
+    let depots = Relation[Depot]("warehouses");
+    let products = Relation[Stock]("products");
+    let scope = depots.text("project");
+    let parent = depots.text("code");
+    let code = products.text("code");
+    let project = products.text("project").from_parent(scope);
+    let warehouse = products.text("warehouse").from_parent(parent);
+    let keys = [project, warehouse];
+    let parents = depots.scoped(scope.equal_to("mapped-a").or_where(scope.equal_to("mapped-b"))).filter(parent.equal_to("main"));
+    when {
+        Ok(true) <- code.insert_missing_for(pool, parents, keys, []);
+        Ok(false) <- code.insert_missing_for(pool, parents.filter(scope.equal_to("missing")), keys, ["ignored"]);
+        Err(Error {code: InvalidRelationWrite, message: _}) <- code.insert_missing_for(pool, parents, [project, project], ["bad"]);
+        Err(Error {code: InvalidRelationWrite, message: _}) <- code.insert_missing_for(pool, parents, [code.from_parent(parent)], ["bad"]);
+        Ok(true) <- code.insert_missing_for(pool, parents, keys, ["owner's part", "bolt", "bolt"]);
+        Ok(true) <- code.insert_missing_for(pool, parents, keys, ["bolt", "owner's part"])
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Restrict edits to one project and verify both returned rows. */
+adjust(connection: Connection): Result[Unit, Error] ->
+    let products = Relation[Stock]("products");
+    let quantity = products.integer("quantity");
+    let rows = products.scoped(products.text("project").equal_to("mapped-a"));
+    let fields = products.fields(["quantity"]).with_flag("available", quantity.equal_to(3));
+    when {
+        Ok([a, b]) <- rows.update_returning_in(connection, fields, [quantity.increment_by(3)], decode);
+        true <- a.available and b.available and a.quantity == 3 and b.quantity == 3;
+        Ok(1) <- rows.filter(products.text("code").equal_to("owner's part")).update_in(connection, [quantity.set(8)]);
+        Ok(0) <- rows.filter(quantity.equal_to(0)).update_in(connection, [quantity.set(9)])
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Scoped change failed")) };
+    Ok(Unit).
+
+/** Prove compound conflict targets, guarded updates and both branches, then roll everything back. */
+conflicts(connection: Connection): Result[Unit, Error] ->
+    let products = Relation[Stock]("products");
+    let quantity = products.integer("quantity");
+    let keys = [products.text("project").set("mapped-a"), products.text("code").set("owner's part")];
+    let initial = [products.text("warehouse").set("main"), quantity.set(1)];
+    let fields = products.fields(["quantity"]).with_flag("available", quantity.greater_than(8));
+    let increment = Upsert(products, keys, initial, [quantity.increment_by(2)]);
+    let guarded = increment.when_matched(quantity.equal_to(8));
+    let choose = Upsert(products, keys, initial, [quantity.set(4)]).when_matched(quantity.less_than(8), [quantity.set(7)]);
+    let unordered = products.scoped(products.text("project").equal_to("mapped-a"))
+        .filter(quantity.equal_to(4));
+    let ordered = unordered.order_by([products.text("code").ascending()]);
+    let depots = Relation[Stock]("warehouses");
+    let foreign_rows = depots.scoped(depots.text("project").equal_to("mapped-a"));
+    when {
+        Err(Error {code: InvalidRelationWrite, message: _}) <- products.copy_in(connection, foreign_rows, keys);
+        Err(Error {code: InvalidRelationWrite, message: _}) <- products.copy_in(connection, unordered, [quantity.retain(), quantity.set(2)]);
+        Err(Error {code: InvalidRelationWrite, message: _}) <- products.copy_in(connection, unordered, [depots.text("code").retain()]);
+        Ok(0) <- products.copy_in(connection, unordered, keys.concat(initial));
+        Err(Error {code: InvalidRelationWrite, message: _}) <- products.insert_pruning_in(connection, keys.concat(initial), foreign_rows);
+        Err(Error {code: InvalidRelationWrite, message: _}) <- products.insert_pruning_in(connection, keys.concat(initial), ordered);
+        Ok(Some(first)) <- guarded.returning_in(connection, fields, decode);
+        true <- first.available and first.quantity == 10;
+        Ok(None) <- guarded.returning_in(connection, fields, decode);
+        Ok(Some(second)) <- choose.returning_in(connection, fields, decode);
+        true <- not second.available and second.quantity == 7;
+        Ok(Some(third)) <- choose.returning_in(connection, fields, decode);
+        true <- third.quantity == 4;
+        Err(Error {code: InvalidRelationWrite, message: _}) <- unordered.delete_batch_in(connection, 1);
+        Err(Error {code: InvalidRelationWrite, message: _}) <- ordered.delete_batch_in(connection, 0);
+        Ok(1) <- ordered.delete_batch_in(connection, 1);
+        Ok(0) <- ordered.delete_batch_in(connection, 1)
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Unexpected upsert or batch result")) };
+    Err(Error(Unexpected, "rollback upserts")).
+
+/** The other project owns an identical product key. Only one row can be removed. */
+remove_one(connection: Connection): Result[Unit, Error] ->
+    let products = Relation[Stock]("products");
+    let selected = products.scoped(products.text("project").equal_to("mapped-a"))
+        .filter(products.text("code").equal_to("owner's part"));
+    when {
+        Ok(1) <- selected.delete_in(connection);
+        Ok(0) <- selected.delete_in(connection)
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Unexpected delete count")) };
+    Ok(Unit).
+
+/** Check an independent reader after commit and again after a constraint failure. */
+balance(pool: Pool, project: String, expected: Int): Bool ->
+    let products = Relation[Stock]("products");
+    let rows = products.scoped(products.text("project").equal_to(project))
+        .filter(products.text("code").equal_to("owner's part"));
+    let fields = products.fields(["quantity"]).with_flag("available", products.integer("quantity").equal_to(expected));
+    when { Ok(Some(stock)) <- fields.first(pool, rows, decode) } else { _ -> false };
+    stock.quantity == expected and stock.available.
+
+/** Match both parts of the parent key, including projects with the same depot code. */
+stock_count(pool: Pool, project: String, expected: Int, peak: Int): Bool ->
+    let depots = Relation[Depot]("warehouses");
+    let products = Relation[Depot]("products");
+    let parent = depots.scoped(depots.text("project").equal_to(project)).filter(depots.text("code").equal_to("main"));
+    let children = products.scoped(products.text("project").same_as(depots.text("project")))
+        .filter(products.text("warehouse").same_as(depots.text("code"))).filter(products.integer("quantity").greater_than(-1));
+    let amount = products.integer("quantity");
+    let stocked = children.filter(amount.greater_than(0)).order_by([amount.descending(), products.text("code").ascending()]);
+    let fields = depots.fields(["code"]).with_count("items", children).with_first_or("peak", stocked, amount, -1);
+    fields.first(pool, parent, (row: Row) ->
+        when { Ok(count) <- row.int("items"); Ok(largest) <- row.int("peak") } else { Err(reason) -> Err(reason) };
+        Ok(count == expected and largest == peak)) == Ok(Some(true)).
+
+verify(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(_) <- transaction[Unit](pool, (tx) -> seed(tx, "mapped-a"));
+        Ok(_) <- transaction[Unit](pool, (tx) -> seed(tx, "mapped-b"));
+        true <- populate(pool);
+        Ok(_) <- transaction[Unit](pool, adjust);
+        true <- stock_count(pool, "mapped-a", 2, 8);
+        true <- balance(pool, "mapped-a", 8) and balance(pool, "mapped-b", 0);
+        Err(Error {code: Unexpected, message: "rollback upserts"}) <- transaction[Unit](pool, conflicts);
+        true <- balance(pool, "mapped-a", 8) and balance(pool, "mapped-b", 0);
+        Err(_) <- transaction[Unit](pool, (tx) ->
+            let products = Relation[Stock]("products");
+            let rows = products.scoped(products.text("project").equal_to("mapped-a"));
+            when { Ok(2) <- rows.update_in(tx, [products.integer("quantity").set(42)]) }
+            else { _ -> Ok(Unit) };
+            seed(tx, "mapped-a"));
+        true <- balance(pool, "mapped-a", 8);
+        Err(Error {code: Unexpected, message: "abort"}) <- transaction[Unit](pool, (tx) ->
+            when { Ok(_) <- remove_one(tx) } else { Err(reason) -> Err(reason) };
+            Err(Error(Unexpected, "abort")));
+        true <- balance(pool, "mapped-a", 8);
+        Ok(_) <- transaction[Unit](pool, remove_one);
+        true <- balance(pool, "mapped-b", 0);
+        true <- stock_count(pool, "mapped-a", 1, 3) and stock_count(pool, "mapped-b", 2, -1)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+assert(verify());
+println("Mapped inserts, parent key batches, scoped updates, deletes and rollback passed").

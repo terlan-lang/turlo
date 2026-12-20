@@ -1,0 +1,111 @@
+#!/usr/bin/env -S terlc run
+/** Run each stage in a separate VM. Only the test harness owns the worker process. */
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, execute, query_one, batch_execute}.
+import std.io.Console.println.
+import std.io.File.
+import std.system.{Arguments, Environment}.
+import std.time.Clock.
+import turlo.queue.{PostgresJobs, Queue}.
+import turlo.runtime.Work.
+import turlo.queue.PostgresJobs.{Consumer, JobHandler, JobMiddleware, QueuedJob}.
+import turlo.runtime.Work.Budget.
+
+type InvalidMessage.
+struct Notify { independent: Pool, pause: Bool }.
+struct Trace { label: String }.
+
+mark(connection: Connection, job: QueuedJob, label: String): Result[Unit, Error] ->
+    case execute(connection, "INSERT INTO queue_trace(job_id,label) VALUES ($1,$2)", [Json.int(job.id), Json.encode(label)]) {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(reason)
+    }.
+
+impl JobMiddleware for Trace {
+    (trace: Trace) around(connection: Connection, job: QueuedJob, budget: Budget, next: Consumer): Result[Unit, Error] ->
+        when {
+            Ok(_) <- mark(connection, job, "+" + trace.label);
+            Ok(_) <- next.handle(connection, job, budget)
+        } else { Err(reason) -> Err(reason) };
+        mark(connection, job, "-" + trace.label).
+}.
+
+impl JobHandler for Notify {
+    (handler: Notify) perform(connection: Connection, job: QueuedJob, budget: Budget): Result[Unit, Error] ->
+        when {
+            true <- (job.kind == "task.created" and job.version == 1) or (job.kind == "task.closed" and job.version == 2);
+            Ok(field) <- job.payload.get("task");
+            Ok(42) <- field.as_int()
+        } else { _ -> Err(Error(InvalidMessage, "Unexpected task message")) };
+        let sql = "WITH sent AS (INSERT INTO queue_attempts(job_id,kind) VALUES ($1,$2) RETURNING job_id,kind) "
+            + "INSERT INTO queue_receipts SELECT job_id,kind FROM sent ON CONFLICT (job_id) DO NOTHING";
+        when {
+            Ok(_) <- mark(connection, job, job.kind);
+            Ok(_) <- execute(handler.independent, sql, [Json.int(job.id), Json.encode(job.kind)])
+        } else { Err(reason) -> Err(reason) };
+        if {
+            handler.pause ->
+                when { Some(path) <- Environment.get("TURLO_WORKER_READY"); Ok(_) <- File.append_text(path, job.kind) }
+                else { _ -> Err(Error(InvalidMessage, "Missing worker signal")) };
+                let _wait = Clock.sleep_ms(30000);
+                Err(Error(InvalidMessage, "Expected worker termination"));
+            _ -> Ok(Unit)
+        }.
+}.
+
+setup(pool: Pool): Bool ->
+    when {
+        Ok(_) <- batch_execute(pool, "CREATE TABLE queue_receipts(job_id bigint PRIMARY KEY, kind text); "
+            + "CREATE TABLE queue_attempts(job_id bigint, kind text); "
+            + "CREATE TABLE queue_trace(seq bigserial,job_id bigint,label text)");
+        Ok(jobs) <- PostgresJobs.named(pool, "tasks");
+        Ok(created) <- jobs.destination("task.created", 1, 0);
+        Ok(closed) <- jobs.destination("task.closed", 2, 0);
+        Ok(_) <- created.dispatch({task: 42});
+        Ok(_) <- closed.dispatch({task: 42})
+    } else { _ -> false };
+    true.
+
+work(pool: Pool, independent: Pool, pause: Bool): Bool ->
+    when {
+        Ok(jobs) <- PostgresJobs.named(pool, "tasks");
+        Ok(policy) <- Queue.retry_policy(1, 0);
+        Ok(worker) <- Queue.worker(1, 0);
+        Ok(budget) <- Work.within_ms(45000)
+    } else { _ -> false };
+    let consumer = jobs.consumer(Notify(independent = independent, pause = pause), policy)
+        .through(Trace(label = "inner")).through(Trace(label = "outer"));
+    when { Ok(stats) <- worker.work(consumer, budget, 20, (stats) -> stats.processed == 1 or stats.quarantined > 0) }
+    else { _ -> false };
+    stats.processed == 1 and not pause.
+
+verify(pool: Pool): Bool ->
+    let sql = "SELECT count(*) AS n FROM queue_receipts r WHERE "
+        + "(SELECT count(*) FROM queue_attempts a WHERE a.job_id=r.job_id AND a.kind=r.kind)=2 "
+        + "AND (SELECT string_agg(label,',' ORDER BY seq) FROM queue_trace t WHERE t.job_id=r.job_id) "
+        + "= '+outer,+inner,' || r.kind || ',-inner,-outer' AND NOT EXISTS (SELECT 1 FROM public.turlo_jobs)";
+    when { Ok(Some(row)) <- query_one(pool, sql, []); Ok(2) <- row.int("n") } else { _ -> false };
+    _ <- println("Two terminated workers, four deliveries, two independent receipts and ordered middleware passed");
+    true.
+
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(independent) <- connect(url)
+    } else { _ -> false };
+    case Arguments.get(0) {
+        Some("setup") -> setup(pool);
+        Some("pause") -> work(pool, independent, true);
+        Some("resume") -> work(pool, independent, false);
+        Some("verify") -> verify(pool);
+        _ -> false
+    }.
+
+assert(run());
+Unit.

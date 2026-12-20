@@ -1,0 +1,114 @@
+#!/usr/bin/env -S terlc run
+/** Check generated operations borrowing one PostgreSQL transaction across two models. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{NewProduct, ProductChange}.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Connection, Pool, batch_execute, query_one}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{Session, TransactionBound, limit_work, transaction, TransactionSession}.
+import turlo.orm.Records.RevisionConflict.
+import turlo.runtime.Work.
+
+/** Deliberately abort after successful writes. */
+type CancelBatch.
+
+/** Distinguish broken transaction assertions from the deliberate abort. */
+type InvalidBatch.
+
+/** A custom projection independent of the generated product record. */
+struct Stock { warehouse: String, quantity: Int }.
+
+/** Read committed inventory via the application's package-verified SQL target. */
+stock(project: String, code: String): Result[Option[Stock], Error] ->
+    sql[Stock] {SELECT warehouse, quantity FROM products WHERE project = ${project} AND code = ${code} LIMIT 1}.
+
+/** A transaction ID is stable across statements on the borrowed connection. */
+identity(connection: Connection): Result[Int, Error] ->
+    when { Ok(Some(row)) <- query_one(connection, "SELECT txid_current() AS identity", []) }
+    else { _ -> Err(Error(InvalidBatch, "Missing transaction ID")) };
+    row.int("identity").
+
+/** An outside reader must see neither parent nor child until the owner commits. */
+absent(observer: Pool, project: String): Bool ->
+    when {
+        Ok(None) <- Warehouse.bind(observer, project).find("main");
+        Ok(None) <- Product.bind(observer, project).find("part")
+    } else { _ -> false };
+    true.
+
+/** Read uncommitted related rows, edit one and reject a stale revision without ending the transaction. */
+batch(connection: Connection, observer: Pool, project: String): Result[Unit, Error] ->
+    let storage = TransactionSession(connection);
+    let products = Product.bind(connection, project);
+    when {
+        Ok(before) <- identity(connection);
+        Err(reason) <- storage.pool(connect);
+        true <- reason.code == TransactionBound;
+        Err(blocked) <- storage.pooled(connect);
+        true <- blocked.code == TransactionBound;
+        Ok(place) <- Warehouse.create_in(storage, project, NewWarehouse("main", "Dock"));
+        Ok([part, other]) <- Product.create_many_in(storage, project, [NewProduct("part", "main"), NewProduct("other", "main")]);
+        Ok([Some(parent)]) <- products.load_warehouse([part]);
+        true <- parent == place;
+        Ok(changed) <- Product.update_in(storage, part.key, part.revision, ProductChange().set_quantity(9));
+        Err(RevisionConflict) <- Product.delete_in(storage, part.key, part.revision);
+        Ok(_) <- Product.delete_in(storage, other.key, other.revision);
+        Ok(Some(saved)) <- Product.find_in(storage, part.key);
+        true <- saved == changed and saved.value.quantity == 9;
+        Ok(current_id) <- storage.run[Int](connect, identity);
+        true <- before == current_id and absent(observer, project)
+    } else { _ -> Err(Error(InvalidBatch, "Borrowed session lost its transaction")) };
+    if { project == "abort" -> Err(Error(CancelBatch, "Cancel batch")); _ -> Ok(Unit) }.
+
+/** Delay the child insert in this transaction only. The session must retain a tighter
+ * database policy even when the caller's remaining work budget is longer.
+ */
+timeout_batch(connection: Connection): Result[Unit, Error] ->
+    let storage = TransactionSession(connection);
+    let delay = "CREATE FUNCTION pg_temp.slow_product() RETURNS trigger LANGUAGE plpgsql AS ' "
+        + "BEGIN PERFORM pg_sleep(2); RETURN NEW; END;'; "
+        + "CREATE TRIGGER slow_product BEFORE INSERT ON products FOR EACH ROW EXECUTE FUNCTION pg_temp.slow_product(); "
+        + "SET LOCAL statement_timeout = '150ms'";
+    when { Ok(budget) <- Work.within_ms(5000) } else { _ -> Err(Error(InvalidBatch, "Invalid budget")) };
+    when {
+        Ok(_) <- Warehouse.create_in(storage, "slow", NewWarehouse("main", "Dock"));
+        Ok(_) <- batch_execute(connection, delay);
+        Ok(_) <- limit_work(connection, budget)
+    } else { Err(reason) -> Err(reason) };
+    when { Ok(Some(setting)) <- query_one(connection, "SELECT setting::bigint AS ms FROM pg_settings WHERE name = 'statement_timeout'", []) }
+    else { _ -> Err(Error(InvalidBatch, "Could not read statement timeout")) };
+    when { Ok(150) <- setting.int("ms") } else { _ -> Err(Error(InvalidBatch, "Unexpected budget")) };
+    case Product.create_in(storage, "slow", NewProduct("part", "main")) {
+        Err(reason) -> Err(reason);
+        Ok(_) -> Err(Error(InvalidBatch, "Child insert exceeded its budget"))
+    }.
+
+/** Verify rollback and commit using a second pool after the owning callback returns. */
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(owner) <- connect(url);
+        Ok(observer) <- connect(url);
+        Err(reason) <- transaction[Unit](owner, (connection) -> batch(connection, observer, "abort"));
+        true <- reason.code == CancelBatch and absent(observer, "abort");
+        Err(expired) <- transaction[Unit](owner, timeout_batch);
+        true <- expired.message.contains("canceling statement due to statement timeout") and absent(observer, "slow");
+        Ok(_) <- transaction[Unit](owner, (connection) -> batch(connection, observer, "keep"));
+        Ok(None) <- stock("abort", "part");
+        Ok(None) <- stock("slow", "part");
+        Ok(None) <- stock("keep", "other");
+        Ok(Some(item)) <- stock("keep", "part");
+        true <- item.warehouse == "main" and item.quantity == 9;
+        Ok(Some(saved)) <- Product.bind(observer, "keep").find("part");
+        Ok(None) <- Product.bind(observer, "keep").find("other");
+        Ok(Some(place)) <- Warehouse.bind(observer, "keep").find("main")
+    } else { _ -> false };
+    saved.revision == 2 and saved.value.quantity == 9 and place.value.label == "Dock".
+
+assert(run());
+println("Borrowed transaction identity, related writes, typed SQL visibility, statement timeout, commit and rollback passed").

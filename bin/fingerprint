@@ -1,0 +1,10 @@
+#!/bin/sh
+# Record all release files in byte order. Exclude disposable compiler caches.
+set -eu
+export LC_ALL=C
+if [ -n "$(find . -type l -print -quit)" ]; then
+    echo 'turlo: unexpected symlink in framework snapshot' >&2
+    exit 1
+fi
+find . \( -name .terlan -o -name _build \) -prune -o -type f -print0 |
+    sort -z | xargs -0 sha256sum

@@ -1,0 +1,25 @@
+#!/usr/bin/env -S terlc run
+/** Verify the factory, protected route and public contract without a database. */
+import __APP__.{Http, __MODEL__Factory}.
+import std.core.Result.Ok.
+import std.http.Request.
+import std.io.Console.println.
+import turlo.testing.TestClient.TestClient.
+
+run(): Bool ->
+    when {
+        Ok([_, _]) <- __MODEL__Factory.factory().drafts(2);
+        Ok(paths) <- Http.openapi().get("paths");
+        Ok(collection) <- paths.get("/projects/{project}/__TABLE__");
+        Ok(_) <- collection.get("get");
+        Ok(_) <- collection.get("post");
+        Ok(member) <- paths.get("/projects/{project}/__TABLE__/{code}");
+        Ok(_) <- member.get("get");
+        Ok(_) <- member.get("patch");
+        Ok(_) <- member.get("delete")
+    } else { _ -> false };
+    let client = TestClient(Http.router());
+    client.send(Request(path = "/projects/demo/__TABLE__")).status_code() == 503.
+
+assert(run());
+println("__MODEL__ factory, policy and five operations passed").

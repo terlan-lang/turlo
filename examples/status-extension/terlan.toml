@@ -1,0 +1,11 @@
+[package]
+name = "status-extension"
+version = "0.1.0"
+namespace = "status_extension"
+
+[build]
+source_roots = ["src"]
+artifact = "library"
+
+[dependencies]
+turlo = { path = "../.." }

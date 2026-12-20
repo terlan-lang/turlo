@@ -1,0 +1,10 @@
+[package]
+name = "turlo"
+namespace = "turlo_cli"
+version = "0.1.0"
+license = "MIT"
+repository = "https://github.com/terlan-lang/turlo"
+
+[build]
+source_roots = ["src"]
+artifact = "terlan-vm"

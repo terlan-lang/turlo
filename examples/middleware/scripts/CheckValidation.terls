@@ -1,0 +1,69 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.data.Json.
+import std.http.Request.
+import std.io.Console.println.
+import std.system.{Arguments, Process}.
+import middleware.Submissions.{Submission, PublicTitle, preview}.
+import turlo.validation.Validation.{Validation, Nonblank, FieldError}.
+import turlo.validation.Fields.NonblankText.
+import turlo.validation.Input.BlankField.
+import turlo.validation.JsonRules.TextRule.
+import turlo.validation.JsonRules.
+
+verify(condition: Bool, label: String): Bool ->
+    if { condition -> true; _ -> println(label); false }.
+
+check_http(base: String, body: String, status: String, expected: String): Bool ->
+    case Process.command("curl").with_arguments([
+        "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "10",
+        "--header", "Content-Type: application/json", "--data-binary", body,
+        "--write-out", "\n%{http_code}", base + "/verbs/submissions"
+    ]).with_timeout_ms(12000).run() {
+        Err(_) -> false;
+        Ok(output) -> output.status == 0 and output.stdout == expected + "\n" + status
+    }.
+
+let titles = TextRule().check(PublicTitle, "The title system is reserved")
+    .required("title").list().required("submissions");
+assert(titles.schema().to_string().contains("The title system is reserved"));
+assert(titles.read(Json.encode({submissions: [{title: "First"}, {title: "Second"}]})) == Ok(["First", "Second"]));
+assert(case titles.read(Json.encode({submissions: [{title: " system "}, {title: " "}]})) {
+    Err(report) -> report.errors == [FieldError(field = "submissions.0.title", code = "reserved"),
+        FieldError(field = "submissions.1.title", code = "blank")];
+    _ -> false
+});
+
+let empty = Validation();
+// U+2003 EM SPACE is blank under the same Unicode rule as NonblankText.
+let invalid = empty.check("title", "system", PublicTitle).check("text", " ", Nonblank);
+assert(verify(empty.errors == [], "original accumulator changed"));
+assert(verify(invalid.errors == [FieldError(field = "title", code = "reserved"), FieldError(field = "text", code = "blank")], "field errors differ"));
+assert(verify(case invalid.finish(42) { Err(errors) -> errors.errors == invalid.errors; _ -> false }, "invalid value accepted"));
+assert(verify(empty.finish(42) == Ok(42), "valid value rejected"));
+assert(verify(NonblankText(name = "title").read(Json.encode({title: " "})) == Err(BlankField("title")), "legacy nonblank mapping changed"));
+let valid = Submission(title = "Hello", text = "World");
+assert(verify(valid.validate() == Ok(valid), "valid submission rejected"));
+let rejected = preview(Request(body = "{\"title\":\"system\",\"text\":\" \"}"));
+let invalid_body = Json.encode({error: "invalid_fields", errors: [
+    {field: "title", code: "reserved"}, {field: "text", code: "blank"}
+]}).to_string();
+assert(verify(rejected.status_code() == 422, "invalid submission status"));
+assert(verify(rejected.body_text() == Some(invalid_body), "invalid submission body"));
+assert(preview(Request(body = "{")).status_code() == 400);
+assert(preview(Request(body = "{\"title\":null,\"text\":\"x\"}")).body_text() == Some("{\"error\":\"null_field\",\"field\":\"title\"}"));
+assert(preview(Request(body = "{\"title\":\"Hi\",\"text\":\"There\"}")).status_code() == 200);
+assert(case Arguments.get(0) {
+    None -> true;
+    Some(base) ->
+        check_http(base, "{", "400", "{\"error\":\"malformed_json\"}")
+        and check_http(base, "{}", "422", "{\"error\":\"missing_field\",\"field\":\"title\"}")
+        and check_http(base, "{\"title\":null}", "422", "{\"error\":\"null_field\",\"field\":\"title\"}")
+        and check_http(base, "{\"title\":1}", "422", "{\"error\":\"expected_string\",\"field\":\"title\"}")
+        and check_http(base, "{\"title\":\"system\",\"text\":\" \"}", "422",
+            invalid_body)
+        and check_http(base, "{\"title\":\"Hi\",\"text\":\"There\"}", "200", Json.encode({title: "Hi", text: "There"}).to_string())
+});
+println("Reusable rules, immutable validation, ordered field errors and HTTP mappings passed").

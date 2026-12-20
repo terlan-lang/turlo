@@ -1,0 +1,325 @@
+#!/usr/bin/env -S terlc run
+/** Check scoped conflict handling with independent PostgreSQL writers. */
+import inventory.{Product, Profile, Warehouse}.
+import inventory.Product.{NewProduct, ProductUpdates}.
+import inventory.Warehouse.NewWarehouse.
+import inventory.Profile.{NewProfile, ProfileUpdates}.
+import std.core.{Error, Result, Unit}.
+import postgres.Driver.connect.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import std.vm.{Message, Process}.
+import std.vm.Process.{Process, ActorMessage}.
+import turlo.orm.Records.{RevisionConflict, InvalidRevision}.
+import turlo.orm.Inserts.{Add, Subtract, Minimum, Maximum, Replace, Incoming, Stored}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+struct Trace { path: String }.
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** Each writer opens its own pool and attempts to replace revision two. */
+struct Attempt { reply: Process[Int], url: String, number: Int }.
+
+/** Return the winner's number, zero for a stale snapshot and a negative value on failure. */
+write(attempt: Attempt): Int ->
+    when { Ok(pool) <- connect(attempt.url) } else { _ -> -1 };
+    let profile = NewProfile("shared", Json.int(attempt.number)).with_notes(None);
+    case Profile.bind(pool, "north").upsert(profile, Some(2), only = ProfileUpdates().settings()) {
+        Ok(record) -> if { record.revision == 3 -> attempt.number; _ -> -1 };
+        Err(RevisionConflict) -> 0;
+        _ -> -1
+    }.
+
+/** Wait for the coordinator's signal and report one attempted write. */
+pub spawn_812(): Unit ->
+    let attempt = Message.unwrap[Attempt](Process.receive[Attempt]());
+    Process.send[Int](attempt.reply, Message.wrap[Int](write(attempt))).
+
+/** Insert the same key in two projects and retain omitted values on conflict. */
+prepare(pool: Pool): Bool ->
+    let north = Profile.bind(pool, "north");
+    let south = Profile.bind(pool, "south");
+    let first = NewProfile("shared", Json.int(1)).with_notes(Some(Json.string("keep")));
+    let next = NewProfile("shared", Json.int(2));
+    when {
+        Err(InvalidRevision) <- north.upsert(first, Some(0));
+        Ok(a) <- north.upsert(first, None);
+        Ok(b) <- south.upsert(first, None);
+        true <- a.revision == 1 and b.revision == 1;
+        Ok(updated) <- north.upsert(next, None);
+        true <- updated.revision == 2;
+        Some(note) <- updated.value.notes;
+        Ok("keep") <- note.as_string();
+        Err(RevisionConflict) <- north.upsert(first, Some(1))
+    } else { _ -> false };
+    updated.value.settings.as_int() == Ok(2).
+
+/** Both actors receive the same expected revision before the coordinator reads either result. */
+race(url: String, pool: Pool): Bool ->
+    let a = Process.entry[Attempt](812).spawn();
+    let b = Process.entry[Attempt](812).spawn();
+    let reply = Process.current[Int]();
+    _ <- Process.send[Attempt](a, Message.wrap[Attempt](Attempt(reply = reply, url = url, number = 11)));
+    _ <- Process.send[Attempt](b, Message.wrap[Attempt](Attempt(reply = reply, url = url, number = 22)));
+    let first = Message.unwrap[Int](Process.receive[Int]());
+    let second = Message.unwrap[Int](Process.receive[Int]());
+    when {
+        true <- (first == 0 and second > 0) or (second == 0 and first > 0);
+        Ok(Some(saved)) <- Profile.bind(pool, "north").find("shared");
+        Some(kept) <- saved.value.notes;
+        Ok("keep") <- kept.as_string();
+        Ok(Some(other)) <- Profile.bind(pool, "south").find("shared")
+    } else { _ -> false };
+    saved.revision == 3 and saved.value.settings.as_int() == Ok(first + second)
+        and other.revision == 1 and other.value.settings.as_int() == Ok(1).
+
+/** Exercise mapped names, database-managed timestamps and explicit SQL NULL on conflict. */
+mapped(pool: Pool): Bool ->
+    let warehouses = Warehouse.bind(pool, "upserts");
+    let products = Product.bind(pool, "upserts");
+    let bolt = NewProduct("bolt", "main");
+    when {
+        Ok(place) <- warehouses.upsert(NewWarehouse("main", "North"), None);
+        Ok(renamed) <- warehouses.upsert(NewWarehouse("main", "West"), Some(place.revision));
+        true <- renamed.value.label == "West" and renamed.value.created_at == place.value.created_at;
+        true <- renamed.value.updated_at != place.value.updated_at;
+        Ok(first) <- products.upsert(bolt.with_quantity(4).with_description(Some("steel")), None);
+        Ok(second) <- products.upsert(bolt.with_description(None), Some(first.revision));
+        None <- second.value.description
+    } else { _ -> false };
+    second.revision == 2 and second.value.quantity == 4.
+
+type Undo.
+
+/** Reuse the caller's transaction for both insert and conflict branches. */
+rollback(connection: Connection): Result[Unit, Error] ->
+    let items = Product.bind(connection, "selected-upsert");
+    when {
+        Ok(record) <- items.upsert(NewProduct("a", "west").with_quantity(3), None, only = ProductUpdates().quantity(Add));
+        true <- record.value.quantity == 9;
+        Ok(changed) <- items.upsert(NewProduct("a", "main"), None,
+            only = ProductUpdates().quantity_value(4, Add).description_from(Product.source_warehouse().as_optional(), Stored));
+        true <- changed.value.quantity == 13 and changed.value.description == Some("west");
+        Ok(_) <- items.upsert(NewProduct("discard", "main"), None, only = ProductUpdates())
+    } else { _ -> Err(Error(Undo, "unexpected scoped result")) };
+    when {
+        Ok(2) <- items.upsert_many([NewProduct("a", "main"), NewProduct("batch-discard", "main")])
+    } else { _ -> Err(Error(Undo, "unexpected batch count")) };
+    Err(Error(Undo, "rollback")).
+
+/** Filter conflict assignments independently of the values needed on insert. */
+selected(pool: Pool, path: String): Bool ->
+    let items = Product.bind(pool, "selected-upsert");
+    let observed = items.observing(QueryEvents().listen(Trace(path = path)));
+    let places = Warehouse.bind(pool, "selected-upsert");
+    let initial = NewProduct("a", "main").with_description(Some("keep")).with_quantity(4);
+    let next = NewProduct("a", "west").with_description(None).with_quantity(6);
+    let quantity = ProductUpdates().quantity();
+    when {
+        Ok(_) <- places.create(NewWarehouse("main", "Main"));
+        Ok(_) <- places.create(NewWarehouse("west", "West"));
+        Ok(first) <- items.upsert(initial, Some(8), only = quantity);
+        true <- first.value.description == Some("keep") and first.value.warehouse == "main" and first.revision == 1;
+        Ok(changed) <- observed.upsert(next, Some(1), only = quantity.quantity());
+        true <- changed.value.quantity == 6 and changed.value.description == Some("keep")
+            and changed.value.warehouse == "main" and changed.revision == 2;
+        Ok(sql) <- File.read_text(path);
+        [_, ""] <- sql.split("\n");
+        true <- sql.contains("DO UPDATE SET revision = stored.revision + 1, quantity = EXCLUDED.quantity WHERE stored.revision = $6");
+        false <- sql.contains("west");
+        Err(RevisionConflict) <- items.upsert(next, Some(1), only = quantity);
+        Ok(omitted) <- items.upsert(NewProduct("a", "west"), Some(2), only = quantity);
+        true <- omitted == changed;
+        Ok(unchanged) <- items.upsert(next, None, only = ProductUpdates());
+        true <- unchanged == changed;
+        Err(RevisionConflict) <- items.upsert(next, Some(1), only = ProductUpdates());
+        Ok(edited) <- items.upsert(next.with_quantity(99), Some(2), only = ProductUpdates().description().warehouse());
+        true <- edited.value.warehouse == "west" and edited.value.description == None
+            and edited.value.quantity == 6 and edited.revision == 3;
+        Err(_) <- items.upsert(next.with_quantity(-1), None, only = quantity);
+        Err(failure) <- transaction[Unit](pool, rollback);
+        true <- failure.message == "rollback";
+        Ok(None) <- items.find("discard");
+        Ok(None) <- items.find("batch-discard");
+        Ok(Some(saved)) <- items.find("a")
+    } else { _ -> false };
+    saved == edited.
+
+/** Verify one scoped statement, varying insert defaults and atomic failures. */
+batch(pool: Pool, path: String): Bool ->
+    let items = Product.bind(pool, "batch-upsert");
+    let observed = items.observing(QueryEvents().listen(Trace(path = path)));
+    let places = Warehouse.bind(pool, "batch-upsert");
+    let a = NewProduct("existing", "main").with_description(Some("keep")).with_quantity(2);
+    let b = NewProduct("new", "main").with_quantity(8);
+    let next = a.with_description(None).with_quantity(7);
+    let quantity = ProductUpdates().quantity();
+    when {
+        Ok(1) <- places.upsert_many([NewWarehouse("main", "North")]);
+        Ok(Some(before)) <- places.find("main");
+        Ok(1) <- places.upsert_many([NewWarehouse("main", "West")]);
+        Ok(Some(renamed)) <- places.find("main");
+        true <- renamed.revision == 2 and renamed.value.updated_at != before.value.updated_at;
+        Ok(_) <- items.create(a);
+        Ok(0) <- observed.upsert_many([]);
+        Err(_) <- observed.upsert_many([next, b]);
+        Ok(2) <- observed.upsert_many([next, b], only = quantity.quantity());
+        Ok(sql) <- File.read_text(path);
+        [_, ""] <- sql.split("\n");
+        true <- sql.contains("DEFAULT") and sql.contains("DO UPDATE SET revision = stored.revision + 1, quantity = EXCLUDED.quantity");
+        false <- sql.contains("existing");
+        Ok(Some(saved)) <- items.find("existing");
+        true <- saved.revision == 2 and saved.value.quantity == 7 and saved.value.description == Some("keep");
+        Ok(Some(added)) <- items.find("new");
+        true <- added.revision == 1 and added.value.quantity == 8;
+        Ok(0) <- items.upsert_many([a, b], only = ProductUpdates());
+        Err(_) <- items.upsert_many([a, a]);
+        Err(_) <- items.upsert_many([a, NewProduct("bad", "missing").with_description(None).with_quantity(2)]);
+        Ok(None) <- items.find("bad");
+        Ok(Some(same)) <- items.find("existing");
+        true <- same == saved;
+        Ok(2) <- items.upsert_many([next, b.with_description(Some("steel"))]);
+        Ok(Some(cleared)) <- items.find("existing");
+        Ok(Some(filled)) <- items.find("new")
+    } else { _ -> false };
+    cleared.revision == 3 and cleared.value.description == None and filled.value.description == Some("steel").
+
+/** Apply one independent incoming quantity without reading the current stock. */
+add_stock(attempt: Attempt): Int ->
+    when {
+        Ok(pool) <- connect(attempt.url);
+        Ok(saved) <- Product.bind(pool, "merges").upsert(NewProduct("a", "main").with_quantity(attempt.number),
+            None, only = ProductUpdates().quantity(Add))
+    } else { _ -> -1 };
+    saved.revision.
+
+/** Report the database-assigned revision from a separate pool. */
+pub spawn_813(): Unit ->
+    let attempt = Message.unwrap[Attempt](Process.receive[Attempt]());
+    Process.send[Int](attempt.reply, Message.wrap[Int](add_stock(attempt))).
+
+/** Both additions must survive and each writer must advance the revision. */
+concurrent_add(url: String, pool: Pool, revision: Int, quantity: Int): Bool ->
+    let a = Process.entry[Attempt](813).spawn();
+    let b = Process.entry[Attempt](813).spawn();
+    let reply = Process.current[Int]();
+    _ <- Process.send[Attempt](a, Message.wrap[Attempt](Attempt(reply = reply, url = url, number = 11)));
+    _ <- Process.send[Attempt](b, Message.wrap[Attempt](Attempt(reply = reply, url = url, number = 22)));
+    let first = Message.unwrap[Int](Process.receive[Int]());
+    let second = Message.unwrap[Int](Process.receive[Int]());
+    when { Ok(Some(saved)) <- Product.bind(pool, "merges").find("a") } else { _ -> false };
+    first != second and first + second == revision * 2 + 3
+        and saved.revision == revision + 2 and saved.value.quantity == quantity + 33.
+
+/** Arithmetic applies only to matching rows and always uses the supplied field. */
+merges(pool: Pool, url: String, path: String): Bool ->
+    let items = Product.bind(pool, "merges");
+    let observed = items.observing(QueryEvents().listen(Trace(path = path)));
+    let a = NewProduct("a", "main").with_quantity(5);
+    let b = NewProduct("b", "main").with_quantity(2);
+    let add = ProductUpdates().quantity(Add);
+    when {
+        Ok(_) <- Warehouse.bind(pool, "merges").create(NewWarehouse("main", "Main"));
+        Ok(first) <- items.upsert(a, None, only = ProductUpdates().quantity(Subtract));
+        true <- first.value.quantity == 5 and first.revision == 1;
+        Ok(next) <- observed.upsert(a, Some(1), only = add);
+        true <- next.value.quantity == 10 and next.revision == 2;
+        Ok(log) <- File.read_text(path);
+        [_, ""] <- log.split("\n");
+        true <- log.contains("quantity = stored.quantity + EXCLUDED.quantity WHERE stored.revision = $5");
+        Err(RevisionConflict) <- items.upsert(a, Some(1), only = add);
+        Ok(omitted) <- items.upsert(NewProduct("a", "main"), Some(2), only = add);
+        true <- omitted == next;
+        Ok(2) <- items.upsert_many([a, b], only = add);
+        Ok(Some(saved)) <- items.find("a");
+        Ok(Some(created)) <- items.find("b");
+        true <- saved.value.quantity == 15 and saved.revision == 3 and created.value.quantity == 2 and created.revision == 1;
+        Err(_) <- items.upsert_many([a, b.with_quantity(3)], only = ProductUpdates().quantity(Subtract));
+        Err(_) <- items.upsert(a.with_quantity(9223372036854775807), None, only = add);
+        Ok(Some(intact)) <- items.find("a");
+        true <- intact == saved;
+        Ok(reduced) <- items.upsert(a, Some(3), only = ProductUpdates().quantity(Subtract));
+        true <- reduced.value.quantity == 10;
+        Ok(low) <- items.upsert(a, Some(4), only = ProductUpdates().quantity(Minimum));
+        true <- low.value.quantity == 5;
+        Ok(high) <- items.upsert(a.with_quantity(12), Some(5), only = ProductUpdates().quantity(Maximum));
+        true <- high.value.quantity == 12;
+        Ok(last) <- items.upsert(a, Some(6), only = add.quantity(Replace));
+        true <- last.value.quantity == 5 and last.revision == 7
+    } else { _ -> false };
+    concurrent_add(url, pool, last.revision, last.value.quantity).
+
+/** Exercise bound operands after draft slots, same-row references, defaults and atomic failures. */
+expressions(pool: Pool, path: String): Bool ->
+    let items = Product.bind(pool, "expressions");
+    let observed = items.observing(QueryEvents().listen(Trace(path = path)));
+    let a = NewProduct("a", "main");
+    let b = NewProduct("b", "west");
+    let text = "cup ' $7 & 茶";
+    let rules = ProductUpdates().quantity_value(99).quantity_value(3, Add).description_value(Some(text));
+    let copied = ProductUpdates().description_from(Product.source_warehouse().as_optional(), Stored)
+        .warehouse_from(Product.source_warehouse(), Incoming).quantity_from(Product.source_revision(), Stored, Add);
+    when {
+        Ok(2) <- Warehouse.bind(pool, "expressions").upsert_many([NewWarehouse("main", "North"), NewWarehouse("west", "West")]);
+        Ok(created) <- items.upsert(a.with_quantity(5), None, only = rules);
+        true <- created.value.quantity == 5 and created.value.description == Some("Unclassified");
+        Ok(changed) <- observed.upsert(a, Some(1), only = rules);
+        true <- changed.value.quantity == 8 and changed.value.description == Some(text);
+        Ok(sql) <- File.read_text(path);
+        false <- sql.contains(text);
+        true <- sql.contains("product_description = $4, quantity = stored.quantity + $5 WHERE stored.revision = $6");
+        Err(RevisionConflict) <- items.upsert(a, Some(1), only = rules);
+        Ok(copied_row) <- items.upsert(NewProduct("a", "west"), Some(2), only = copied);
+        true <- copied_row.value.quantity == 10 and copied_row.value.description == Some("main") and copied_row.value.warehouse == "west";
+        Ok(2) <- observed.upsert_many([a, b.with_quantity(7)], only = rules);
+        Ok(log) <- File.read_text(path);
+        false <- log.contains(text);
+        true <- log.contains("product_description = $7, quantity = stored.quantity + $8");
+        Ok(Some(saved)) <- items.find("a");
+        Ok(Some(inserted)) <- items.find("b");
+        true <- saved.value.quantity == 13 and saved.value.description == Some(text);
+        true <- inserted.value.quantity == 7 and inserted.value.description == Some("Unclassified");
+        Err(_) <- items.upsert_many([a, b], only = ProductUpdates().quantity_value(8, Subtract));
+        Ok(Some(intact)) <- items.find("a");
+        true <- intact == saved;
+        Ok(2) <- items.upsert_many([a, b], only = ProductUpdates().description_from(Product.source_code().as_optional(), Incoming));
+        Ok(Some(left)) <- items.find("a");
+        Ok(Some(right)) <- items.find("b");
+        true <- left.value.description == Some("a") and right.value.description == Some("b");
+        Ok(cleared) <- items.upsert(a, None, only = ProductUpdates().description_value(None));
+        None <- cleared.value.description;
+        Some(team) <- Profile.visibility("team");
+        Ok(_) <- Profile.bind(pool, "expressions").upsert(NewProfile("test", Json.int(1)), None);
+        Ok(profile) <- Profile.bind(pool, "expressions").upsert(NewProfile("test", Json.int(2)), Some(1),
+            only = ProfileUpdates().settings_value(Json.int(42)).notes_value(Some(Json.null())).visibility_value(team));
+        true <- profile.value.visibility == "team";
+        Ok(42) <- profile.value.settings.as_int();
+        Some(note) <- profile.value.notes;
+        true <- note.is_null();
+        Ok(reset) <- Profile.bind(pool, "expressions").upsert(NewProfile("test", Json.int(3)), Some(2),
+            only = ProfileUpdates().notes_value(None));
+        None <- reset.value.notes
+    } else { _ -> false };
+    true.
+
+/** Use a fresh fixture with no profiles in the north and south projects. */
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    when { Ok(root) <- Directory.create_temporary("turlo-upserts") } else { _ -> false };
+    let passed = mapped(pool) and selected(pool, root + "/trace") and batch(pool, root + "/batch")
+        and expressions(pool, root + "/expressions") and merges(pool, url, root + "/merge") and prepare(pool) and race(url, pool);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Scoped single and batch upserts, typed constants, stored and incoming columns, arithmetic, concurrent additions, revision conflicts and rollback passed").

@@ -1,0 +1,5 @@
+#!/usr/bin/env -S terlc run
+import inventory.Http.
+import std.io.Console.println.
+
+println(Http.openapi().to_string()).

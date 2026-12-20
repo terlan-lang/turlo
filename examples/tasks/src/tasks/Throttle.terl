@@ -1,0 +1,23 @@
+module tasks.Throttle.
+
+import std.core.{Int, Option}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.http.Request.
+import std.http.Router.{Continue, MiddlewareResult, Respond}.
+import postgres.Driver.connect.
+import turlo.routing.PostgresQuotas.PostgresCounter.
+import turlo.routing.Middleware.RequestFilter.
+import turlo.routing.RateLimits.
+import turlo.routing.RateLimits.Limit.
+
+pub struct PreviewLimit { url: Option[String], per_minute: Option[String] }.
+
+pub impl RequestFilter for PreviewLimit {
+    (filter: PreviewLimit) inspect(request: Request): MiddlewareResult ->
+        when { Some(configured) <- filter.per_minute } else { None -> Continue };
+        when { Some(url) <- filter.url; Some(maximum) <- Int.from_string(configured) }
+        else { None -> Respond(RateLimits.unavailable().respond()) };
+        when { Ok(pool) <- connect(url) } else { Err(_) -> Respond(RateLimits.unavailable().respond()) };
+        Limit(requests = maximum, seconds = 60).check(PostgresCounter(pool = pool), "tasks.preview").
+}.

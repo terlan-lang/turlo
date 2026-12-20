@@ -1,0 +1,46 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.Some.
+import std.collections.List.
+import std.core.String.
+import std.collections.Map.
+import std.data.Json.
+import std.http.Response.
+import std.io.Console.println.
+
+scalar(flag: Bool): Int | String -> if { flag -> 7; _ -> "text" }.
+record(flag: Bool): {id: Int} | {name: String} -> if { flag -> {id: 7}; _ -> {name: "text"} }.
+field(flag: Bool): {value: Int} | {value: String} -> if { flag -> {value: 7}; _ -> {value: "text"} }.
+page(): Json ->
+    let first = [{id: 1, project: "alpha", title: "first"}, {id: 100, project: "alpha", title: "second"}];
+    let second = [{id: 200, project: "alpha", title: "third"}];
+    Json.encode({data: first.concat(second), page: 1, per_page: 20}).
+mixed_page(): Json ->
+    let values = [1, "two", true, {name: "object"}];
+    Json.encode({data: values}).
+
+assert(page().to_string() == "{\"data\":[{\"id\":1,\"project\":\"alpha\",\"title\":\"first\"},{\"id\":100,\"project\":\"alpha\",\"title\":\"second\"},{\"id\":200,\"project\":\"alpha\",\"title\":\"third\"}],\"page\":1,\"per_page\":20}");
+
+let rows = [{id: 1, title: "first"}, {id: 100, title: "second"}];
+let expected = "{\"data\":[{\"id\":1,\"title\":\"first\"},{\"id\":100,\"title\":\"second\"}]}";
+assert(Json.encode({data: rows}).to_string() == expected);
+assert(Response().json({data: rows}).body_text() == Some(expected));
+assert(Json.object().put("data", rows).to_string() == expected);
+let last = [{id: 200, title: "third"}];
+assert(Json.encode(rows.concat(last)).to_string() == "[{\"id\":1,\"title\":\"first\"},{\"id\":100,\"title\":\"second\"},{\"id\":200,\"title\":\"third\"}]");
+assert(Json.encode({data: rows.concat(last), page: 1, per_page: 20}).to_string() == "{\"data\":[{\"id\":1,\"title\":\"first\"},{\"id\":100,\"title\":\"second\"},{\"id\":200,\"title\":\"third\"}],\"page\":1,\"per_page\":20}");
+assert(Json.encode([1, "two", true, {name: "object"}]).to_string() == "[1,\"two\",true,{\"name\":\"object\"}]");
+let mixed = [1, "two", true, {name: "object"}];
+let mixed_body = "{\"data\":[1,\"two\",true,{\"name\":\"object\"}]}";
+assert(mixed_page().to_string() == mixed_body);
+assert(Response().json({data: mixed}).body_text() == Some(mixed_body));
+assert(Json.object().put("data", mixed).to_string() == mixed_body);
+assert(Json.encode({nested: [[1, "two"]]}).to_string() == "{\"nested\":[[1,\"two\"]]}");
+assert(Json.encode(scalar(true)).to_string() == "7");
+assert(Json.encode(scalar(false)).to_string() == "\"text\"");
+assert(Json.encode(record(true)).to_string() == "{\"id\":7}");
+assert(Json.encode(record(false)).to_string() == "{\"name\":\"text\"}");
+assert(Json.encode(field(true)).to_string() == "{\"value\":7}");
+assert(Json.encode(field(false)).to_string() == "{\"value\":\"text\"}");
+assert(Json.encode([Json.null(), 1]).to_string() == "[null,1]");
+assert(Json.encode(Map({"first", scalar(true)}, {"second", scalar(false)})).to_string() == "{\"first\":7,\"second\":\"text\"}");
+println("Literal record lists and encodable unions preserve JSON values across encoding, mutation, and responses").

@@ -1,0 +1,23 @@
+#!/usr/bin/env -S terlc run
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import std.system.Process.
+
+rejects(arguments: List[String], status: Int, message: String): Bool ->
+    case Process.command("bin/turlo").with_arguments(arguments).with_timeout_ms(5000).run() {
+        Ok(output) -> output.status == status and output.stderr.contains(message);
+        Err(_) -> false
+    }.
+
+assert(rejects(["queue", "work"], 2, "queue work --once"));
+assert(rejects(["queue", "work", "--invalid"], 2, "queue work --once"));
+assert(rejects(["queue", "work", "--once", "extra"], 2, "queue work --once"));
+assert(rejects(["queue", "work", "--once"], 1, "scripts/QueueWorker.terls"));
+assert(rejects(["queue", "failed", "extra"], 2, "queue failed"));
+assert(rejects(["queue", "stats", "extra"], 2, "queue stats"));
+assert(rejects(["queue", "stats"], 1, "scripts/QueueAdmin.terls"));
+assert(rejects(["queue", "retry"], 2, "queue retry"));
+assert(rejects(["queue", "retry", "1", "10", "extra"], 2, "queue retry"));
+assert(rejects(["queue", "failed"], 1, "scripts/QueueAdmin.terls"));
+assert(rejects(["queue", "retry", "1"], 1, "scripts/QueueAdmin.terls"));
+println("Queue CLI argument and entry point checks passed").

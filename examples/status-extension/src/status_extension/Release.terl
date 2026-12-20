@@ -1,0 +1,67 @@
+/** A package-owned release identity shared by HTTP, deployment checks and application code. */
+module status_extension.Release.
+
+import std.collections.{List, Map}.
+import std.core.{Error, Result}.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.template.Template.
+import turlo.http.PackageWeb.{Asset, Stylesheet}.
+import std.http.{Request, Response}.
+import turlo.foundation.Extensions.{Extension, Package}.
+import turlo.routing.Routes.{Get, Route, RouteSet}.
+
+/** Public inputs for the package page or its application-supplied replacement. */
+pub struct Details { version: String, stylesheet: String }.
+
+template ReleasePage from "./release.terl.html" { details: Details, }.
+
+/** Render the package default using the same typed input as an override. */
+page(details: Details): Template.Html -> ReleasePage(details = details).
+
+/** The version selected by the application at startup. */
+pub struct Release { #version: String, #page: (Details) -> Template.Html, #css: String }.
+
+/** Bind one release identity to the current application. */
+pub constructor Release {
+    /** Retain the exact version supplied by the build. */
+    (version: String): Release -> Release { #version: version, #page: page, #css: ".release { font-weight: 600; }" }
+}.
+
+/** Supply a typed replacement without changing the public route. */
+pub (release: Release) view(render: (Details) -> Template.Html): Release ->
+    Release { #version: release.#version, #page: render, #css: release.#css }.
+
+/** Replace only this application's stylesheet at the same public URL. */
+pub (release: Release) stylesheet(css: String): Release ->
+    Release { #version: release.#version, #page: release.#page, #css: css }.
+
+/** Check an expected version without opening an HTTP connection. */
+pub (release: Release) matches(expected: String): Bool -> release.#version == expected.
+
+/** Describe the release endpoint without executing its handler. */
+describe(): Json ->
+    Json.encode({operationId: "readRelease", responses: {"200": {description: "Deployed version"}}}).
+
+/** Capture the selected service in the handler. */
+routes(release: Release): RouteSet ->
+    RouteSet().add(Route(Get, "/release", (_request: Request) ->
+        Response().json({version: release.#version}), describe).named("release.show")).
+
+/** Return 0 for a match, 1 for a different release and 2 for invalid arguments. */
+check(release: Release, args: List[String]): Result[Int, Error] ->
+    when { [expected] <- args } else { _ -> Ok(2) };
+    Ok(if { release.matches(expected) -> 0; _ -> 1 }).
+
+/** Install the release endpoint and command together. */
+pub impl Extension for Release {
+    /** The same release value supplies both callbacks. */
+    (release: Release) contribute(): Package ->
+        let style = Asset("release.css", Stylesheet, release.#css);
+        let package = Package("release").asset(style);
+        let details = Details(version = release.#version, stylesheet = package.asset_url(style));
+        let render = release.#page;
+        package.view("/about", (_request: Request) -> render(details))
+            .routes((_settings: Map[String, String]) -> routes(release))
+            .command("release:check", (_settings: Map[String, String], args: List[String]) -> check(release, args)).
+}.

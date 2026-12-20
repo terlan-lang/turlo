@@ -1,0 +1,17 @@
+/** Application policy and route registration for __MODEL__. */
+module __APP__.__MODEL__Resource.
+
+import __APP__.__MODEL__.
+import std.collections.Map.
+import turlo.auth.Members.BearerScope.
+import turlo.database.PostgresSessions.Session.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.RouteSet.
+
+/** Grant one configured bearer access to its own project. Replace this guard
+ * with the application's ScopePolicy for per-user authorization. */
+pub mount(routes: RouteSet, environment: Map[String, String]): RouteSet ->
+    let guard = BearerScope(environment.get("TURLO_PROJECT"), environment.get("TURLO_TOKEN_SHA256"));
+    let storage = Session(url = environment.get("TERLAN_DATABASE_URL"));
+    routes.resource("/projects/:project/__TABLE__",
+        __MODEL__.crud("projects.__TABLE__", "__MODEL__", guard, storage)).

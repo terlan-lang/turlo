@@ -1,0 +1,119 @@
+#!/usr/bin/env -S terlc run
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import turlo.orm.Records.{Loaded, Relationship, UpdateProvider, DeleteProvider, UpdateError, InvalidRevision, MissingRecord, RevisionConflict}.
+import std.collections.List.
+import turlo.orm.Eager.
+import std.core.Option.
+import std.core.Option.{None, Some}.
+import turlo.orm.Records.{BatchRelationship, optional_many, related_many, for_commit}.
+
+type StorageFailure.
+struct Writer { current: Int }.
+impl UpdateProvider[String, String, String] for Writer {
+    (writer: Writer) update_record(key: String, revision: Int, title: String): Result[Loaded[String, String], UpdateError] ->
+        if {
+            key == "missing" -> Err(MissingRecord);
+            key == "failed" -> Err(Error(StorageFailure, "private failure"));
+            revision != writer.current -> Err(RevisionConflict);
+            _ -> Ok(Loaded(key = key, value = title, revision = revision + 1))
+        }.
+}.
+
+/** Reject stale snapshots and return the value removed by a matching delete. */
+impl DeleteProvider[String, String] for Writer {
+    /** A zero revision would succeed here if the framework failed to reject it first. */
+    (writer: Writer) delete_record(key: String, revision: Int): Result[Loaded[String, String], UpdateError] ->
+        if {
+            revision != writer.current -> Err(RevisionConflict);
+            _ -> Ok(Loaded(key = key, value = "Before", revision = revision))
+        }.
+}.
+
+type Owner.
+impl Relationship[String, Option[String]] for Owner {
+    (provider: Owner) load_related(key: String): Result[Option[String], Error] ->
+        case key { "task" -> Ok(Some("Ada")); _ -> Ok(None) }.
+}.
+struct Events { available: Bool }.
+impl Relationship[String, List[String]] for Events {
+    (provider: Events) load_related(key: String): Result[List[String], Error] ->
+        if {
+            provider.available -> Ok([key + ".created", key + ".edited"]);
+            _ -> Err(Error(StorageFailure, "events unavailable"))
+        }.
+}.
+
+impl BatchRelationship[String, List[String]] for Events {
+    (provider: Events) load_batch(keys: List[String]): Result[List[List[String]], Error] ->
+        if {
+            not provider.available -> Err(Error(StorageFailure, "events unavailable"));
+            keys == ["a", "missing", "a"] -> Ok([["created"], [], ["created"]]);
+            _ -> Ok([])
+        }.
+}.
+
+impl BatchRelationship[String, Option[String]] for Owner {
+    (provider: Owner) load_batch(keys: List[String]): Result[List[Option[String]], Error] ->
+        case keys {
+            [] -> Err(Error(StorageFailure, "unexpected empty read"));
+            ["offline"] -> Err(Error(StorageFailure, "offline"));
+            ["short"] -> Ok([]);
+            ["long"] -> Ok([None, None]);
+            _ -> Ok([Some(key) | key <- keys])
+        }.
+}.
+
+unassigned(): List[Option[String]] -> [None, None].
+assigned(key: String): List[Option[String]] -> [Some(key)].
+mixed(): List[Option[String]] -> [None, Some("a"), None, Some("b"), Some("a")].
+absent_owner(): Option[String] -> None.
+
+empty_keys(): List[String] -> [].
+assert(optional_many(unassigned(), Owner, absent_owner()) == Ok([None, None]));
+assert(optional_many(mixed(), Owner, absent_owner()) == Ok([None, Some("a"), None, Some("b"), Some("a")]));
+assert(optional_many(assigned("offline"), Owner, absent_owner()) == Err(Error(StorageFailure, "offline")));
+assert(case optional_many(assigned("short"), Owner, absent_owner()) { Err(_) -> true; _ -> false });
+assert(case optional_many(assigned("long"), Owner, absent_owner()) { Err(_) -> true; _ -> false });
+let events = Events(available = true);
+let offline = Events(available = false);
+assert(related_many(["a", "missing", "a"], events) == Ok([["created"], [], ["created"]]));
+assert(related_many(empty_keys(), offline) == Ok([]));
+assert(related_many(["a"], offline) == Err(Error(StorageFailure, "events unavailable")));
+assert(case related_many(["a"], events) {
+    Err(error) -> error.message == "Expected one relationship result per key";
+    Ok(_) -> false
+});
+let original = Loaded(key = "task", value = "Before", revision = 1);
+assert(original.related(Owner) == Ok(Some("Ada")));
+assert(Loaded(key = "new", value = "Before", revision = 1).related(Owner) == Ok(None));
+assert(original.related(Events(available = true)) == Ok(["task.created", "task.edited"]));
+assert(original.related(Events(available = false)) == Err(Error(StorageFailure, "events unavailable")));
+let saved = original.update("After", Writer(current = 1));
+assert(for_commit(saved) == Ok(saved));
+assert(for_commit[Loaded[String, String]](saved) == Ok(saved));
+let failed_write = Loaded(key = "failed", value = "Before", revision = 1).update("After", Writer(current = 1));
+assert(for_commit(failed_write) == Err(Error(StorageFailure, "private failure")));
+assert(for_commit[String](Ok("saved")) == Ok(Ok("saved")));
+assert(for_commit[String](Err(RevisionConflict)) == Ok(Err(RevisionConflict)));
+assert(for_commit[String](Err(Error(StorageFailure, "decode failed"))) == Err(Error(StorageFailure, "decode failed")));
+assert(saved == Ok(Loaded(key = "task", value = "After", revision = 2)));
+assert(original.value == "Before" and original.revision == 1);
+assert(original.delete(Writer(current = 1)) == Ok(original));
+assert(original.delete(Writer(current = 2)) == Err(RevisionConflict));
+assert(Loaded(key = "task", value = "Before", revision = 0).delete(Writer(current = 0)) == Err(InvalidRevision));
+let last = Loaded(key = "task", value = "Before", revision = 9223372036854775807);
+assert(last.delete(Writer(current = 9223372036854775807)) == Ok(last));
+assert(original.update("Stale", Writer(current = 2)) == Err(RevisionConflict));
+assert(Loaded(key = "missing", value = "Before", revision = 1).update("After", Writer(current = 1)) == Err(MissingRecord));
+assert(Loaded(key = "failed", value = "Before", revision = 1).update("After", Writer(current = 1)) == Err(Error(StorageFailure, "private failure")));
+assert(Loaded(key = "failed", value = "Before", revision = 0).update("After", Writer(current = 1)) == Err(InvalidRevision));
+assert(Loaded(key = "failed", value = "Before", revision = -1).update("After", Writer(current = 1)) == Err(InvalidRevision));
+assert(Loaded(key = "failed", value = "Before", revision = 9223372036854775807).update("After", Writer(current = 1)) == Err(InvalidRevision));
+let slots = [{loaded: true, value: Some(5)}, {loaded: false, value: None}, {loaded: true, value: None}, {loaded: false, value: None}];
+assert(Eager.fill_missing[Int](slots, [Some(7), None]) == Ok([Some(5), Some(7), None, None]));
+assert(case Eager.fill_missing[Int](slots, [None]) { Err(_) -> true; _ -> false });
+assert(case Eager.fill_missing[Int](slots, [None, None, None]) { Err(_) -> true; _ -> false });
+assert(Eager.fill_missing[Int]([], []) == Ok([]));
+println("Immutable loaded records, trait-selected updates, stale revisions, failures, and revision bounds passed").

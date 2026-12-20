@@ -1,0 +1,89 @@
+
+/** Read tagged targets per __OWNER__ key in link order. One query fetches links
+ * and at most one more runs for each populated subject branch. */
+pub (mapper: __MODEL__Mapper) subjects_for___OWNER_FIELD__(keys: List[__OWNER__Key], __SUBJECT_FILTERS__): Result[List[List[__MODEL__Subject]], Error] ->
+    when { Ok(groups) <- mapper.query().include([__SUBJECT_LINKS__]).load_for___OWNER_FIELD__(keys) }
+    else { Err(reason) -> Err(reason) };
+    Ok([[value | row <- group, Some(value) <- [row.subject()]] | group <- groups]).
+
+/** Fetch matching __OWNER__ records in link order for mixed subject keys.
+ * Preserve missing and repeated slots. At most two queries run. */
+pub (mapper: __MODEL__Mapper) __OWNER_FIELD___for_subjects(keys: List[__MODEL__SubjectKey], matching: List[__OWNER__Filter] = []): Result[List[List[__OWNER__Record]], Error] ->
+    when { Ok(groups) <- mapper.for_subjects(keys) } else { Err(reason) -> Err(reason) };
+    let batch = RelationshipBatch[__MODEL__Record](groups);
+    when {
+        Ok(values) <- mapper.load___OWNER_FIELD__(batch.items, matching);
+        Ok(slots) <- regroup[Option[__OWNER__Record]](batch.sizes, values)
+    } else { Err(reason) -> Err(reason) };
+    Ok([[value | Some(value) <- group] | group <- slots]).
+__SUBJECT_WRITES__
+/** Subject keys actually inserted and removed, in join identity order. */
+pub type __MODEL__Changes = {attached: List[__MODEL__SubjectKey], detached: List[__MODEL__SubjectKey]}.
+
+/** Reject a key from outside this mapper's scope before executing SQL. */
+pub type __MODEL__ScopeMismatch.
+
+/** Attach mixed subject keys to each newly stored owner. Duplicate tagged
+ * keys count once. A missing or foreign subject aborts the owner batch. */
+pub attach_subjects(keys: List[__MODEL__SubjectKey]): (Session, __OWNER__Record) -> Result[Unit, Error] ->
+    (storage: Session, owner: __OWNER__Record) -> attach_subject_batch(storage, owner.key, keys).
+
+/** Keep the owner's transaction and query listeners for the set write. */
+attach_subject_batch(storage: Session, owner: __OWNER__Key, keys: List[__MODEL__SubjectKey]): Result[Unit, Error] ->
+    case storage.run[__MODEL__Changes](connect, (connection) ->
+        session_mapper(storage, connection, owner.__OWNER_SCOPE__).attach(owner, keys)) {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Insert missing associations. Repeated subject keys count once. */
+pub (mapper: __MODEL__Mapper) attach(owner: __OWNER__Key, keys: List[__MODEL__SubjectKey]): Result[__MODEL__Changes, Error] ->
+    change_subjects(mapper, owner, keys, AddLinks).
+
+/** Remove listed associations without affecting other owners. */
+pub (mapper: __MODEL__Mapper) detach(owner: __OWNER__Key, keys: List[__MODEL__SubjectKey]): Result[__MODEL__Changes, Error] ->
+    change_subjects(mapper, owner, keys, RemoveLinks).
+
+/** Replace the owner's set in one statement. Empty input clears it. */
+pub (mapper: __MODEL__Mapper) sync(owner: __OWNER__Key, keys: List[__MODEL__SubjectKey]): Result[__MODEL__Changes, Error] ->
+    change_subjects(mapper, owner, keys, ReplaceLinks).
+
+/** Flip each distinct subject once, retaining all unlisted links. */
+pub (mapper: __MODEL__Mapper) toggle(owner: __OWNER__Key, keys: List[__MODEL__SubjectKey]): Result[__MODEL__Changes, Error] ->
+    change_subjects(mapper, owner, keys, ToggleLinks).
+
+/** Deduplicate by the whole tagged key. A failed foreign key rolls back
+ * both sets. Serialize conflicting replacements for the same owner. */
+change_subjects(mapper: __MODEL__Mapper, owner: __OWNER__Key, keys: List[__MODEL__SubjectKey],
+    operation: LinkOperation): Result[__MODEL__Changes, Error] ->
+    let ids = subject_ids(mapper, keys);
+    when { true <- owner.__OWNER_SCOPE__ == mapper.#scope and [id | id <- ids, id.is_null()].is_empty() }
+    else { _ -> Err(Error(__MODEL__ScopeMismatch, "Relationship key belongs to a different scope")) };
+    when { true <- operation == ReplaceLinks or not keys.is_empty() } else { _ -> Ok({attached: [], detached: []}) };
+    let sql = "WITH wanted AS (SELECT DISTINCT __SUBJECT_COLUMNS__ FROM jsonb_array_elements($3::jsonb) AS k(item)), "
+        + "removed AS (DELETE FROM public.__TABLE__ AS s WHERE s.__SCOPE_COLUMN__ = $1 AND s.__OWNER_COLUMN__ = $2 AND $5::boolean "
+        + "AND (EXISTS (SELECT 1 FROM wanted w WHERE __SUBJECT_EQUAL__) <> $6::boolean) RETURNING *), "
+        + "added AS (INSERT INTO public.__TABLE__ (__SCOPE_COLUMN__, __OWNER_COLUMN__, __SUBJECT_NAMES__) "
+        + "SELECT $1, $2, __SUBJECT_NAMES__ FROM wanted w WHERE $4::boolean AND NOT EXISTS "
+        + "(SELECT 1 FROM removed s WHERE __SUBJECT_EQUAL__) ORDER BY __SUBJECT_NAMES__ ON CONFLICT DO NOTHING RETURNING *) "
+        + "SELECT __RETURNING__, true AS __added FROM added UNION ALL SELECT __RETURNING__, false AS __added FROM removed ORDER BY __KEY__ DESC";
+    let params = link_parameters(operation, Json.encode(mapper.#scope), Json.encode(owner.__OWNER_KEY__), Json.encode(ids));
+    when { Ok(rows) <- mapper.#events.rows(mapper.#target, sql, params) } else { Err(reason) -> Err(reason) };
+    subject_changes(rows, [], []).
+
+/** Reconstruct the changed keys from the returned rows without reloading targets. */
+subject_changes(rows: List[Row], added: List[__MODEL__SubjectKey], removed: List[__MODEL__SubjectKey]): Result[__MODEL__Changes, Error] ->
+    when { [row | rest] <- rows } else { _ -> Ok({attached: added, detached: removed}) };
+    when {
+        Ok(link) <- decode(row);
+        Ok(inserted) <- row.bool("__added");
+        Some(key) <- link.value.subject_key()
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(MissingInsert, "Invalid subject link")) };
+    if {
+        inserted -> subject_changes(rest, [key | added], removed);
+        _ -> subject_changes(rest, added, [key | removed])
+    }.
+__SUBJECT_BINDING__/** Derive the exclusive reference from the tagged key and use the stored owner key. */
+new___DEST_FIELD___link(owner: __MODEL__SubjectKey, target: __DEST__Key, attributes: List[Assignment]): __MODEL__Insert ->
+    let draft = __MODEL__ForSubject { #fields: assign(attributes, "__DEST_FIELD__", Json.encode(target.__DEST_KEY__)) };
+    draft.relate_subject(owner).

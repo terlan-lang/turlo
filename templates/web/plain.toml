@@ -1,0 +1,4 @@
+
+[web.assets]
+directory = "assets"
+styles = ["frontend/app.css"]

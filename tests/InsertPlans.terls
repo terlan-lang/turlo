@@ -1,0 +1,28 @@
+#!/usr/bin/env -S terlc run
+/** Check joined aggregate rendering without an application or a database. */
+import turlo.orm.Inserts.{InsertRows, SourceColumn}.
+import std.collections.List.
+import std.core.String.
+import std.data.Json.
+
+struct ProductField { name: String }.
+struct WarehouseField { name: String }.
+
+let products = InsertRows[String, ProductField]((scope: String, fields: List[ProductField], params: List[Json]) ->
+    {sql: "SELECT $1, " + String.join([field.name | field <- fields], ", ") + " FROM products WHERE project = $1",
+        params: [Json.string(scope)]});
+let warehouses = InsertRows[String, WarehouseField]((scope: String, fields: List[WarehouseField], params: List[Json]) ->
+    {sql: "SELECT $1, " + String.join([field.name | field <- fields], ", ") + " FROM warehouses WHERE project = $1 AND label = $2",
+        params: params.concat([Json.string("Main")])});
+
+let product = SourceColumn[ProductField, String](ProductField(name = "warehouse"));
+let warehouse = SourceColumn[WarehouseField, String](WarehouseField(name = "depot"));
+let quantity = SourceColumn[ProductField, Int](ProductField(name = "quantity"));
+let joined = products.join(product, warehouses, warehouse);
+let groups = joined.group_by(joined.right(warehouse));
+let plan = groups.statement("main", [groups.key().descriptor(), groups.count().descriptor(), groups.sum(joined.left(quantity)).descriptor()]);
+assert(plan.sql == "SELECT $1, k, COUNT(*), SUM(v1)::bigint FROM (SELECT $1, v1, v2 FROM "
+    + "(SELECT $1, warehouse, quantity FROM products WHERE project = $1) AS lhs(s, k, v2) INNER JOIN "
+    + "(SELECT $1, depot, depot FROM warehouses WHERE project = $1 AND label = $2) AS rhs(s, k, v1) "
+    + "ON lhs.k = rhs.k) AS grouped(s, k, v1) GROUP BY k");
+assert(Json.encode(plan.params).to_string() == Json.encode(["main", "Main"]).to_string()).

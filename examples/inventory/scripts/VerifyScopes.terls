@@ -1,0 +1,111 @@
+#!/usr/bin/env -S terlc run
+/** Check reusable query functions against the scoped inventory fixture. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{ProductQuery, ProductFilter, ProductDescending, ProductChange, NewProduct}.
+import inventory.Warehouse.{WarehouseQuery, NewWarehouse}.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.Unit.
+import std.core.Option.{Some, None}.
+import std.core.Result.Ok.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** A named predicate can be reused in a selection, a group or a relationship. */
+stored_at(depot: String): ProductFilter ->
+    Product.by_warehouse(depot).or_where(Product.by_backup(Some(depot))).
+
+/** Keep each optional operation on the incoming query. */
+available_at(query: ProductQuery, depot: String, search: String = ""): ProductQuery ->
+    let stocked = query.filter(Product.field_quantity().greater_than(0)).filter(stored_at(depot));
+    if { search == "" -> stocked; _ -> stocked.filter(Product.contains_code(search, insensitive = true)) }.
+
+/** A second function composes an optional order and predicate with the first. */
+catalog(query: ProductQuery, depot: String, search: String, descending: Bool): ProductQuery ->
+    let items = available_at(query, depot, search);
+    if { descending -> items.order_by(ProductDescending); _ -> items }.
+
+/** Apply the same idiom to a second model with a different scope field. */
+matching(query: WarehouseQuery, text: String): WarehouseQuery ->
+    if { text == "" -> query; _ -> query.filter(Warehouse.contains_label(text, insensitive = true)) }.
+
+struct Trace { count: Int }.
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(event.parameter_count == trace.count);
+        assert(not event.sql.contains("gamma") and not event.sql.contains("west"));
+        Unit.
+}.
+
+/** Both arms of the outer alternative must satisfy the inner group. */
+reads(pool: Pool): Bool ->
+    let outer = Product.by_code("a").or_where(Product.by_code("b"));
+    let selection = Product.bind(pool, "gamma").query().filter(outer);
+    let west = catalog(selection, "west", "", true);
+    let north = Warehouse.bind(pool, "alpha").query().filter(Warehouse.by_depot("main"));
+    when {
+        Ok([b, a]) <- west.get();
+        true <- b.key.code == "b" and a.key.code == "a";
+        Ok([only]) <- catalog(selection, "main", "", false).get();
+        true <- only == b;
+        Ok([searched]) <- catalog(selection, "west", "A", true).get();
+        true <- searched == a;
+        Ok([first, second]) <- selection.get();
+        true <- first == a and second == b;
+        Ok(1) <- matching(north, "NORTH").count();
+        Ok(0) <- matching(north, "South").count();
+        Ok(1) <- matching(north, "").count()
+    } else { _ -> false };
+    true.
+
+/** No optional search slot is allocated when the branch is skipped. */
+bindings(pool: Pool): Bool ->
+    let events = QueryEvents();
+    let items = Product.bind(pool, "gamma");
+    let all = items.observing(events.listen(Trace(count = 4))).query();
+    let subset = items.observing(events.listen(Trace(count = 5))).query();
+    when {
+        Ok(4) <- available_at(all, "west").count();
+        Ok(1) <- available_at(subset, "west", "A").count()
+    } else { _ -> false };
+    true.
+
+/** Only one row is eligible. A second row matches just the inner OR,
+ * a third has zero stock and another project reuses the selected code. */
+writes(pool: Pool): Bool ->
+    let scope = "scopes";
+    let other = "scopes-other";
+    let local = Product.bind(pool, scope);
+    let foreign = Product.bind(pool, other);
+    let draft = NewProduct("shared", "west").with_quantity(2);
+    when {
+        Ok(_) <- Warehouse.bind(pool, scope).create(NewWarehouse("west", "West"));
+        Ok(_) <- Warehouse.bind(pool, other).create(NewWarehouse("west", "West"));
+        Ok(_) <- local.create(draft);
+        Ok(excluded) <- local.create(NewProduct("other", "west").with_quantity(3));
+        Ok(empty) <- local.create(NewProduct("empty", "west").with_quantity(0));
+        Ok(outside) <- foreign.create(draft);
+        base <- local.query().filter(Product.by_code("empty").or_where(Product.by_code("shared")));
+        chosen <- available_at(base, "west");
+        Ok(1) <- chosen.update_all(ProductChange().add_quantity(1));
+        Ok(Some(saved)) <- local.find("shared");
+        true <- saved.value.quantity == 3;
+        Ok(1) <- chosen.delete_all();
+        Ok(None) <- local.find("shared");
+        Ok(Some(left)) <- local.find("other");
+        Ok(Some(zero)) <- local.find("empty");
+        Ok(Some(untouched)) <- foreign.find("shared")
+    } else { _ -> false };
+    left == excluded and zero == empty and untouched == outside.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) } else { _ -> false };
+    assert(reads(pool));
+    assert(bindings(pool));
+    assert(writes(pool));
+    true.
+
+assert(run());
+println("Reusable queries, nested groups, optional slots, ordering and scoped mutations passed").

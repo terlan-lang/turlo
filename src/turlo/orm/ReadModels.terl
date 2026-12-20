@@ -1,0 +1,670 @@
+/** Scoped PostgreSQL mappings for relations with custom keys and projections. */
+module turlo.orm.ReadModels.
+
+import std.collections.List.
+import std.core.{Error, Option, Result, String}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, Row, query_one}.
+import turlo.database.PostgresSessions.
+import turlo.orm.Locks.RowLock.
+import turlo.orm.Pagination.InvalidChunkSize.
+import turlo.orm.Queries.Query.
+import turlo.orm.Retrieval.
+import turlo.orm.Timestamps.Timestamp.
+import turlo.orm.Subqueries.{Deferred, Statement, fixed_fragment}.
+
+/** A trusted mapping to one public table. M identifies the read model across its joins. */
+pub struct Relation[M] { #name: String, #model: List[M] }.
+
+/** Quote each physical name independently. The empty identifier fails closed in
+ * PostgreSQL instead of allowing an overlong name to select a truncated table. */
+quoted(name: String): String ->
+    if { name.byte_size() > 63 -> "\"\""; _ -> "\"" + name.replace("\"", "\"\"") + "\"" }.
+
+/** Start a mapped read with a table name supplied by the model author. */
+pub constructor Relation[M] {
+    /** Restrict the source to the public schema. Supply the unqualified name. */
+    (table: String): Relation[M] ->
+        Relation { #name: "public." + quoted(table), #model: List[M]() }
+}.
+
+/** A scalar column belonging to one model. V fixes the comparison and write type. */
+pub struct Column[M, V] { #table: String, #local: String, #cast: String, #model: List[M], #encode: (V) -> Json }.
+
+/** Qualify references in predicates and projections. Write targets use the local name. */
+qualified[M, V](column: Column[M, V]): String -> column.#table + "." + column.#local.
+
+/** Map an integer column for comparisons and ordering. */
+pub (table: Relation[M]) integer(name: String): Column[M, Int] ->
+    Column { #table: table.#name, #local: quoted(name), #model: List[M](), #cast: "bigint", #encode: (value: Int) -> Json.int(value) }.
+
+/** Map a text column for comparisons and ordering. */
+pub (table: Relation[M]) text(name: String): Column[M, String] ->
+    Column { #table: table.#name, #local: quoted(name), #model: List[M](), #cast: "text", #encode: (value: String) -> Json.encode(value) }.
+
+/** Map a PostgreSQL timestamp with time zone. */
+pub (table: Relation[M]) timestamp(name: String): Column[M, Timestamp] ->
+    Column { #table: table.#name, #local: quoted(name), #model: List[M](), #cast: "timestamptz", #encode: (value: Timestamp) -> Json.string(value.text()) }.
+
+/** Map a Boolean flag for filters and assignments. */
+pub (table: Relation[M]) boolean(name: String): Column[M, Bool] ->
+    Column { #table: table.#name, #local: quoted(name), #model: List[M](), #cast: "boolean", #encode: (value: Bool) -> Json.bool(value) }.
+
+/** A UUID represented as text at the driver boundary. PostgreSQL validates its spelling. */
+pub struct Uuid { text: String }.
+
+/** Map a UUID column. Supply Uuid values for comparisons and assignments. */
+pub (table: Relation[M]) uuid(name: String): Column[M, Uuid] ->
+    Column { #table: table.#name, #local: quoted(name), #model: List[M](), #cast: "uuid",
+        #encode: (value: Uuid) -> Json.string(value.text) }.
+
+/** A sort key retains its model so a single ordering can mix column types. */
+pub struct SortKey[M] { #sql: String, #model: List[M] }.
+
+/** Order smaller values first using PostgreSQL's default NULL placement. */
+pub (column: Column[M, V]) ascending(): SortKey[M] ->
+    SortKey { #sql: qualified(column), #model: List[M]() }.
+
+/** Order larger values first using PostgreSQL's default NULL placement. */
+pub (column: Column[M, V]) descending(): SortKey[M] ->
+    SortKey { #sql: qualified(column) + " DESC", #model: List[M]() }.
+
+/** A bound or correlated condition restricted to the originating read model. */
+pub struct Predicate[M] { #plan: Deferred, #model: List[M] }.
+
+/** Share one encoding for predicates, assignments and projection fallbacks. */
+binding[M, V](column: Column[M, V], prefix: String, value: V): Deferred ->
+    let encode = column.#encode;
+    let suffix = if { column.#cast == "uuid" -> "::text::uuid"; _ -> "" };
+    parameter(encode(value), prefix, suffix).
+
+/** Defer slot assignment until the complete query is known. */
+bound[M, V](column: Column[M, V], operator: String, value: V): Predicate[M] ->
+    Predicate { #model: List[M](), #plan: binding(column, qualified(column) + operator, value) }.
+
+/** Compare the field with a bound value. */
+pub (column: Column[M, V]) equal_to(value: V): Predicate[M] -> bound(column, " = ", value).
+
+/** Exclude the bound value. A SQL NULL does not match. */
+pub (column: Column[M, V]) not_equal_to(value: V): Predicate[M] -> bound(column, " <> ", value).
+
+/** Exclude a bound set of text values with one parameter. An empty set excludes nothing. */
+pub (column: Column[M, String]) outside(values: List[String]): Predicate[M] ->
+    let names = Json.encode(values).to_string();
+    Predicate { #model: List[M](), #plan: parameter(Json.string(names),
+        qualified(column) + " NOT IN (SELECT jsonb_array_elements_text(", "::text::jsonb))") }.
+
+/** Match integers strictly beyond the supplied cursor or threshold. */
+pub (column: Column[M, Int]) greater_than(value: Int): Predicate[M] -> bound(column, " > ", value).
+
+/** Match integers strictly below the bound, excluding NULL. */
+pub (column: Column[M, Int]) less_than(value: Int): Predicate[M] -> bound(column, " < ", value).
+
+/** Match integers up to and including the supplied upper bound, excluding NULL. */
+pub (column: Column[M, Int]) at_most(value: Int): Predicate[M] -> bound(column, " <= ", value).
+
+/** Match SQL NULL without binding a sentinel. */
+pub (column: Column[M, V]) is_null(): Predicate[M] ->
+    Predicate { #model: List[M](), #plan: fixed_fragment(qualified(column) + " IS NULL") }.
+
+/** Match any non-NULL value. */
+pub (column: Column[M, V]) is_not_null(): Predicate[M] ->
+    Predicate { #model: List[M](), #plan: fixed_fragment(qualified(column) + " IS NOT NULL") }.
+
+/** Match timestamps at or before the start of this transaction. */
+pub (column: Column[M, Timestamp]) available(): Predicate[M] ->
+    Predicate { #model: List[M](), #plan: fixed_fragment(qualified(column) + " <= CURRENT_TIMESTAMP") }.
+
+/** Match deadlines reached when PostgreSQL received this statement, before any lock wait. */
+pub (column: Column[M, Timestamp]) due_at_statement_start(): Predicate[M] ->
+    Predicate { #model: List[M](), #plan: fixed_fragment(qualified(column) + " <= statement_timestamp()") }.
+
+/** Include a timestamp once the database wall clock reaches it, even in a long transaction. */
+pub (column: Column[M, Timestamp]) ready_now(): Predicate[M] ->
+    Predicate { #model: List[M](), #plan: fixed_fragment(qualified(column) + " <= clock_timestamp()") }.
+
+/** Require a deadline strictly after the database wall clock. NULL never qualifies. */
+pub (column: Column[M, Timestamp]) unexpired(): Predicate[M] ->
+    Predicate { #model: List[M](), #plan: fixed_fragment(qualified(column) + " > clock_timestamp()") }.
+
+/** Match two columns of the same model and scalar type. */
+pub (column: Column[M, V]) same_as(other: Column[M, V]): Predicate[M] ->
+    Predicate { #model: List[M](), #plan: fixed_fragment(qualified(column) + " = " + qualified(other)) }.
+
+/** Use the database clock for both deadlines and returned observations. */
+clock_ms(): String -> "floor(extract(epoch FROM clock_timestamp())*1000)::bigint".
+
+/** Match a Unix millisecond deadline that has passed on the database server. */
+pub (column: Column[M, Int]) due(): Predicate[M] ->
+    Predicate { #model: List[M](), #plan: fixed_fragment(qualified(column) + " <= " + clock_ms()) }.
+
+/** Render a conjunction after the parent query's bindings. */
+conditions[M](filters: List[Predicate[M]], plan: Statement, separator: String): Statement ->
+    case filters {
+        [] -> plan;
+        [head | tail] ->
+            let term = head.#plan.statement(plan.params);
+            conditions[M](tail, {sql: plan.sql + separator + term.sql, params: term.params}, " AND ")
+    }.
+
+/** Group alternatives so neither branch can widen the enclosing scope. */
+pub (left: Predicate[M]) or_where(right: Predicate[M]): Predicate[M] ->
+    Predicate { #model: List[M](), #plan: Deferred((params: List[Json]) ->
+        let a = left.#plan.statement(params);
+        let b = right.#plan.statement(a.params);
+        {sql: "(" + a.sql + " OR " + b.sql + ")", params: b.params}) }.
+
+/** Render a correlated existence test after outer bindings. */
+existence[M](table: Relation[M], operator: String, first: Predicate[M], rest: List[Predicate[M]]): Predicate[M] ->
+    let start = operator + " (SELECT 1 FROM " + table.#name;
+    Predicate { #model: List[M](), #plan: Deferred((params: List[Json]) ->
+        let inner = conditions[M]([first | rest], {sql: start, params: params}, " WHERE ");
+        {sql: inner.sql + ")", params: inner.params}) }.
+
+/** Require a correlated match without joining or locking the related rows. */
+pub (table: Relation[M]) has(first: Predicate[M], rest: List[Predicate[M]]): Predicate[M] ->
+    existence(table, "EXISTS", first, rest).
+
+/** Exclude rows with a correlated match in this table. The first predicate is required. */
+pub (table: Relation[M]) without(first: Predicate[M], rest: List[Predicate[M]]): Predicate[M] ->
+    existence(table, "NOT EXISTS", first, rest).
+
+/** A read source and its mandatory scope. Filtering can only narrow that scope. */
+pub struct Source[M] { #from: String, #scope: Predicate[M], #joined: Bool }.
+
+/** Start a single-table selection with a mandatory scope. */
+pub (table: Relation[M]) scoped(scope: Predicate[M]): Query[Source[M], Predicate[M], List[SortKey[M]]] ->
+    let source = Source { #from: table.#name, #scope: scope, #joined: false };
+    Query(scope = source, predicates = List[Predicate[M]](), order = List[SortKey[M]]()).
+
+/** Join on equal typed keys and require a scope predicate before exposing the query. */
+pub (table: Relation[M]) join_scoped[V](other: Relation[M], left: Column[M, V], right: Column[M, V], scope: Predicate[M]): Query[Source[M], Predicate[M], List[SortKey[M]]] ->
+    let source = Source { #from: table.#name + " JOIN " + other.#name + " ON " + qualified(left) + " = " + qualified(right), #scope: scope, #joined: true };
+    Query(scope = source, predicates = List[Predicate[M]](), order = List[SortKey[M]]()).
+
+/** A model-owned list of result fields. The decoder reads their original names. */
+pub struct Fields[M] { #columns: List[Deferred], #model: List[M] }.
+
+/** Select mapped fields with their original column names. */
+pub (table: Relation[M]) fields(names: List[String]): Fields[M] ->
+    Fields { #columns: [fixed_fragment(table.#name + "." + quoted(name)) | name <- names], #model: List[M]() }.
+
+/** Combine disjoint fields from the two joined relations in projection order. */
+pub (fields: Fields[M]) and_select(other: Fields[M]): Fields[M] ->
+    Fields { #columns: fields.#columns.concat(other.#columns), #model: List[M]() }.
+
+/** Read the first non-NULL of two compatible mapped fields under one alias. */
+pub (fields: Fields[M]) with_fallback[V](name: String, preferred: Column[M, V], fallback: Column[M, V]): Fields[M] ->
+    let value = "coalesce(" + qualified(preferred) + ", " + qualified(fallback) + ") AS " + quoted(name);
+    Fields { #columns: fields.#columns.concat([fixed_fragment(value)]), #model: List[M]() }.
+
+/** Project a mapped value in PostgreSQL's text representation. */
+pub (fields: Fields[M]) with_text[V](name: String, column: Column[M, V]): Fields[M] ->
+    let value = qualified(column) + "::text AS " + quoted(name);
+    Fields { #columns: fields.#columns.concat([fixed_fragment(value)]), #model: List[M]() }.
+
+/** Parse a stored text integer on the server. Invalid text and bigint overflow fail the statement. */
+pub (fields: Fields[M]) with_integer(name: String, column: Column[M, String]): Fields[M] ->
+    let value = qualified(column) + "::bigint AS " + quoted(name);
+    Fields { #columns: fields.#columns.concat([fixed_fragment(value)]), #model: List[M]() }.
+
+/** Project whole seconds until a finite deadline, rounded up and clamped at zero.
+ * The database reads its wall clock after any wait for the updated row. */
+pub (fields: Fields[M]) with_remaining_seconds(name: String, deadline: Column[M, Timestamp]): Fields[M] ->
+    let value = "greatest(0, ceil(extract(epoch FROM " + qualified(deadline)
+        + " - clock_timestamp())))::bigint AS " + quoted(name);
+    Fields { #columns: fields.#columns.concat([fixed_fragment(value)]), #model: List[M]() }.
+
+/** Include the database clock as a bigint column named now_ms. */
+pub (fields: Fields[M]) with_clock(): Fields[M] ->
+    Fields { #columns: fields.#columns.concat([fixed_fragment(clock_ms() + " AS now_ms")]), #model: List[M]() }.
+
+/** Project a predicate as a Boolean without removing nonmatching records.
+ * SQL UNKNOWN maps to false. The alias is a single quoted identifier. */
+pub (fields: Fields[M]) with_flag(name: String, predicate: Predicate[M]): Fields[M] ->
+    let alias = quoted(name);
+    let flag = Deferred((params: List[Json]) ->
+        let term = predicate.#plan.statement(params);
+        surround(term, "(", ") IS TRUE AS " + alias));
+    Fields { #columns: fields.#columns.concat([flag]), #model: List[M]() }.
+
+/** Count all matching rows from another scoped selection. Its ordering has no
+ * effect on the count. Correlate with same_as to compute a count per parent. */
+pub (fields: Fields[M]) with_count(name: String, matching: Query[Source[M], Predicate[M], List[SortKey[M]]]): Fields[M] ->
+    let alias = quoted(name);
+    let count = Deferred((params: List[Json]) ->
+        let start = {sql: "(SELECT count(*) FROM " + matching.scope.#from, params: params};
+        let plan = conditions[M]([matching.scope.#scope | matching.predicates], start, " WHERE ");
+        surround(plan, "", ") AS " + alias));
+    Fields { #columns: fields.#columns.concat([count]), #model: List[M]() }.
+
+/** Project one column from the first matching row in the same statement.
+ * Bind the fallback for a missing row or SQL NULL. Use same_as for correlation
+ * and end the ordering with a unique key when multiple rows can match. */
+pub (fields: Fields[M]) with_first_or[V](name: String, matching: Query[Source[M], Predicate[M], List[SortKey[M]]],
+    column: Column[M, V], fallback: V): Fields[M] ->
+    let alias = quoted(name);
+    let value = qualified(column);
+    let otherwise = binding(column, "", fallback);
+    let first = Deferred((params: List[Json]) ->
+        let nested = selection[M](matching, {sql: "coalesce((SELECT " + value, params: params});
+        let bound_value = otherwise.statement(nested.params);
+        surround(bound_value, nested.sql + " LIMIT 1), ", ") AS " + alias));
+    Fields { #columns: fields.#columns.concat([first]), #model: List[M]() }.
+
+/** Bind projection parameters in field order before the scope and filters. */
+columns(items: List[Deferred], plan: Statement, separator: String): Statement ->
+    case items {
+        [] -> plan;
+        [head | tail] ->
+            let term = head.statement(plan.params);
+            columns(tail, {sql: plan.sql + separator + term.sql, params: term.params}, ", ")
+    }.
+
+/** Render the scoped selection with its bindings, without executing it or
+ * adding a limit. Use as the first query in a larger trusted statement.
+ * Append new bindings after the returned parameters. */
+pub (fields: Fields[M]) statement(query: Query[Source[M], Predicate[M], List[SortKey[M]]]): Statement ->
+    selection[M](query, columns(fields.#columns, {sql: "SELECT ", params: []}, "")).
+
+/** Preserve projection bindings when a scoped selection is nested in another query. */
+selection[M](query: Query[Source[M], Predicate[M], List[SortKey[M]]], selected: Statement): Statement ->
+    let start = {sql: selected.sql + " FROM " + query.scope.#from, params: selected.params};
+    let plan = conditions[M]([query.scope.#scope | query.predicates], start, " WHERE ");
+    let order = if { query.order.is_empty() -> ""; _ -> " ORDER BY " + String.join([field.#sql | field <- query.order], ", ") };
+    {sql: plan.sql + order, params: plan.params}.
+
+/** Read one matching record using the supplied pool and the active request deadline.
+ * For non-unique matches supply sort keys ending in a unique key. */
+pub (fields: Fields[M]) first[T](pool: Pool, query: Query[Source[M], Predicate[M], List[SortKey[M]]], decode: (Row) -> Result[T, Error]): Result[Option[T], Error] ->
+    let plan = fields.statement(query);
+    Retrieval.first[T](PostgresSessions.query(pool, plan.sql + " LIMIT 1", plan.params), decode).
+
+/** Read the first match on the caller's connection, including uncommitted changes. */
+pub (fields: Fields[M]) first_in[T](connection: Connection, query: Query[Source[M], Predicate[M], List[SortKey[M]]], decode: (Row) -> Result[T, Error]): Result[Option[T], Error] ->
+    let plan = fields.statement(query);
+    Retrieval.first[T](PostgresSessions.rows(connection, plan.sql + " LIMIT 1", plan.params), decode).
+
+/** Read at most limit rows as JSON objects with the projected column names.
+ * The database encodes timestamps, nested documents and SQL NULL. Supply a
+ * stable order for reproducible exports. Reject a nonpositive limit before I/O. */
+pub (fields: Fields[M]) json_rows(pool: Pool, query: Query[Source[M], Predicate[M], List[SortKey[M]]],
+    limit: Int): Result[List[Json], Error] ->
+    when { true <- limit > 0 } else { _ -> Err(Error(InvalidChunkSize, "Expected a positive export limit")) };
+    let plan = fields.statement(query);
+    let bounded = parameter(Json.int(limit), " LIMIT ", "::bigint").statement(plan.params);
+    let sql = "SELECT row_to_json(entry) AS document FROM (" + plan.sql + bounded.sql + ") AS entry";
+    when { Ok(rows) <- PostgresSessions.query(pool, sql, bounded.params) } else { Err(reason) -> Err(reason) };
+    Retrieval.collect[Json](rows, (row: Row) -> row.json("document")).
+
+/** Lock at most one matching row per joined table until the caller ends its
+ * transaction. SkipLocked returns None when no unlocked row qualifies. */
+pub (fields: Fields[M]) first_locked[T](lock: RowLock, query: Query[Source[M], Predicate[M], List[SortKey[M]]], decode: (Row) -> Result[T, Error]): Result[Option[T], Error] ->
+    when { Ok(matches) <- lock.read_locked[T](fields.statement(query), 1, decode) }
+    else { Err(reason) -> Err(reason) };
+    case matches { [item | _] -> Ok(Some(item)); [] -> Ok(None) }.
+
+/** An empty edit, repeated column, wrong table or unsupported write shape. */
+pub type InvalidRelationWrite.
+/** Propagate uniqueness violations to the transaction owner. */
+pub type RejectDuplicate.
+/** Keep the existing record and return a zero count on conflict. */
+pub type SkipDuplicate.
+/** Decide how a single mapped insert handles PostgreSQL conflicts. */
+pub type DuplicatePolicy = RejectDuplicate | SkipDuplicate.
+
+/** A typed column assignment. Expressions referencing the old row require an update. */
+pub struct Edit[M] { #table: String, #name: String, #value: Deferred, #cast: String, #requires_row: Bool, #model: List[M] }.
+
+/** Assign slots in statement order. Only the ORM supplies SQL fragments. */
+parameter(value: Json, prefix: String = "", suffix: String = ""): Deferred ->
+    Deferred((params: List[Json]) ->
+        {sql: prefix + "$" + (params.length() + 1).to_string() + suffix, params: params.concat([value])}).
+
+/** Bind an expression to its physical column. */
+edit_for[M, V](column: Column[M, V], value: Deferred, requires_row: Bool = false): Edit[M] ->
+    Edit { #table: column.#table, #name: column.#local, #value: value, #cast: column.#cast, #requires_row: requires_row, #model: List[M]() }.
+
+/** Assign one bound value on insert or update. */
+pub (column: Column[M, V]) set(value: V): Edit[M] ->
+    edit_for(column, binding(column, "", value)).
+
+/** Assign the existing value. A conflict update still locks the row and runs update triggers. */
+pub (column: Column[M, V]) retain(): Edit[M] ->
+    edit_for(column, fixed_fragment(qualified(column)), true).
+
+/** Generate a fresh PostgreSQL UUID for a column exposed to Terlan as text. */
+pub (column: Column[M, Uuid]) random_uuid(): Edit[M] ->
+    edit_for(column, fixed_fragment("gen_random_uuid()")).
+
+/** Add a bound integer to a decimal integer stored as text. PostgreSQL checks bigint overflow. */
+pub (column: Column[M, String]) increment_text_by(amount: Int): Edit[M] ->
+    edit_for(column, parameter(Json.int(amount), "(" + qualified(column) + "::bigint + ", "::bigint)::text"), true).
+
+/** Add a signed amount to the stored integer in one update. */
+pub (column: Column[M, Int]) increment_by(amount: Int): Edit[M] ->
+    edit_for(column, parameter(Json.int(amount), qualified(column) + " + ", "::bigint"), true).
+
+/** Set an integer deadline relative to the database wall clock in milliseconds. */
+pub (column: Column[M, Int]) set_after_ms(delay: Int): Edit[M] ->
+    edit_for(column, parameter(Json.int(delay), clock_ms() + " + ", "::bigint")).
+
+/** Offset a timestamp from the database wall clock at insert or update time. */
+pub (column: Column[M, Timestamp]) schedule_after_ms(delay: Int): Edit[M] ->
+    edit_for(column, parameter(Json.int(delay), "clock_timestamp() + ", "::bigint * interval '1 millisecond'")).
+
+/** Offset a timestamp by whole seconds on the database clock without rescaling the input. */
+pub (column: Column[M, Timestamp]) schedule_after_seconds(delay: Int): Edit[M] ->
+    edit_for(column, parameter(Json.int(delay), "clock_timestamp() + ", "::bigint * interval '1 second'")).
+
+/** Anchor a deadline to the start of this statement. Both upsert branches use the same instant. */
+pub (column: Column[M, Timestamp]) after_statement_seconds(delay: Int): Edit[M] ->
+    edit_for(column, parameter(Json.int(delay), "statement_timestamp() + ", "::bigint * interval '1 second'")).
+
+/** Set a non-NULL timestamp later than any finite deadline. */
+pub (column: Column[M, Timestamp]) never_expires(): Edit[M] ->
+    edit_for(column, fixed_fragment("'infinity'::timestamptz")).
+
+/** Write SQL NULL. PostgreSQL enforces NOT NULL constraints. */
+pub (column: Column[M, V]) clear(): Edit[M] ->
+    edit_for(column, fixed_fragment("NULL")).
+
+/** Bind a present value or write SQL NULL for None. */
+pub (column: Column[M, V]) set_optional(value: Option[V]): Edit[M] ->
+    case value { Some(item) -> column.set(item); None -> column.clear() }.
+
+/** Serialize a JSON document into one bound jsonb value, including JSON null. */
+pub (table: Relation[M]) document(name: String, value: Json): Edit[M] ->
+    Edit { #table: table.#name, #name: quoted(name), #value: parameter(Json.string(value.to_string()), "", "::text::jsonb"),
+        #cast: "jsonb", #requires_row: false, #model: List[M]() }.
+
+/** A destination column can only be assigned once per statement. */
+distinct_names(names: List[String]): Bool ->
+    case names {
+        [] -> true;
+        [head | rest] -> [item | item <- rest, item == head].is_empty() and distinct_names(rest)
+    }.
+
+/** Reject mixed relations even when a join gives both tables the same model type. */
+valid_edits[M](table: String, edits: List[Edit[M]]): Bool ->
+    [edit | edit <- edits, edit.#table != table].is_empty() and distinct_names([edit.#name | edit <- edits]).
+
+/** Build a single-row insert with named columns. Omitted fields use database
+ * defaults. Reject empty, repeated, foreign and update-only assignments. */
+pub (table: Relation[M]) insert_statement(edits: List[Edit[M]], conflict: DuplicatePolicy = RejectDuplicate): Result[Statement, Error] ->
+    insert_plan[M](table, edits, conflict, []).
+
+/** Start binding inserted values after any preceding common table expression. */
+insert_plan[M](table: Relation[M], edits: List[Edit[M]], conflict: DuplicatePolicy, params: List[Json]): Result[Statement, Error] ->
+    when {
+        false <- edits.is_empty();
+        true <- valid_edits[M](table.#name, edits);
+        [] <- [edit | edit <- edits, edit.#requires_row]
+    } else { _ -> Err(Error(InvalidRelationWrite, "Expected distinct insert assignments on one table")) };
+    let names = String.join([edit.#name | edit <- edits], ", ");
+    let start = {sql: "INSERT INTO " + table.#name + " (" + names + ") VALUES (", params: params};
+    let values = columns([edit.#value | edit <- edits], start, "");
+    let suffix = case conflict { SkipDuplicate -> " ON CONFLICT DO NOTHING"; RejectDuplicate -> "" };
+    Ok({sql: values.sql + ")" + suffix, params: values.params}).
+
+/** Insert one row and return this integer column. None means a skipped conflict
+ * or a trigger suppressed the row. The supplied target owns the transaction. */
+pub (column: Column[M, Int]) insert_returning(target: Pool | Connection, edits: List[Edit[M]],
+    conflict: DuplicatePolicy = RejectDuplicate): Result[Option[Int], Error] ->
+    let table = Relation { #name: column.#table, #model: List[M]() };
+    when {
+        Ok(plan) <- table.insert_statement(edits, conflict);
+        Ok(found) <- query_one(target, plan.sql + " RETURNING " + column.#local + " AS inserted_id", plan.params);
+        Some(row) <- found;
+        Ok(id) <- row.int("inserted_id")
+    } else { Err(reason) -> Err(reason); None -> Ok(None) };
+    Ok(Some(id)).
+
+/** Insert one row on a borrowed transaction. Return the affected row count. */
+pub (table: Relation[M]) insert_in(connection: Connection, edits: List[Edit[M]], conflict: DuplicatePolicy = RejectDuplicate): Result[Int, Error] ->
+    when { Ok(plan) <- table.insert_statement(edits, conflict) } else { Err(reason) -> Err(reason) };
+    PostgresSessions.change(connection, plan.sql, plan.params).
+
+/** Append one row per selected record on the same table in one statement.
+ * Use retain() to copy a column and set() for a replacement value. Omitted
+ * columns use database defaults. An empty selection inserts zero rows. */
+pub (table: Relation[M]) copy_in(connection: Connection, source: Query[Source[M], Predicate[M], List[SortKey[M]]],
+    edits: List[Edit[M]]): Result[Int, Error] ->
+    when {
+        true <- source.scope.#from == table.#name and not source.scope.#joined;
+        false <- edits.is_empty();
+        true <- valid_edits[M](table.#name, edits)
+    } else { _ -> Err(Error(InvalidRelationWrite, "Expected one source table and distinct copy columns")) };
+    let names = String.join([edit.#name | edit <- edits], ", ");
+    let start = {sql: "INSERT INTO " + table.#name + " (" + names + ") SELECT ", params: List[Json]()};
+    let plan = selection[M](source, columns([edit.#value | edit <- edits], start, ""));
+    PostgresSessions.change(connection, plan.sql, plan.params).
+
+/** Insert one row and prune a disjoint set of existing rows in one statement.
+ * Both operations share a snapshot. A failed insert undoes the pruning.
+ * The selection must target this table without joins or ordering. Returns the insert count. */
+pub (table: Relation[M]) insert_pruning_in(connection: Connection, edits: List[Edit[M]],
+    obsolete: Query[Source[M], Predicate[M], List[SortKey[M]]]): Result[Int, Error] ->
+    when {
+        true <- obsolete.scope.#from == table.#name;
+        Ok(removal) <- obsolete.delete_statement();
+        Ok(insert) <- insert_plan[M](table, edits, RejectDuplicate, removal.params)
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(InvalidRelationWrite, "Pruning requires the insert table")) };
+    PostgresSessions.change(connection, "WITH pruned AS (" + removal.sql + ") " + insert.sql, insert.params).
+
+/** Keep a fragment's bindings when adding a column name or a projection alias. */
+surround(term: Statement, prefix: String, suffix: String): Statement ->
+    {sql: prefix + term.sql + suffix, params: term.params}.
+
+/** Render one assignment before binding the selection's predicates. */
+assignment[M](edit: Edit[M]): Deferred ->
+    let prefix = edit.#name + " = ";
+    let value = edit.#value;
+    Deferred((params: List[Json]) -> surround(value.statement(params), prefix, "")).
+
+/** A single-row upsert whose conflict target comes from the key assignments.
+ * The key participates in the insert and cannot be changed by either update branch. */
+pub struct Upsert[M] {
+    #table: Relation[M], #keys: List[Edit[M]], #initial: List[Edit[M]], #changes: List[Edit[M]],
+    #guard: Option[Predicate[M]], #otherwise: List[Edit[M]]
+}.
+
+/** Describe a conflict on one or more mapped columns without writing a row. */
+pub constructor Upsert[M] {
+    /** Supply key values, additional insert values and the edits for an existing row.
+     * The database must have a matching unique constraint or index. */
+    (table: Relation[M], keys: List[Edit[M]], initial: List[Edit[M]], changes: List[Edit[M]]): Upsert[M] ->
+        Upsert { #table: table, #keys: keys, #initial: initial, #changes: changes, #guard: None, #otherwise: [] }
+}.
+
+/** Evaluate a predicate against the locked conflicting row. Without an alternative,
+ * a false or NULL result skips the update. Otherwise assign the same columns in
+ * the same order using the alternate edits. Inserts are unaffected. */
+pub (write: Upsert[M]) when_matched(guard: Predicate[M], otherwise: List[Edit[M]] = []): Upsert[M] ->
+    Upsert { #table: write.#table, #keys: write.#keys, #initial: write.#initial, #changes: write.#changes,
+        #guard: Some(guard), #otherwise: otherwise }.
+
+/** Bind the two arms in column order. The shared decision uses one database clock reading. */
+branches[M](left: List[Edit[M]], right: List[Edit[M]], plan: Statement, separator: String): Statement ->
+    when { [a | remaining] <- left; [b | fallback] <- right } else { _ -> plan };
+    let yes = a.#value.statement(plan.params);
+    let no = b.#value.statement(yes.params);
+    let sql = plan.sql + separator + "CASE WHEN choice.matched THEN (" + yes.sql + ")::" + a.#cast
+        + " ELSE (" + no.sql + ")::" + b.#cast + " END";
+    branches[M](remaining, fallback, {sql: sql, params: no.params}, ", ").
+
+/** Validate the physical table and assignment sets, then render the parameterized statement.
+ * Empty keys, repeated targets and incompatible alternatives return InvalidRelationWrite. */
+pub (write: Upsert[M]) statement(): Result[Statement, Error] ->
+    let table = write.#table;
+    let keys = write.#keys;
+    let edits = write.#changes;
+    let fallback = write.#otherwise;
+    when {
+        false <- keys.is_empty() or edits.is_empty();
+        true <- valid_edits[M](table.#name, keys.concat(edits));
+        Ok(insert) <- table.insert_statement(keys.concat(write.#initial))
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(InvalidRelationWrite, "Expected distinct conflict keys and changes")) };
+    let target = String.join([item.#name | item <- keys], ", ");
+    let start = {sql: insert.sql + " ON CONFLICT (" + target + ") DO UPDATE SET ", params: insert.params};
+    when { false <- fallback.is_empty() } else { _ ->
+        let changed = columns([assignment(edit) | edit <- edits], start, "");
+        case write.#guard {
+            None -> Ok(changed);
+            Some(test) -> Ok(conditions[M]([test], changed, " WHERE "))
+        }
+    };
+    let names = [item.#name | item <- edits];
+    when {
+        Some(test) <- write.#guard;
+        true <- valid_edits[M](table.#name, fallback);
+        true <- names == [item.#name | item <- fallback];
+        true <- [item.#cast | item <- edits] == [item.#cast | item <- fallback]
+    } else { _ -> Err(Error(InvalidRelationWrite, "Expected the same ordered columns in both conflict branches")) };
+    let paired = branches[M](edits, fallback, {sql: start.sql + "(" + String.join(names, ", ") + ") = (SELECT ", params: start.params}, "");
+    let flag = test.#plan.statement(paired.params);
+    Ok({sql: paired.sql + " FROM (SELECT " + flag.sql + " AS matched) AS choice)", params: flag.params}).
+
+/** Run one atomic insert or update with the current request deadline. A skipped row counts as zero. */
+pub (write: Upsert[M]) execute(pool: Pool): Result[Int, Error] ->
+    when { Ok(plan) <- write.statement() } else { Err(reason) -> Err(reason) };
+    PostgresSessions.execute(pool, plan.sql, plan.params).
+
+/** Append a nonempty projection after all write and predicate bindings. */
+projected[M](write: Upsert[M], fields: Fields[M]): Result[Statement, Error] ->
+    when { false <- fields.#columns.is_empty(); Ok(plan) <- write.statement() }
+    else { Err(reason) -> Err(reason); _ -> Err(Error(InvalidRelationWrite, "Expected upsert result fields")) };
+    Ok(columns(fields.#columns, {sql: plan.sql + " RETURNING ", params: plan.params}, "")).
+
+/** Decode the optional row and preserve both query and decoder errors. */
+returned[T](result: Result[Option[Row], Error], decode: (Row) -> Result[T, Error]): Result[Option[T], Error] ->
+    when { Ok(Some(row)) <- result; Ok(item) <- decode(row) }
+    else { Err(reason) -> Err(reason); _ -> Ok(None) };
+    Ok(Some(item)).
+
+/** Return the stored row from the same statement. None means a suppressed insert or update. */
+pub (write: Upsert[M]) returning[T](pool: Pool, fields: Fields[M], decode: (Row) -> Result[T, Error]): Result[Option[T], Error] ->
+    when { Ok(plan) <- projected(write, fields) } else { Err(reason) -> Err(reason) };
+    returned[T](PostgresSessions.query_one(pool, plan.sql, plan.params), decode).
+
+/** Return the new row inside a borrowed transaction. The caller retains the row lock until completion. */
+pub (write: Upsert[M]) returning_in[T](connection: Connection, fields: Fields[M], decode: (Row) -> Result[T, Error]): Result[Option[T], Error] ->
+    when { Ok(plan) <- projected(write, fields) } else { Err(reason) -> Err(reason) };
+    returned[T](PostgresSessions.one(connection, plan.sql, plan.params), decode).
+
+/** Scoped writes on a single relation. M identifies its assignments and result fields. */
+pub trait ScopedUpdates[Selection, M] {
+    /** Prepare a deletion restricted to the mandatory scope and all filters. */
+    (query: Selection) delete_statement(): Result[Statement, Error].
+    /** Delete matching rows inside a transaction and return the affected count. */
+    (query: Selection) delete_in(connection: Connection): Result[Int, Error].
+    /** Delete up to limit unlocked matches in query order on a borrowed transaction. */
+    (query: Selection) delete_batch_in(connection: Connection, limit: Int): Result[Int, Error].
+    /** Prepare a parameterized update without executing it. */
+    (query: Selection) update_statement(edits: List[Edit[M]]): Result[Statement, Error].
+    /** Run a standalone update on the supplied pool. */
+    (query: Selection) update(pool: Pool, edits: List[Edit[M]]): Result[Int, Error].
+    /** Apply all assignments and return the number of matching rows. */
+    (query: Selection) update_in(connection: Connection, edits: List[Edit[M]]): Result[Int, Error].
+    /** Return a projection of every changed row on the supplied transaction. */
+    (query: Selection) update_returning_in(connection: Connection, fields: Fields[M], edits: List[Edit[M]],
+        decode: (Row) -> Result[M, Error]): Result[List[M], Error].
+}.
+
+/** Reuse the read selection's mandatory scope and predicates for writes. */
+pub impl ScopedUpdates[M] for Query[Source[M], Predicate[M], List[SortKey[M]]] {
+    /** Reject joins and ordering before rendering the scoped deletion. */
+    (query: Query[Source[M], Predicate[M], List[SortKey[M]]]) delete_statement(): Result[Statement, Error] ->
+        when { true <- query.order.is_empty() and not query.scope.#joined }
+        else { _ -> Err(Error(InvalidRelationWrite, "Expected a single unordered table")) };
+        let start = {sql: "DELETE FROM " + query.scope.#from, params: List[Json]()};
+        Ok(conditions[M]([query.scope.#scope | query.predicates], start, " WHERE ")).
+
+    /** Apply the current request deadline and keep the caller's transaction. */
+    (query: Query[Source[M], Predicate[M], List[SortKey[M]]]) delete_in(connection: Connection): Result[Int, Error] ->
+        when { Ok(plan) <- query.delete_statement() } else { Err(reason) -> Err(reason) };
+        PostgresSessions.change(connection, plan.sql, plan.params).
+
+    /** Limit a locked selection to one mapped table. Both physical identifiers are
+     * local to this statement so equal tuple offsets across partitions stay distinct. */
+    (query: Query[Source[M], Predicate[M], List[SortKey[M]]]) delete_batch_in(connection: Connection, limit: Int): Result[Int, Error] ->
+        when { true <- limit > 0 and not query.scope.#joined and not query.order.is_empty() }
+        else { _ -> Err(Error(InvalidRelationWrite, "Expected a positive limit and an ordered single table")) };
+        let table = query.scope.#from;
+        let ids = Fields { #columns: [fixed_fragment("tableoid"), fixed_fragment("ctid")], #model: List[M]() };
+        let plan = ids.statement(query);
+        let sql = "DELETE FROM " + table + " WHERE (tableoid, ctid) IN (" + plan.sql
+            + " LIMIT $" + (plan.params.length() + 1).to_string() + " FOR UPDATE SKIP LOCKED)";
+        PostgresSessions.change(connection, sql, plan.params.concat([Json.int(limit)])).
+
+    /** Prepare an update within the mandatory scope and all filters. Reject
+     * joined or ordered selections and missing, duplicate or foreign assignments. */
+    (query: Query[Source[M], Predicate[M], List[SortKey[M]]]) update_statement(edits: List[Edit[M]]): Result[Statement, Error] ->
+        let table = query.scope.#from;
+        when {
+            false <- edits.is_empty();
+            true <- query.order.is_empty() and valid_edits[M](table, edits)
+        } else { _ -> Err(Error(InvalidRelationWrite, "Expected distinct assignments on a single unordered table")) };
+        let plan = columns([assignment(edit) | edit <- edits], {sql: "UPDATE " + table + " SET ", params: []}, "");
+        Ok(conditions[M]([query.scope.#scope | query.predicates], plan, " WHERE ")).
+
+    /** Update matching rows independently with the current request deadline. */
+    (query: Query[Source[M], Predicate[M], List[SortKey[M]]]) update(pool: Pool, edits: List[Edit[M]]): Result[Int, Error] ->
+        when { Ok(plan) <- query.update_statement(edits) } else { Err(reason) -> Err(reason) };
+        PostgresSessions.execute(pool, plan.sql, plan.params).
+
+    /** Update all matching rows in the borrowed transaction and return the count. */
+    (query: Query[Source[M], Predicate[M], List[SortKey[M]]]) update_in(connection: Connection, edits: List[Edit[M]]): Result[Int, Error] ->
+        when { Ok(plan) <- query.update_statement(edits) } else { Err(reason) -> Err(reason) };
+        PostgresSessions.change(connection, plan.sql, plan.params).
+
+    /** Update matching rows and decode their new values in the same statement.
+     * Propagate errors to the transaction owner so it can roll back on failure. */
+    (query: Query[Source[M], Predicate[M], List[SortKey[M]]]) update_returning_in(connection: Connection, fields: Fields[M],
+        edits: List[Edit[M]], decode: (Row) -> Result[M, Error]): Result[List[M], Error] ->
+        when { Ok(update) <- query.update_statement(edits) } else { Err(reason) -> Err(reason) };
+        let plan = columns(fields.#columns, {sql: update.sql + " RETURNING ", params: update.params}, "");
+        when { Ok(rows) <- PostgresSessions.rows(connection, plan.sql, plan.params) } else { Err(reason) -> Err(reason) };
+        Retrieval.collect[M](rows, decode).
+}.
+
+/** One child column and the parent column that supplies its value. */
+pub struct KeyBinding[Child, Parent] {
+    #child: String, #parent: String, #target: String, #source: String,
+    #children: List[Child], #parents: List[Parent]
+}.
+
+/** Copy one parent key into a child column of the same scalar type. */
+pub (column: Column[M, V]) from_parent[P](parent: Column[P, V]): KeyBinding[M, P] ->
+    KeyBinding { #child: column.#table, #parent: parent.#table, #target: column.#local,
+        #source: qualified(parent), #children: List[M](), #parents: List[P]() }.
+
+/** Insert missing child values for every matching parent in one statement.
+ * Supply a single unordered parent table and a nonempty key mapping. The
+ * shared parent locks last through insertion. Existing rows stay unchanged.
+ * Return whether a parent matched, even for an empty list or a full replay. */
+pub (column: Column[M, String]) insert_missing_for[P](pool: Pool,
+    parents: Query[Source[P], Predicate[P], List[SortKey[P]]],
+    keys: List[KeyBinding[M, P]], values: List[String]): Result[Bool, Error] ->
+    let table = parents.scope.#from;
+    let targets = [key.#target | key <- keys];
+    when {
+        false <- keys.is_empty();
+        true <- parents.order.is_empty();
+        [] <- [key | key <- keys, key.#child != column.#table or key.#parent != table];
+        true <- distinct_names([column.#local | targets])
+    } else { _ -> Err(Error(InvalidRelationWrite, "Expected distinct child columns mapped from one parent table")) };
+    let fields = Fields { #columns: [fixed_fragment(key.#source) | key <- keys], #model: List[P]() };
+    let selection = fields.statement(parents);
+    let slot = "$" + (selection.params.length() + 1).to_string();
+    let sql = "WITH parents AS (" + selection.sql + " FOR SHARE), added AS (INSERT INTO "
+        + column.#table + " (" + String.join(targets.concat([column.#local]), ", ") + ")"
+        + " SELECT p.*, v.item FROM parents p CROSS JOIN jsonb_array_elements_text("
+        + slot + "::text::jsonb) AS v(item) ORDER BY p.*, v.item ON CONFLICT DO NOTHING)"
+        + " SELECT 1 AS matched FROM parents LIMIT 1";
+    case PostgresSessions.query(pool, sql, selection.params.concat([Json.string(Json.encode(values).to_string())])) {
+        Ok(rows) -> Ok(not rows.is_empty());
+        Err(reason) -> Err(reason)
+    }.

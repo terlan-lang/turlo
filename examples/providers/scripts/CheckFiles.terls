@@ -1,0 +1,199 @@
+#!/usr/bin/env -S terlc run
+/** Verify real binary transfers on an application volume and isolated test volumes. */
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.http.Request.
+import std.io.Directory.
+import std.io.Console.println.
+import std.vm.Bytes.
+import turlo_storage.Files.
+import turlo_storage.Files.{ChunkSource, ChunkSink, Disks, InvalidDownload, InvalidTransfer, Volume}.
+
+struct Pattern { size: Int }.
+struct Verify { fail: Bool }.
+type Oversize.
+type BrokenSink.
+type BadChunk.
+struct Repeated { block: Bytes }.
+
+impl ChunkSource for Repeated {
+    (source: Repeated) read_chunk(offset: Int, maximum: Int): Result[Option[Bytes], Error] ->
+        if {
+            offset == 1048576 -> Ok(None);
+            maximum == 4096 and offset rem 4096 == 0 -> Ok(Some(source.block));
+            _ -> Err(Error(BadChunk, "Unexpected chunk size"))
+        }.
+}.
+
+impl ChunkSink for Repeated {
+    (sink: Repeated) write_chunk(offset: Int, data: Bytes): Result[Unit, Error] ->
+        if {
+            offset rem 4096 == 0 and data.length() == 4096 and data.starts_with(sink.block) -> Ok(Unit);
+            _ -> Err(Error(BadChunk, "Corrupt block"))
+        }.
+}.
+
+block(data: Bytes): Bytes ->
+    if { data.length() == 4096 -> data; _ -> block(data.concat(data)) }.
+
+large(root: String): Bool ->
+    let stream = Repeated(block = block(Bytes.from_utf8("abcd")));
+    when {
+        Ok(volume) <- Files.local("large", root, 1048576, 4096);
+        Ok(saved) <- volume.upload("binary", stream);
+        256 <- saved.chunks;
+        Ok(info) <- volume.download("binary", stream);
+        1048576 <- info.size;
+        Ok(smaller) <- Files.local("large", root, 500000, 4096);
+        Err(_) <- smaller.download("binary", stream);
+        Ok(_) <- volume.delete("binary")
+    } else { _ -> false };
+    true.
+
+impl ChunkSource for Pattern {
+    (source: Pattern) read_chunk(offset: Int, maximum: Int): Result[Option[Bytes], Error] ->
+        if {
+            offset == source.size -> Ok(None);
+            maximum > 3 or offset > source.size -> Err(Error(BadChunk, "Unexpected read"));
+            _ -> let left = source.size - offset;
+                let size = if { left < maximum -> left; _ -> maximum };
+                Ok(Some(Bytes.from_list([offset, 255, 0]).slice(0, size)))
+        }.
+}.
+
+impl ChunkSource for Oversize {
+    (source: Oversize) read_chunk(offset: Int, maximum: Int): Result[Option[Bytes], Error] ->
+        Ok(Some(Bytes.from_list([1,2,3,4]))).
+}.
+
+impl ChunkSink for Verify {
+    (sink: Verify) write_chunk(offset: Int, data: Bytes): Result[Unit, Error] ->
+        if {
+            sink.fail and offset == 3 -> Err(Error(BrokenSink, "stop"));
+            offset == 0 or offset == 3 -> if {
+                data.to_list() == [offset, 255, 0] -> Ok(Unit);
+                _ -> Err(Error(BadChunk, "Invalid full chunk"))
+            };
+            offset == 6 and data.to_list() == [6,255] -> Ok(Unit);
+            _ -> Err(Error(BadChunk, "Unexpected write"))
+        }.
+}.
+
+paths(disk: Volume): Bool ->
+    when {
+        Err(_) <- disk.make_directory("../outside");
+        Err(_) <- disk.make_directory("a//b");
+        Err(_) <- disk.remove_directory("");
+        Err(_) <- disk.entries("/root");
+        Err(_) <- disk.upload("a/../b", Pattern(size = 1));
+        Err(_) <- disk.upload("a\\b", Pattern(size = 1));
+        Err(_) <- disk.upload("%2e%2e/item", Pattern(size = 1));
+        Err(_) <- disk.upload("a?b", Pattern(size = 1));
+        Err(_) <- disk.download("../anything", Verify(fail = false));
+        Err(_) <- disk.delete(".");
+        Ok(_) <- disk.make_directory("exports/weekly");
+        Ok(["exports"]) <- disk.entries("");
+        Ok(["exports/weekly"]) <- disk.entries("exports");
+        Err(_) <- disk.remove_directory("exports");
+        Ok(_) <- disk.remove_directory("exports/weekly")
+    } else { _ -> false };
+    true.
+
+stream(disk: Volume): Bool ->
+    let key = "exports/test.bin";
+    when {
+        Ok(info) <- disk.upload(key, Pattern(size = 8));
+        8 <- info.size;
+        3 <- info.chunks;
+        true <- info.modified_ns > 0;
+        Ok(["exports/test.bin"]) <- disk.entries("exports");
+        Err(Error {code: InvalidTransfer, message: _}) <- disk.upload(key, Pattern(size = 9));
+        Err(Error {code: InvalidTransfer, message: _}) <- disk.upload(key, Oversize);
+        Err(_) <- disk.put(key, Bytes.from_utf8("oversized"));
+        Err(Error {code: BrokenSink, message: _}) <- disk.download(key, Verify(fail = true));
+        Ok(saved) <- disk.download(key, Verify(fail = false));
+        true <- saved.version == info.version;
+        Ok(empty) <- disk.put("empty", Bytes.from_list([]));
+        0 <- empty.chunks;
+        Ok(_) <- disk.download("empty", Verify(fail = true));
+        Ok(_) <- disk.delete("empty")
+    } else { _ -> false };
+    true.
+
+links(disk: Volume): Bool ->
+    let secret = "01234567890123456789012345678901";
+    let key = "exports/test.bin";
+    let sink = Verify(fail = false);
+    when {
+        Err(_) <- disk.downloads("short");
+        Ok(signer) <- disk.downloads(secret);
+        Ok(url) <- signer.temporary_url(key, 100);
+        Some({path, query}) <- url.split_once("?")
+    } else { _ -> false };
+    let request = Request(path = path, query_string = query);
+    when {
+        Ok(_) <- signer.download_at(request, 99, sink);
+        Err(Error {code: InvalidDownload, message: _}) <- signer.download_at(request, 100, sink);
+        Err(_) <- signer.download(request, sink);
+        Err(_) <- signer.download_at(Request(method = "POST", path = path, query_string = query), 99, sink);
+        Err(_) <- signer.download_at(Request(path = path, query_string = query + "&expires=200"), 99, sink);
+        Err(_) <- signer.download_at(Request(path = path, query_string = query.replace("100", "200")), 101, sink);
+        Ok(_) <- disk.put(key, Bytes.from_list([0,255,0,3,255,0,6,255]));
+        Ok(_) <- disk.download(key, sink);
+        Err(_) <- signer.download_at(request, 99, sink);
+        Ok(_) <- disk.delete(key);
+        Err(_) <- disk.metadata(key);
+        Ok([]) <- disk.entries("exports");
+        Ok(_) <- disk.remove_directory("exports")
+    } else { _ -> false };
+    true.
+
+check(disk: Volume): Bool ->
+    assert(paths(disk));
+    assert(stream(disk));
+    assert(links(disk));
+    true.
+
+exercise(root: String): Bool ->
+    when {
+        Err(_) <- Files.local("../bad", root, 8, 3);
+        Err(_) <- Files.local("bad", root, 8, 9);
+        Ok(local) <- Files.local("private", root, 8, 3);
+        Ok(one) <- Files.isolated("private", 8, 3);
+        Ok(two) <- Files.isolated("public", 8, 3)
+    } else { _ -> false };
+    let disks = Disks(one.volume, two.volume);
+    let passed = verify(local, disks, one.volume);
+    let closed = one.close();
+    let other = two.close();
+    passed and closed == Ok(Unit) and other == Ok(Unit).
+
+verify(local: Volume, disks: Disks, isolated: Volume): Bool ->
+    when {
+        Ok(first) <- disks.disk("private");
+        Ok(second) <- disks.disk("public");
+        Err(_) <- disks.disk("missing");
+        Err(_) <- Disks(local, isolated).disk("private");
+        Ok(_) <- first.upload("sentinel", Pattern(size = 8));
+        Err(_) <- second.metadata("sentinel");
+        Err(_) <- local.metadata("sentinel");
+        Ok(_) <- first.delete("sentinel")
+    } else { _ -> false };
+    check(local) and check(first).
+
+rejects_link(root: String): Bool ->
+    when {
+        Ok(Unit) <- Directory.create_symbolic_link(root + "/private", root + "/alias");
+        Err(_) <- Files.local("alias", root, 8, 3)
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-volumes") } else { _ -> false };
+    let passed = exercise(root) and large(root) and rejects_link(root);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Named disks, directories, bounded binary streaming, metadata, isolation and signed downloads passed").

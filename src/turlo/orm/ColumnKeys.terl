@@ -1,0 +1,50 @@
+/** Authenticated text storage for generated model columns. */
+module turlo.orm.ColumnKeys.
+
+import std.collections.List.
+import std.core.Result.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.crypto.Aead.
+
+/** The current key or a key retained for reads is malformed. */
+pub type InvalidColumnKey.
+/** Authentication failed for this scope, column and key set. */
+pub type UnreadableColumn.
+
+/** The first key seals new values. Previous keys only open existing values. */
+pub struct ColumnKeys { #current: String, #previous: List[String] }.
+
+/** Validate every key once when configuring the application. */
+valid(keys: List[String]): Bool ->
+    case keys {
+        [] -> true;
+        [key | tail] -> Aead.valid_key(key) and valid(tail)
+    }.
+
+/** Supply application encryption keys in the format required by std.crypto.Aead. */
+pub constructor ColumnKeys {
+    /** Reject an invalid current key or an invalid member of the read set. */
+    (current: String, previous: List[String] = []): Result[ColumnKeys, InvalidColumnKey] ->
+        if {
+            Aead.valid_key(current) and valid(previous) -> Ok(ColumnKeys { #current: current, #previous: previous });
+            _ -> Err(InvalidColumnKey)
+        }
+}.
+
+/** Seal using a fresh nonce and the generated column and scope context. */
+pub (keys: ColumnKeys) seal(context: String, value: String): String ->
+    Aead.seal(keys.#current, "turlo.column.v1:" + context, value).
+
+/** Try each key in order. Do not disclose which key or input failed. */
+read(keys: List[String], context: String, envelope: String): Result[String, UnreadableColumn] ->
+    when { [key | tail] <- keys } else { _ -> Err(UnreadableColumn) };
+    case Aead.open(key, context, envelope) {
+        Some(value) -> Ok(value);
+        None -> read(tail, context, envelope)
+    }.
+
+/** Authenticate before returning plaintext. Corrupt, misplaced and unknown
+ * ciphertexts return the same typed error. */
+pub (keys: ColumnKeys) open(context: String, envelope: String): Result[String, UnreadableColumn] ->
+    read([keys.#current | keys.#previous], "turlo.column.v1:" + context, envelope).

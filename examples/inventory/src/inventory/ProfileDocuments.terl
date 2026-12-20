@@ -1,0 +1,29 @@
+/** Inspect one item in a profile's JSONB settings and read a JSON note. */
+module inventory.ProfileDocuments.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.data.Json.
+
+/** A missing key and an empty array both lack an item. Presence and length
+ * distinguish them without loading the complete document. */
+pub struct Item {
+    code: String,
+    present: Bool,
+    size: Option[Int],
+    entry: Option[Json],
+    label: Option[String],
+    note: Option[String],
+}.
+
+/** Read the requested array in the given project. PostgreSQL treats the
+ * bound key as text. The integer cast selects the array-index overload. */
+pub items(project: String, key: String, position: Int): Result[List[Item], Error] ->
+    sql[Item] {
+        SELECT code, settings ? ${key} AS present,
+               jsonb_array_length(settings -> ${key}) AS size,
+               settings -> ${key} -> ${position}::integer AS entry,
+               settings -> ${key} -> ${position}::integer ->> 'label' AS label,
+               notes ->> 'title' AS note
+        FROM profiles WHERE project = ${project} ORDER BY code
+    }.

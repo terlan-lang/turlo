@@ -1,0 +1,160 @@
+/** Bind server functions to opaque, short-lived links for one browser session. */
+module turlo.live.EndpointFunctions.
+
+import std.collections.List.
+import std.core.{Int, Option}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.{Aead, Entropy, Hash}.
+import std.encoding.Base64.
+import std.http.{Request, Response, Router, Session}.
+import std.time.Clock.
+import turlo.auth.Browser.
+import turlo.routing.Routes.{Get, Post}.
+
+/** Server registration. The handler must authorize the bound key against current
+ * application state. Its request carries the current credentials, never a cached user.
+ */
+pub struct Endpoint {
+    #name: String,
+    #method: String,
+    #run: (Request, String) -> Response,
+}.
+
+/** Rendering capability. Keep it on the server and interpolate only the URLs. */
+pub struct Binder { #key: String, #context: String, #expires: Int }.
+
+/** Bind an opaque link to one method, stable name and typed server handler. */
+pub constructor Endpoint {
+    /** POST links require the browser's CSRF proof. */
+    (method: Get | Post, name: String, handler: (Request, String) -> Response): Endpoint ->
+        Endpoint { #name: name, #method: case method { Get -> "GET"; Post -> "POST" }, #run: handler }
+}.
+
+/** Compare absolute UTC deadlines at whole-second precision. */
+now(): Int -> Clock.unix_time_ns() div 1000000000.
+
+/** Invalidate earlier links when the browser challenge rotates. */
+context(csrf: String): String -> "turlo.endpoint.v1:" + Hash.sha256(csrf).
+
+/** Use a session-only secret distinct from the browser-readable CSRF token. */
+secret(session: Session): String ->
+    case session.get("turlo.endpoints.key") {
+        Some(key) -> key;
+        None -> let key = Base64.encode_url_unpadded_bytes(Entropy.bytes(32));
+            _ <- session.set("turlo.endpoints.key", key);
+            key
+    }.
+
+/** Render a page in the default browser session. Links expire after the supplied
+ * number of seconds (1 to 86400, default 300). Invalid lifetimes return HTTP 500.
+ * Only successful pages publish session cookies. Failed child authorization
+ * must leave any existing page credentials intact. Responses are private.
+ */
+pub render(request: Request, page: (Binder) -> Response, seconds: Int = 300): Response ->
+    when { true <- seconds > 0 and seconds <= 86400 }
+    else { _ -> Response().with_status(500).json({error: "invalid_endpoint_lifetime"}) };
+    let session = Session.current(request);
+    let csrf = Browser.session_token(session);
+    let events = Binder { #key: secret(session), #context: context(csrf), #expires: now() + seconds };
+    let response = page(events);
+    let result = if {
+        response.status_code() >= 400 -> response;
+        _ -> Browser.with_session(response, session, csrf)
+    };
+    result.with_header("Cache-Control", "private, no-store")
+        .with_header("Referrer-Policy", "no-referrer").
+
+/** Authenticate the method and seal the deadline, registration digest and bound key. */
+link(events: Binder, action: Endpoint, method: String, key: String): String ->
+    let payload = events.#expires.to_string() + ":" + Hash.sha256(action.#name) + ":" + key;
+    when { true <- action.#method == method and key.byte_size() <= 512 }
+    else { _ -> "/_turlo/events/invalid" };
+    "/_turlo/events/" + Aead.seal(events.#key, events.#context + ":" + method, payload).
+
+/** Mint a read-only URL with a reusable string key of at most 512 bytes.
+ * An oversized key or a write registration produces a URL that always returns 403. */
+pub (events: Binder) get(action: Endpoint, key: String): String ->
+    link(events, action, "GET", key).
+
+/** Mint a reusable POST URL requiring a CSRF header. A read registration or
+ * a string key exceeding 512 bytes produces a URL that always returns 403. */
+pub (events: Binder) post(action: Endpoint, key: String): String ->
+    link(events, action, "POST", key).
+
+/** Hide whether a rejected binding was expired, forged or issued to another session. */
+reject(): Response -> Response().with_status(403).json({error: "invalid_endpoint"}).
+
+/** Identify a row across moves without revealing its key or correlating visitors. */
+pub (events: Binder) row_key(view: String, code: String): String ->
+    Hash.hmac_sha256(events.#key, events.#context + ":ROW:" + Hash.sha256(view) + ":" + code).
+
+/** Sign a stream key for this browser. The separate purpose prevents reuse as a GET or POST action. */
+pub (events: Binder) subscription(name: String, key: String): String ->
+    let payload = events.#expires.to_string() + ":" + Hash.sha256(name) + ":" + key;
+    if {
+        key.byte_size() > 512 -> "/_turlo/live/invalid";
+        _ -> "/_turlo/live/" + Aead.seal(events.#key, events.#context + ":LIVE", payload)
+    }.
+
+/** Seal the initial event revision with the audience key. Earlier messages are never replayable. */
+pub (events: Binder) channel(name: String, key: String, head: Int): String ->
+    let digest = Hash.sha256(name);
+    let payload = events.#expires.to_string() + ":" + digest + ":" + head.to_string() + ":" + key;
+    "/_turlo/channel/" + name + "/" + Aead.seal(events.#key, events.#context + ":CHANNEL", payload).
+
+/** Check session, purpose and channel identity before reading a replay cursor. */
+pub channel_key(request: Request, name: String): Option[{String, Int}] ->
+    when {
+        true <- request.method() == "GET";
+        Some({digest, payload, _}) <- resolve(request, "CHANNEL");
+        true <- digest == Hash.sha256(name);
+        Some({raw, key}) <- payload.split_once(":");
+        Some(head) <- Int.from_string(raw);
+        true <- head >= 0 and key.byte_size() <= 512
+    } else { _ -> None };
+    Some({key, head}).
+
+/** Recover the signed registration digest and key only for the issuing session. */
+resolve(request: Request, method: String): Option[{String, String, Binder}] ->
+    when {
+        Some(encoded) <- request.param("binding");
+        true <- encoded.byte_size() <= 1024;
+        Some(session) <- Session.existing(request);
+        Some(key) <- session.get("turlo.endpoints.key");
+        Some(csrf) <- session.get("turlo.csrf");
+        Some(payload) <- Aead.open(key, context(csrf) + ":" + method, encoded);
+        Some({deadline, rest}) <- payload.split_once(":");
+        Some(expires) <- Int.from_string(deadline);
+        true <- expires > now();
+        Some({name, argument}) <- rest.split_once(":")
+    } else { _ -> None };
+    Some({name, argument, Binder { #key: key, #context: context(csrf), #expires: expires }}).
+
+/** Validate an unexpired stream URL and return its digest, key and binder. Row links inherit the original deadline. */
+pub subscription_key(request: Request): Option[{String, String, Binder}] ->
+    if { request.method() == "GET" -> resolve(request, "LIVE"); _ -> None }.
+
+/** Resolve exactly one matching registration. Never fall back to client-supplied fields. */
+invoke(request: Request, actions: List[Endpoint]): Response ->
+    let method = request.method();
+    when {
+        true <- method == "GET" or method == "POST";
+        Some({name, argument, _}) <- resolve(request, method);
+        [action] <- [item | item <- actions, item.#method == method and Hash.sha256(item.#name) == name]
+    } else { _ -> reject() };
+    let run = action.#run;
+    if {
+        method == "GET" -> run(request, argument);
+        _ -> case Browser.verify(request) {
+            Err(response) -> response;
+            Ok(_) -> run(request, argument)
+        }
+    }.
+
+/** Install the two framework routes for all registered endpoints. Use a unique
+ * identifier per method. Missing, ambiguous, expired or foreign links fail closed.
+ */
+pub mount(router: Router, actions: List[Endpoint]): Router ->
+    let handle = ((request: Request) -> invoke(request, actions).with_header("Cache-Control", "private, no-store"));
+    router.get("/_turlo/events/:binding", handle).post("/_turlo/events/:binding", handle).

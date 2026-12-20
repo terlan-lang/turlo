@@ -1,0 +1,10 @@
+#!/usr/bin/env -S terlc run
+/** Generate the append-only request journal and the lookup index for worker decisions. */
+import std.io.Console.println.
+
+println("-- +terlan Up\nCREATE TABLE public.turlo_diagnostics (\n"
+    + "    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),\n"
+    + "    request_id text NOT NULL CHECK (request_id <> ''), trace_id text NOT NULL, parent_span_id text NOT NULL,\n"
+    + "    event text NOT NULL, job_id bigint, fields jsonb NOT NULL\n"
+    + ");\nCREATE INDEX turlo_diagnostics_request ON public.turlo_diagnostics(request_id,id);\n"
+    + "CREATE UNIQUE INDEX turlo_diagnostics_origin ON public.turlo_diagnostics(job_id) WHERE event='job.queued';").

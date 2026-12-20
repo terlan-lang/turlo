@@ -1,0 +1,92 @@
+#!/usr/bin/env -S terlc run
+/** Linux-only diagnostic for the client and worker high-water marks at a fixed fetch size. */
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Result, String, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.Connection.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.transaction.
+import turlo.database.PostgresStreams.stream.
+import turlo.orm.QueryEvents.QueryEvents.
+
+type InvalidPayload.
+type Stop.
+type Fail.
+type Complete.
+type Mode = Stop | Fail | Complete.
+type Refused.
+
+inspect_process(pid: String): Unit ->
+    when { Ok(status) <- File.read_text("/proc/" + pid + "/status") } else { _ -> Unit };
+    let lines = [line | line <- status.split("\n"), line.starts_with("Name:") or line.starts_with("VmRSS:") or line.starts_with("VmHWM:")];
+    _ <- if { status.starts_with("Name:\tbwrap") -> Unit; _ -> println(pid + " " + String.join(lines, " ")) };
+    when { Ok(threads) <- Directory.entries("/proc/" + pid + "/task") } else { _ -> Unit };
+    inspect_threads(threads).
+
+inspect_children(ids: List[String]): Unit ->
+    case ids {
+        [] -> Unit;
+        [id | rest] -> _ <- inspect_process(id); inspect_children(rest)
+    }.
+
+inspect_threads(threads: List[String]): Unit ->
+    case threads {
+        [] -> Unit;
+        [tid | tail] ->
+            let result = File.read_text(tid + "/children");
+            _ <- case result {
+                Ok(children) -> inspect_children([id | id <- children.trim().split(" "), id != ""]);
+                _ -> Unit
+            };
+            inspect_threads(tail)
+    }.
+
+snapshot(label: String): Unit ->
+    _ <- println(label);
+    inspect_process("self").
+
+/** Force extraction of the entire payload even when ending a batch early. */
+visit(row: Json, mode: Mode): Result[Bool, Error] ->
+    when {
+        Ok(value) <- row.get("n");
+        Ok(number) <- value.as_int();
+        Ok(payload) <- row.get("content");
+        Ok(content) <- payload.as_string();
+        true <- content.byte_size() == 8192
+    } else { _ -> Err(Error(InvalidPayload, "Expected 8192 bytes")) };
+    _ <- if { number == 1 or number rem 4096 == 0 -> snapshot("Rows " + number.to_string()); _ -> Unit };
+    if {
+        number != 4097 -> Ok(true);
+        mode == Stop -> Ok(false);
+        mode == Fail -> Err(Error(Refused, "Deliberate callback failure"));
+        _ -> Ok(true)
+    }.
+
+/** Leave the fetch size fixed while varying total payload and completion. */
+measure(connection: Connection, count: Int, mode: Mode): Result[Int, Error] ->
+    stream(connection, QueryEvents(), "SELECT n, repeat('x', 8192) AS content FROM generate_series(1, $1::int) AS n",
+        [Json.int(count)], "entry.n", 32, (row) -> visit(row, mode)).
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(8192) <- transaction[Int](pool, (connection) -> measure(connection, 8192, Complete));
+        _ <- snapshot("After 8192 and commit");
+        Ok(4097) <- transaction[Int](pool, (connection) -> measure(connection, 8192, Stop));
+        _ <- snapshot("After early stop");
+        Err(reason) <- transaction[Int](pool, (connection) -> measure(connection, 8192, Fail));
+        true <- reason.code == Refused;
+        _ <- snapshot("After callback error and rollback");
+        Ok(16384) <- transaction[Int](pool, (connection) -> measure(connection, 16384, Complete))
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    _ <- snapshot("After 16384 and commit");
+    true.
+
+assert(run());
+println("Stream memory sample complete").

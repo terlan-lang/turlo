@@ -1,0 +1,80 @@
+/** Store bounded binary objects under opaque keys using a selected storage backend. */
+module turlo_storage.Storage.
+
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Hash.
+import std.io.File.
+import std.vm.Bytes.
+
+/** A trusted scope, an exact logical key and a positive per-object byte limit. */
+pub struct ObjectKey { scope: String, key: String, max_bytes: Int }.
+
+/** Missing scope or key, invalid byte limit or an oversized upload. */
+pub type InvalidObject.
+/** A local disk requires a configured nonblank root directory. */
+pub type MissingRoot.
+
+/** Binary storage addressed by the derived digest of the scope and logical key. */
+pub trait Storage[Backend] {
+    /** Read one object with the supplied byte ceiling. Missing objects and excess size are errors. */
+    (backend: Backend) load_bytes(id: String, limit: Int): Result[Bytes, Error].
+    /** Store the complete payload, replacing any previous object or returning an error. */
+    (backend: Backend) save_bytes(id: String, content: Bytes): Result[Unit, Error].
+    /** Delete one object and report any failure, including a missing object. */
+    (backend: Backend) delete_bytes(id: String): Result[Unit, Error].
+}.
+
+/** Form one opaque identifier. Length framing separates scopes even for keys containing slashes. */
+identifier(object: ObjectKey): Result[String, Error] ->
+    if {
+        object.scope.trim() == "" or object.key.trim() == "" or object.max_bytes <= 0 ->
+            Err(Error(InvalidObject, "Invalid storage key or size limit"));
+        _ -> Ok(Hash.sha256_domain_framed("turlo.storage.v1", [object.scope, object.key]))
+    }.
+
+/** Fetch this object under the configured byte limit. Propagate missing and oversized reads. */
+pub (object: ObjectKey) read(backend: Storage): Result[Bytes, Error] ->
+    when { Ok(id) <- identifier(object) } else { Err(reason) -> Err(reason) };
+    backend.load_bytes(id, object.max_bytes).
+
+/** Reject an oversized payload before invoking the backend. A successful write replaces the key. */
+pub (object: ObjectKey) write(content: Bytes, backend: Storage): Result[Unit, Error] ->
+    when { Ok(id) <- identifier(object) } else { Err(reason) -> Err(reason) };
+    if {
+        content.length() > object.max_bytes -> Err(Error(InvalidObject, "Object exceeds storage limit"));
+        _ -> backend.save_bytes(id, content)
+    }.
+
+/** Remove this scoped object or return the backend failure. */
+pub (object: ObjectKey) delete(backend: Storage): Result[Unit, Error] ->
+    when { Ok(id) <- identifier(object) } else { Err(reason) -> Err(reason) };
+    backend.delete_bytes(id).
+
+/** Local files in an existing application-owned directory. Keep untrusted writers and
+ * symbolic links out of the directory. Serialize conflicting writes in the application.
+ */
+pub struct Disk { root: String }.
+
+/** Hash even direct backend arguments to keep raw paths out of the filesystem interface. */
+location(disk: Disk, id: String): Result[String, Error] ->
+    if {
+        disk.root.trim() == "" -> Err(Error(MissingRoot, "Missing storage directory"));
+        _ -> Ok(disk.root + "/" + Hash.sha256(id))
+    }.
+
+/** Use one flat, opaque filename per object. File errors retain the underlying reason. */
+pub impl Storage for Disk {
+    /** Enforce the limit while reading from one file handle. */
+    (disk: Disk) load_bytes(id: String, limit: Int): Result[Bytes, Error] ->
+        when { Ok(path) <- location(disk, id) } else { Err(reason) -> Err(reason) };
+        case File.read_bytes_bounded(path, limit) { Ok(data) -> Ok(data); Err(reason) -> Err(Error(reason.code, reason.message)) }.
+    /** Write the supplied bytes directly. A failed write may leave a partial file. */
+    (disk: Disk) save_bytes(id: String, content: Bytes): Result[Unit, Error] ->
+        when { Ok(path) <- location(disk, id) } else { Err(reason) -> Err(reason) };
+        case File.write_bytes(path, content) { Ok(_) -> Ok(Unit); Err(reason) -> Err(Error(reason.code, reason.message)) }.
+    /** Remove the file for this identifier without scanning the directory. */
+    (disk: Disk) delete_bytes(id: String): Result[Unit, Error] ->
+        when { Ok(path) <- location(disk, id) } else { Err(reason) -> Err(reason) };
+        case File.delete(path) { Ok(_) -> Ok(Unit); Err(reason) -> Err(Error(reason.code, reason.message)) }.
+}.

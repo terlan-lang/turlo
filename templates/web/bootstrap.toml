@@ -1,0 +1,4 @@
+
+[web.assets]
+directory = "assets"
+styles = ["node_modules/bootstrap/dist/css/bootstrap.min.css", "frontend/app.css"]

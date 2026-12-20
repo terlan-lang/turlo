@@ -1,0 +1,13 @@
+/** A database-free consumer of the generated child binding. */
+module library.Http.
+
+import library.turlo_views.Shelf.
+import library.turlo_views.Endpoints.
+import std.http.{Request, Router}.
+
+/** Use the same required input with valid, invalid and unauthorized reads. */
+pub router(): Router ->
+    Endpoints.mount(Router())
+        .get("/shelf", (request: Request) -> Shelf.render(request, "library", "Café <tea> & milk"))
+        .get("/invalid", (request: Request) -> Shelf.render(request, "library", "a\nb"))
+        .get("/denied", (request: Request) -> Shelf.render(request, "denied", "tea")).

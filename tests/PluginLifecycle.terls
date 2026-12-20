@@ -1,0 +1,98 @@
+#!/usr/bin/env -S terlc run
+/** Check plugin ordering, settings isolation and cleanup on a partially started app. */
+import std.collections.{Map, List}.
+import std.core.{Error, Int, Result, String, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import turlo.foundation.Application.{App, Bootstrap}.
+import turlo.foundation.Extensions.{Extension, Package, Packages}.
+import turlo.foundation.Lifecycle.{Configured, Ready, Stopping}.
+import turlo.routing.Routes.RouteSet.
+
+type Failure.
+type NoFailure.
+type WorkFailure.
+type FailurePoint = Configured | Ready | Stopping | WorkFailure | NoFailure.
+struct Demo { package: Package }.
+impl Extension for Demo {
+    (demo: Demo) contribute(): Package -> demo.package.
+}.
+
+mark(path: String, value: String): Unit ->
+    assert(File.append_text(path, value) == Ok(Unit));
+    Unit.
+
+configure(env: Map[String, String]): Result[String, Error] ->
+    when { Some(path) <- env.get("LOG") } else { _ -> Err(Error(Failure, "configuration")) };
+    _ <- mark(path, "C");
+    Ok(path).
+
+provide(path: String): Result[String, Error] ->
+    _ <- mark(path, "P");
+    Ok(path).
+
+routes(path: String): RouteSet ->
+    _ <- mark(path, "R");
+    RouteSet().
+
+close(path: String): Result[Unit, Error] -> Ok(mark(path, "X")).
+
+command(path: String, _args: List[String]): Result[Int, Error] ->
+    _ <- mark(path, "W");
+    Ok(5).
+
+work(app: App[String]): Result[Int, Error] -> app.dispatch("work").
+failed(_app: App[String]): Result[Int, Error] -> Err(Error(Failure, "body")).
+
+step(path: String, name: String, settings: Map[String, String], value: String, reject: Bool): Result[Unit, Error] ->
+    assert(settings.size() == 1 and settings.get(name) == Some("private"));
+    _ <- mark(path, value);
+    if { reject -> Err(Error(Failure, value)); _ -> Ok(Unit) }.
+
+plugin(path: String, name: String, reject: FailurePoint): Demo ->
+    let declaration = Package(name)
+        .on(Configured, (settings) -> step(path, name, settings, name, reject == Configured))
+        .on(Ready, (settings) -> step(path, name, settings, "+" + name, reject == Ready))
+        .on(Stopping, (settings) -> step(path, name, settings, "-" + name, false))
+        .on(Stopping, (settings) -> step(path, name, settings, "!" + name, reject != NoFailure))
+        .setting(name, "private");
+    Demo(package = declaration).
+
+check(path: String, reject: FailurePoint, expected: String): Bool ->
+    let env = Map({"LOG", path}, {"SECRET", "not shared"});
+    let packages = Packages().add(plugin(path, "a", NoFailure)).add(plugin(path, "b", reject)).add(plugin(path, "c", NoFailure));
+    let base = Bootstrap(configure, provide, routes).command("work", command).on_shutdown(close);
+    when {
+        Ok(registry) <- packages.resolve(env);
+        false <- File.exists(path)
+    } else { _ -> false };
+    let plan = registry.install(base).providing(provide);
+    let result = if { reject == WorkFailure -> plan.run(env, failed); _ -> plan.run(env, work) };
+    let matched = case result {
+        Ok(5) -> reject == NoFailure;
+        Err(reason) -> case reject {
+            Configured -> reason.message == "b";
+            Ready -> reason.message == "+b";
+            Stopping -> reason.message == "!b";
+            WorkFailure -> reason.message == "body";
+            _ -> false
+        };
+        _ -> false
+    };
+    matched and File.read_text(path) == Ok(expected).
+
+run(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-hooks") } else { _ -> false };
+    let full = "CabcPR+a+b+cW!c-c!b-b!a-aX";
+    let passed = check(root + "/ok", NoFailure, full)
+        and check(root + "/check", Configured, "Cab")
+        and check(root + "/start", Ready, "CabcPR+a+b!b-b!a-aX")
+        and check(root + "/stop", Stopping, full)
+        and check(root + "/body", WorkFailure, "CabcPR+a+b+c!c-c!b-b!a-aX");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Plugin checks, readiness, scoped settings, failure precedence and reverse cleanup passed").

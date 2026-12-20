@@ -1,0 +1,84 @@
+module tests.SchedulingTest.
+
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import turlo.scheduling.Scheduling.{AlreadyDispatched, Dispatch, Dispatched, DuplicateSchedule, InvalidSchedule, Occurrence, Schedule, ScheduledTask}.
+
+type ProbeDispatcher.
+type RejectedOccurrence.
+
+impl ScheduledTask for ProbeDispatcher {
+    (provider: ProbeDispatcher) dispatch(item: Occurrence): Result[Dispatch, Error] ->
+        if {
+            item.name == "first" -> Err(Error(RejectedOccurrence, "test failure"));
+            item.name == "second" -> Ok(AlreadyDispatched);
+            _ -> Ok(Dispatched)
+        }.
+}.
+
+@test
+pub rejects_bad_entries_before_dispatch(): Bool ->
+    when {
+        Err(InvalidSchedule) <- Schedule().every_minutes(" ", 5);
+        Err(InvalidSchedule) <- Schedule().every_minutes("first", 0);
+        Err(InvalidSchedule) <- Schedule().every_minutes("first", -1);
+        Ok(schedule) <- Schedule().every_minutes("first", 1);
+        Err(DuplicateSchedule) <- schedule.every_minutes("first", 2)
+    } else { _ -> false };
+    true.
+
+@test
+pub dispatches_only_current_minute(): Bool ->
+    when {
+        Ok(one) <- Schedule().every_minutes("first", 5);
+        Ok(two) <- one.every_minutes("second", 60);
+        [] <- two.run_at(59, ProbeDispatcher);
+        [single] <- two.due_at(65);
+        [hour, other] <- two.due_at(120)
+    } else { _ -> false };
+    single.minute == 65 and single.name == "first" and hour.minute == 120
+        and hour.name == "first" and other.name == "second" and other.minute == 120.
+
+@test
+pub preserves_each_dispatch_result_and_continues_after_failure(): Bool ->
+    when {
+        Ok(one) <- Schedule().every_minutes("first", 1);
+        Ok(two) <- one.every_minutes("second", 2);
+        Ok(all) <- two.every_minutes("third", 3);
+        [first, second, third] <- all.run_at(6, ProbeDispatcher);
+        Err(reason) <- first.result;
+        Ok(AlreadyDispatched) <- second.result;
+        Ok(Dispatched) <- third.result
+    } else { _ -> false };
+    reason.code == RejectedOccurrence and third.occurrence.minute == 6.
+
+@test
+pub calendar_checks_fields_and_duplicate_names(): Bool ->
+    when {
+        Err(InvalidSchedule) <- Schedule().hourly_at("a", 60);
+        Err(InvalidSchedule) <- Schedule().daily_at("a", 24, 0);
+        Err(InvalidSchedule) <- Schedule().weekly_at("a", 0, 12, 0);
+        Err(InvalidSchedule) <- Schedule().weekly_at("a", 8, 12, 0);
+        Err(InvalidSchedule) <- Schedule().weekly_at("a", 1, 12, -1);
+        Ok(one) <- Schedule().daily_at("a", 0, 0);
+        Err(DuplicateSchedule) <- one.every_minutes("a", 30)
+    } else { _ -> false };
+    true.
+
+@test
+pub calendar_skips_missed_ticks_and_repeats_on_iso_weekdays(): Bool ->
+    when {
+        Ok(one) <- Schedule().hourly_at("hour", 15);
+        Ok(two) <- one.daily_at("day", 9, 15);
+        Ok(three) <- two.weekly_at("monday", 1, 9, 15);
+        Ok(all) <- three.weekly_at("thursday", 4, 0, 0);
+        [epoch] <- all.due_at(0);
+        [hour, day, monday] <- all.due_at(6315);
+        [] <- all.run_at(6316, ProbeDispatcher);
+        [_, _, next] <- all.due_at(16395);
+        [_, _, previous] <- all.due_at(-3765);
+        [_, _, rule, _] <- all.rules()
+    } else { _ -> false };
+    epoch.name == "thursday" and hour.name == "hour" and day.name == "day"
+        and monday.name == "monday" and next.name == monday.name
+        and previous.name == monday.name and rule.offset == 6315.

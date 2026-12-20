@@ -1,0 +1,12 @@
+#!/usr/bin/env -S terlc run
+/** A clean installation example for turlo migrate generate. */
+import turlo.database.Schema.
+import turlo.database.Schema.Table.
+
+Schema.emit([
+    Table("import_rows").identity().text("project"),
+    Table("categories").model().text("label").unique(["project", "label"]),
+    Table("items").model().text("category").text("title")
+        .references(["project", "category"], "categories", ["project", "code"])
+        .index("items_by_category", ["project", "category"])
+]).

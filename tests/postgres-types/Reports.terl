@@ -1,0 +1,25 @@
+/** Check provider-supplied domain and cast metadata on physical rows. */
+module inventory.Reports.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+
+/** A cast function can return NULL even for a required input. */
+pub struct Item { code: String, label: String, quantity: Option[Int], available: Option[Int] }.
+
+/** Read a nested domain, a nullable domain and an explicit function cast. */
+pub items(): Result[List[Item], Error] ->
+    sql[Item] {
+        SELECT code::public.sku AS code, label, quantity, state::bigint AS available
+        FROM stock ORDER BY code
+    }.
+
+/** A write returns the stored domain value and the nullable result of the phase cast. */
+pub struct Balance { sku: String, units: Option[Int], ready: Option[Int] }.
+
+/** Bind a nested text domain and an integer domain on a single stock update. */
+pub restock(code: String, quantity: Int): Result[List[Balance], Error] ->
+    sql[Balance] {
+        UPDATE stock SET quantity = ${quantity} WHERE code = ${code}
+        RETURNING code::public.sku AS sku, quantity AS units, state::bigint AS ready
+    }.

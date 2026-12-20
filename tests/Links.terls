@@ -1,0 +1,81 @@
+#!/usr/bin/env -S terlc run
+import turlo.routing.Links.LinkFilter.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.http.{Request, Response, Router}.
+import std.io.Console.println.
+import turlo.routing.Links.
+import turlo.routing.Links.{RouteFailure, InvalidKey, InvalidExpiry, InvalidOrigin, InvalidSecret}.
+import turlo.routing.Routes.{Route, RouteSet, Get, Delete, MissingParameter, UnknownRoute}.
+import turlo.routing.RouterFilters.RouterFilters.
+import turlo.testing.TestClient.TestClient.
+
+show(request: Request): Response -> Response.text("allowed").
+describe(): Json -> Json.object().
+direct(path: String, query: String): Request ->
+    Request(path = path, query_string = query, headers = [{"host", "shop.test"}, {"x-forwarded-host", "untrusted.test"}]).
+
+run(): Bool ->
+    let routes = RouteSet()
+        .add(Route(Get, "/projects/:project/products/{id:Int}", show, describe).named("products.show"))
+        .add(Route(Delete, "/projects/:project/products/{id:Int}", show, describe).named("products.destroy"));
+    let path = "/projects/alpha/products/7";
+    let key = {project: "alpha", id: 7};
+    let secret = "0123456789abcdef0123456789abcdef";
+    when {
+        Ok(site) <- Links.origin("https://shop.test");
+        Ok(signer) <- site.signing(secret);
+        Ok(other) <- site.signing(secret + "x");
+        Ok(proxy) <- site.behind_proxy("backend:8080");
+        Ok(forwarded) <- proxy.signing(secret);
+        Ok(signed) <- signer.signed(routes, "products.show", key);
+        Some({base, query}) <- signed.split_once("?");
+        Ok(temporary) <- signer.temporary(routes, "products.show", key, 500);
+        Some({_, timed}) <- temporary.split_once("?");
+        Ok(deletion) <- signer.signed(routes, "products.destroy", key)
+    } else { _ -> false };
+    assert(base == "https://shop.test" + path);
+    assert(signed != deletion);
+    assert(site.absolute(routes, "products.show", {project: "a b/é", id: 9}) ==
+        Ok("https://shop.test/projects/a%20b%2F%C3%A9/products/9"));
+    assert(signer.signed(routes, "products.show", {id: 7}) == Err(RouteFailure(reason = MissingParameter(name = "project"))));
+    assert(site.absolute(routes, "unknown", key) == Err(RouteFailure(reason = UnknownRoute(name = "unknown"))));
+    assert(site.absolute(routes, "products.show", {project: "a", id: [7]}) == Err(InvalidKey));
+    assert(signer.temporary(routes, "products.show", key, 0) == Err(InvalidExpiry));
+    assert(site.signing("short") == Err(InvalidSecret));
+    assert(signer.valid_at(direct(path, query), 501));
+    assert(not other.valid_at(direct(path, query), 501));
+    assert(signer.valid_at(direct(path, timed), 499));
+    assert(not signer.valid_at(direct(path, timed), 500));
+    assert(not signer.valid_at(direct(path + "?expires=500", timed.replace("expires=500&", "")), 501));
+    assert(not signer.valid_at(direct(path, timed.replace("500", "600")), 499));
+    assert(not signer.valid_at(direct(path, timed.replace("expires=500&", "")), 499));
+    assert(not signer.valid_at(direct(path, query + "&admin=1"), 1));
+    assert(not signer.valid_at(direct(path, query + "&" + query), 1));
+    assert(not signer.valid_at(direct(path, query + "0"), 1));
+    assert(not signer.valid_at(direct(path.replace("alpha", "beta"), query), 1));
+    assert(not signer.valid_at(direct(path.replace("7", "8"), query), 1));
+    assert(not signer.valid_at(Request(method = "DELETE", path = path, query_string = query, headers = [{"host", "shop.test"}]), 1));
+    assert(not signer.valid_at(Request(path = path, query_string = query, headers = [{"host", "other.test"}]), 1));
+    assert(not forwarded.valid_at(direct(path, query), 1));
+    assert(forwarded.valid_at(Request(path = path, query_string = query, headers = [{"host", "backend:8080"},
+        {"x-forwarded-host", "shop.test"}, {"x-forwarded-proto", "https"}]), 1));
+    assert(not forwarded.valid_at(Request(path = path, query_string = query, headers = [{"host", "backend:8080"},
+        {"x-forwarded-host", "other.test, shop.test"}, {"x-forwarded-proto", "https"}]), 1));
+    assert(not forwarded.valid_at(Request(path = path, query_string = query, headers = [{"host", "backend:8080"},
+        {"x-forwarded-host", "shop.test"}, {"x-forwarded-proto", "http"}]), 1));
+    let client = TestClient(routes.mount(Router().filter(signer)));
+    let gate = LinkFilter("https://shop.test", secret);
+    assert(TestClient(routes.mount(Router().filter(gate))).send(direct(path, query)).status_code() == 200);
+    assert(TestClient(routes.mount(Router().filter(gate.behind_proxy("")))).send(direct(path, query)).status_code() == 503);
+    assert(client.send(direct(path, query)).status_code() == 200);
+    assert(client.send(direct(path, timed)).status_code() == 403);
+    client.send(direct(path, "")).body_text() == Some("{\"error\":\"invalid_signature\"}").
+
+assert(Links.origin("https://user@shop.test") == Err(InvalidOrigin));
+assert(Links.origin("http://shop.test/path") == Err(InvalidOrigin));
+assert(Links.origin("ftp://shop.test") == Err(InvalidOrigin));
+assert(Links.origin("https://shop.test?x") == Err(InvalidOrigin));
+assert(run());
+println("Named scoped links, method and origin binding, expiry, tampering, proxy policy and router filter passed").

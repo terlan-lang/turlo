@@ -1,0 +1,46 @@
+#!/usr/bin/env -S terlc run
+/** Check module-qualified row types, concrete generic arguments and local aliases. */
+import inventory.ReportRows.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+
+type Description = ReportRows.Entry[Option[String]].
+
+/** The returned columns deliberately reverse the struct declaration. */
+quantities(project: String): Result[List[ReportRows.Entry[Int]], Error] ->
+    sql[ReportRows.Entry[Int]] {
+        SELECT quantity AS value, code FROM products
+        WHERE project = ${project} ORDER BY code
+    }.
+
+/** Use the same row declaration on an explicit pool, with nullable text. */
+description(pool: Pool, code: String): Result[Option[Description], Error] ->
+    pool.sql[Description] {
+        SELECT code, product_description AS value FROM products
+        WHERE project = 'gamma' AND code = ${code} LIMIT 1
+    }.
+
+verify(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok([a, _, _, d]) <- quantities("gamma");
+        true <- a.code == "a" and a.value == 5 and d.code == "d" and d.value == 6;
+        Ok([]) <- quantities("missing");
+        Ok(Some(blank)) <- description(pool, "a");
+        true <- blank.code == "a" and blank.value == Some("");
+        Ok(Some(absent)) <- description(pool, "b");
+        true <- absent.code == "b" and absent.value == None;
+        Ok(None) <- description(pool, "missing")
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+assert(verify());
+println("Shared generic SQL row types, column order, nullable aliases and missing rows passed").

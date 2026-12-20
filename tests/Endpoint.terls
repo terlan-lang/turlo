@@ -1,0 +1,45 @@
+#!/usr/bin/env -S terlc run
+import turlo.http.Output.JsonObject.
+import std.core.Result.Ok.
+import std.io.Console.{println}.
+import turlo.http.Output.
+import std.core.Option.Some.
+import std.data.Json.
+import std.http.Request.
+import turlo.http.Endpoints.NonblankInput.
+import turlo.http.Endpoints.
+import turlo.http.Endpoints.JsonEndpoint.
+import turlo.validation.Fields.NonblankText.
+import turlo.http.Output.JsonSuccess.
+import turlo.routing.Routes.Post.
+
+/** A private value must never escape through the public output projection. */
+type Record = {id: Int, title: String, internal: String}.
+
+let row = {id: 42, title: "Test", internal: "hidden"};
+let first = JsonObject[Record]().integer("id", (value: Record) -> value.id);
+let shape = first.text("label", (value: Record) -> value.title);
+assert(first.encode(row).to_string() == "{\"id\":42}");
+assert(shape.encode(row).to_string() == "{\"id\":42,\"label\":\"Test\"}");
+assert(shape.schema().to_string() == "{\"properties\":{\"id\":{\"type\":\"integer\"},\"label\":{\"type\":\"string\"}},\"required\":[\"id\",\"label\"],\"type\":\"object\"}");
+let replaced = shape.text("id", (value: Record) -> value.title);
+assert(replaced.encode(row).to_string() == "{\"id\":\"Test\",\"label\":\"Test\"}");
+assert(replaced.schema().to_string().contains("\"required\":[\"label\",\"id\"]"));
+println("Typed output projection, schema and replacement passed");
+
+let contract = JsonEndpoint[String, Record](
+    input = NonblankInput[String](NonblankText(name = "headline"), (text: String) -> text.trim()),
+    output = shape,
+    success = JsonSuccess(status = 201, description = "Created"),
+    operation = (responses: Json) -> Json.encode({operationId: "create", responses: responses})
+);
+let route = contract.route(Post, "/records", (value: String) -> Ok({id: 42, title: value, internal: "hidden"}));
+let handle = route.handler;
+let describe = route.describe;
+let spec = describe().to_string();
+assert(spec.contains("\"headline\"") and spec.contains("\"201\"") and spec.contains("\"422\"") and spec.contains("\"400\""));
+let created = handle(Request(method = "POST", path = "/records", body = "{\"headline\":\"  Test  \"}"));
+assert(created.status_code() == 201 and created.body_text() == Some(shape.encode(row).to_string()));
+assert(handle(Request(method = "POST", path = "/records", body = "{")).status_code() == 400);
+assert(handle(Request(method = "POST", path = "/records", body = "{}")).status_code() == 422);
+println("Typed endpoint and deferred contract passed").

@@ -1,0 +1,4 @@
+#!/usr/bin/env -S terlc run
+import __DB__.Commands.run.
+
+assert(run()).

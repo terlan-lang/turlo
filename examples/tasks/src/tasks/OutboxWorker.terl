@@ -1,0 +1,123 @@
+/** Consume one task event within a bounded transaction. */
+module tasks.OutboxWorker.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.{Error, Int, Option, Result, String, Unit}.
+import postgres.Driver.connect.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, execute, query_one}.
+import std.io.Console.{eprintln, println}.
+import tasks.Configuration.Settings.
+import turlo.queue.Queue.
+import turlo.queue.Queue.{Idle, Outcome, Processed, Quarantined, RetryPolicy, WorkerExpired, WorkSource}.
+import turlo.database.PostgresSessions.
+import turlo.runtime.Work.
+import turlo.runtime.Work.Budget.
+import turlo.queue.PostgresJobs.{Released, Settlement, attempt, run_claim}.
+type SettlementFailed.
+struct Outbox { pool: Pool, policy: RetryPolicy }.
+
+impl WorkSource for Outbox {
+    (source: Outbox) poll(budget: Budget, attempt: Int): Result[Outcome, Error] ->
+        run_claim(source.pool, (connection) -> consume(connection, budget, source.policy)).
+}.
+
+work(pool: Pool, budget: Budget, maximum: Int): Bool ->
+    when { Ok(worker) <- Queue.worker(3, 100); Ok(policy) <- Queue.retry_policy(5, 100) } else { _ -> false };
+    let source = Outbox(pool = pool, policy = policy);
+    when { true <- maximum == 0 } else {
+        _ -> case worker.work(source, budget, 100, (stats) -> stats.processed + stats.quarantined >= maximum) {
+            Ok(done) -> let _printed = println("Processed " + done.processed.to_string()
+                + " task events, quarantined " + done.quarantined.to_string());
+                done.quarantined == 0;
+            Err(reason) -> let _printed = eprintln(reason.message); false
+        }
+    };
+    case worker.once(source, budget) {
+        Ok(Idle) -> let _printed = println("No pending task event available"); true;
+        Ok(Processed) -> let _printed = println("Processed a task event"); true;
+        Ok(Quarantined) -> let _printed = eprintln("Task event failed permanently. See turlo queue failed"); false;
+        Err(reason) -> let _printed = eprintln(reason.message); false
+    }.
+
+/** Record each committed attempt under its enqueue span. The locked row still has
+ * the previous attempt count in the statement snapshot. Untraced jobs have no parent.
+ */
+settle(connection: Connection, budget: Budget, id: Int, result: Settlement, delay: Int): Result[Settlement, Error] ->
+    let operation = case result {
+        Processed -> "queue.processed";
+        Released -> "queue.released";
+        _ -> "queue.quarantined"
+    };
+    let trace = "WITH traced AS (INSERT INTO task_spans(trace_id,parent_span_id,operation,task_id,attempt) "
+        + "SELECT s.trace_id,s.span_id,'" + operation + "',o.task_id,o.attempts+1 FROM task_outbox o "
+        + "JOIN task_spans s ON s.task_id=o.task_id AND s.operation='queue.enqueue' WHERE o.id=$1) ";
+    let sql = case result {
+        Processed -> "UPDATE task_outbox SET attempts = attempts + 1, processed_at = clock_timestamp() WHERE id = $1";
+        Released -> "UPDATE task_outbox SET attempts = attempts + 1, available_at = clock_timestamp() + $2::bigint * interval '1 millisecond' WHERE id = $1";
+        _ -> "UPDATE task_outbox SET attempts = attempts + 1, failed_at = clock_timestamp() WHERE id = $1"
+    };
+    let params = case result {
+        Released -> [Json.int(id), Json.int(delay)];
+        _ -> [Json.int(id)]
+    };
+    when {
+        Ok(_) <- PostgresSessions.limit_work(connection, budget);
+        Ok(count) <- execute(connection, trace + sql, params)
+    } else { Err(error) -> Err(error) };
+    if {
+        not budget.active() -> Err(Error(WorkerExpired, "Worker deadline exceeded"));
+        count != 1 -> Err(Error(SettlementFailed, "Expected one locked outbox event"));
+        _ -> Ok(result)
+    }.
+
+consume(connection: Connection, budget: Budget, policy: RetryPolicy): Result[Settlement, Error] ->
+    let claim = "SELECT id, task_id, attempts FROM task_outbox WHERE kind = 'task.created' AND message_version = 1 AND processed_at IS NULL "
+        + "AND failed_at IS NULL AND available_at <= CURRENT_TIMESTAMP ORDER BY available_at, id LIMIT 1 FOR UPDATE SKIP LOCKED";
+    when {
+        Ok(_) <- PostgresSessions.limit_work(connection, budget);
+        Ok(pending) <- query_one(connection, claim, [])
+    } else { Err(error) -> Err(error) };
+    when { Some(row) <- pending } else { None -> Ok(Idle) };
+    when {
+        Ok(id) <- row.int("id");
+        Ok(task) <- row.int("task_id");
+        Ok(attempts) <- row.int("attempts")
+    } else { Err(error) -> Err(error) };
+    attempt(connection, budget, policy, attempts, () -> activity(connection, id, task),
+        (state, delay) -> settle(connection, budget, id, state, delay)).
+
+activity(connection: Connection, id: Int, task: Int): Result[Unit, Error] ->
+    let insert = "INSERT INTO task_activity (event_id, task_id) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING";
+    case execute(connection, insert, [Json.int(id), Json.int(task)]) {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(reason)
+    }.
+
+
+timeout(settings: Settings): Option[Int] ->
+    case settings.work_timeout {
+        None -> Some(30_000);
+        Some(value) -> Int.from_string(value)
+    }.
+
+/** Poll once for zero, or wait for the specified number of settlements under
+ * one command deadline. Return false on failure, quarantine or timeout.
+ */
+pub run(settings: Settings, maximum: Int = 0): Bool ->
+    when { true <- maximum >= 0 } else { _ -> false };
+    when { Some(ms) <- timeout(settings); Ok(budget) <- Work.within_ms(ms) }
+    else { _ -> let _printed = eprintln("TURLO_WORK_TIMEOUT_MS must be a positive, representable duration"); false };
+    case settings.database_url {
+        None ->
+            let _ignored = eprintln("Set TERLAN_DATABASE_URL to the tasks database");
+            false;
+        Some(url) ->
+            case connect(url) {
+                Ok(pool) -> work(pool, budget, maximum);
+                Err(reason) ->
+                    let _ignored = eprintln(reason.message);
+                    false
+            }
+    }.
+

@@ -1,0 +1,205 @@
+#!/usr/bin/env -S terlc run
+/** Verify that only the transaction owner can deliver committed model snapshots. */
+import inventory.Warehouse.
+import inventory.Warehouse.{NewWarehouse, WarehouseRecord}.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Connection, Pool, batch_execute}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.events.Events.{Dispatcher, EventQueue, Listener}.
+import turlo.database.PostgresSessions.{AfterCommit, AfterCommitError, Commit, Session, TransactionBound}.
+import turlo.database.PostgresSessions.{SerializationFailure, DeadlockDetected, InvalidCommitAttempts}.
+
+type DeliveryFailed.
+type InvalidDelivery.
+
+/** Verify committed visibility through a separate database connection. */
+struct Observer { reader: Session, path: String, tag: String }.
+
+struct Opened { depot: String }.
+struct CheckVisibility { reader: Session, path: String }.
+struct Spool { path: String }.
+
+impl Listener[Opened] for CheckVisibility {
+    (check: CheckVisibility) handle(event: Opened): Result[Unit, Error] ->
+        when {
+            Ok(Some(found)) <- Warehouse.find_in(check.reader, {tenant: "events", depot: event.depot});
+            true <- found.value.label == "Dock";
+            Ok(_) <- File.append_text(check.path, "E")
+        } else { _ -> Err(Error(InvalidDelivery, "Event preceded commit")) };
+        if {
+            event.depot == "reject" -> Err(Error(DeliveryFailed, "Event listener failed"));
+            _ -> Ok(Unit)
+        }.
+}.
+
+/** One file per queued event in this isolated fixture. */
+impl EventQueue[Opened] for Spool {
+    (queue: Spool) enqueue(event: Opened): Result[Unit, Error] ->
+        case File.append_text(queue.path + "-" + event.depot, event.depot) {
+            Ok(_) -> Ok(Unit);
+            Err(_) -> Err(Error(InvalidDelivery, "Could not enqueue event"))
+        }.
+}.
+
+impl AfterCommit[WarehouseRecord] for Observer {
+    (observer: Observer) committed(record: WarehouseRecord): Result[Unit, Error] ->
+        when {
+            Ok(Some(found)) <- Warehouse.find_in(observer.reader, record.key);
+            true <- found == record;
+            Ok(_) <- File.append_text(observer.path, observer.tag)
+        } else { _ -> Err(Error(InvalidDelivery, "Snapshot unavailable after commit")) };
+        if {
+            record.key.depot == "delivered" -> Err(Error(SerializationFailure, "Listener failed after commit"));
+            observer.tag == "B" and record.key.depot == "stop" -> Err(Error(DeliveryFailed, "Listener failed"));
+            _ -> Ok(Unit)
+        }.
+}.
+
+/** Reject an attempt to commit through a borrowed session before entering the body. */
+nested(connection: Connection): Result[Commit[WarehouseRecord], Error] ->
+    Err(Error(InvalidDelivery, "Nested callback must not run")).
+
+save(owner: Session, connection: Connection, path: String, code: String): Result[Commit[WarehouseRecord], Error] ->
+    let current = owner.borrow(connection);
+    when {
+        Err(Error {code: TransactionBound, message: _}) <- current.commit[WarehouseRecord](connect, nested, attempts = 2);
+        Ok(saved) <- Warehouse.create_in(current, "events", NewWarehouse(code, "Dock"))
+    } else { _ -> Err(Error(InvalidDelivery, "Could not prepare transaction")) };
+    let events = Dispatcher[Opened]().listen(CheckVisibility(reader = owner, path = path)).queued(Spool(path = path));
+    let pending = Commit(saved)
+        .after_commit(Observer(reader = owner, path = path, tag = "A"))
+        .emit(events, Opened(depot = saved.key.depot))
+        .after_commit(Observer(reader = owner, path = path, tag = "B"))
+        .after_commit(Observer(reader = owner, path = path, tag = "C"));
+    if {
+        code == "rollback" -> Err(Error(InvalidDelivery, "Abort transaction"));
+        code == "deferred" -> when { Ok(_) <- batch_execute(connection,
+            "CREATE TEMP TABLE late_check (id int UNIQUE DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP; "
+            + "INSERT INTO late_check VALUES (1), (1)") } else { Err(reason) -> Err(reason) };
+            Ok(pending);
+        _ -> Ok(pending)
+    }.
+
+/** A second pool changes a row after the first snapshot. PostgreSQL rejects
+ * the stale update. A new transaction sees revision two and can finish. */
+compete(owner: Session, peer: Pool, connection: Connection, path: String): Result[Commit[WarehouseRecord], Error] ->
+    when {
+        Ok(_) <- batch_execute(connection, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+        Ok(Some(row)) <- Warehouse.bind(connection, "events").find("contended");
+        Ok(pending) <- save(owner, connection, path, "serialized")
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(InvalidDelivery, "Missing test row")) };
+    let update = "UPDATE warehouses SET revision = revision + 1 WHERE project = 'events' AND code = 'contended'";
+    when { true <- row.revision == 1 } else { _ -> Ok(pending) };
+    when {
+        Ok(_) <- batch_execute(peer, update);
+        Ok(_) <- batch_execute(connection, update)
+    } else { Err(reason) -> Err(reason) };
+    Err(Error(InvalidDelivery, "Expected a serialization failure")).
+
+/** Force a server SQLSTATE at COMMIT after the caller returned its listeners.
+ * The file counts attempts independently of the transaction rollback. */
+defer_abort(owner: Session, connection: Connection, path: String, code: String): Result[Commit[WarehouseRecord], Error] ->
+    let trace = path + "-attempts";
+    let retry = File.exists(trace);
+    when {
+        Ok(_) <- File.append_text(trace, "x");
+        Ok(pending) <- save(owner, connection, path, code)
+    } else { _ -> Err(Error(InvalidDelivery, "Could not stage deferred test")) };
+    when { false <- retry and code == "recovered" } else { _ -> Ok(pending) };
+    when { Ok(_) <- batch_execute(connection,
+        "CREATE TEMP TABLE pending_abort (id int) ON COMMIT DROP; "
+        + "CREATE FUNCTION pg_temp.abort_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        + "RAISE EXCEPTION 'fixture abort' USING ERRCODE = '40P01'; END $$; "
+        + "CREATE CONSTRAINT TRIGGER abort_once AFTER INSERT ON pending_abort DEFERRABLE INITIALLY DEFERRED "
+        + "FOR EACH ROW EXECUTE FUNCTION pg_temp.abort_commit(); INSERT INTO pending_abort VALUES (1)")
+    } else { Err(reason) -> Err(reason) };
+    Ok(pending).
+
+/** Text resembling a database error is still an application failure. */
+refuse(connection: Connection, path: String): Result[Commit[WarehouseRecord], Error] ->
+    when { Ok(_) <- File.append_text(path, "x") } else { _ -> Err(Error(InvalidDelivery, "Trace failed")) };
+    Err(Error(InvalidDelivery, "40001 serialization failure")).
+
+/** The owner alone retries. Rolled back attempts never deliver, including
+ * when a deferred constraint fails after the callback returns successfully. */
+replay(owner: Session, path: String): Bool ->
+    when {
+        Err(Error {code: InvalidCommitAttempts, message: _}) <- Session(None).commit[WarehouseRecord](connect, nested, attempts = 0);
+        Err(Error {code: InvalidDelivery, message: "40001 serialization failure"}) <- owner.commit[WarehouseRecord](connect,
+            (connection) -> refuse(connection, path + "-application"), attempts = 3);
+        Ok("x") <- File.read_text(path + "-application");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(peer) <- connect(url);
+        Ok(_) <- Warehouse.bind(peer, "events").create(NewWarehouse("contended", "Dock"));
+        Ok(_) <- owner.commit[WarehouseRecord](connect, (connection) -> compete(owner, peer, connection, path), attempts = 2);
+        Ok(Some(row)) <- Warehouse.bind(peer, "events").find("contended");
+        true <- row.revision == 2 and File.read_text(path) == Ok("AEBC") and File.read_text(path + "-serialized") == Ok("serialized");
+        _ <- println("Concurrent serialization retry passed");
+        Err(Error {code: DeadlockDetected, message: _}) <- owner.commit[WarehouseRecord](connect,
+            (connection) -> defer_abort(owner, connection, path + "-once", "once"));
+        Ok("x") <- File.read_text(path + "-once-attempts");
+        Err(Error {code: DeadlockDetected, message: _}) <- owner.commit[WarehouseRecord](connect,
+            (connection) -> defer_abort(owner, connection, path + "-limit", "limit"), attempts = 2);
+        Ok("xx") <- File.read_text(path + "-limit-attempts");
+        false <- File.exists(path + "-limit");
+        false <- File.exists(path + "-limit-limit");
+        Ok(None) <- Warehouse.bind(peer, "events").find("limit");
+        Ok(_) <- owner.commit[WarehouseRecord](connect, (connection) -> defer_abort(owner, connection, path, "recovered"), attempts = 3);
+        Ok("xx") <- File.read_text(path + "-attempts");
+        Ok("recovered") <- File.read_text(path + "-recovered");
+        Ok("AEBCAEBC") <- File.read_text(path);
+        Err(AfterCommitError {cause: failed}) <- owner.commit[WarehouseRecord](connect,
+            (connection) -> save(owner, connection, path, "delivered"), attempts = 3);
+        true <- failed.code == SerializationFailure;
+        Ok(Some(_)) <- Warehouse.bind(peer, "events").find("delivered")
+    } else { _ -> false };
+    File.read_text(path) == Ok("AEBCAEBCA").
+
+exercise(owner: Session, path: String): Bool ->
+    when {
+        Err(Error {code: InvalidDelivery, message: "Abort transaction"}) <- owner.commit[WarehouseRecord](connect,
+            (connection) -> save(owner, connection, path, "rollback"));
+        Err(Error {code: _, message: message}) <- owner.commit[WarehouseRecord](connect,
+            (connection) -> save(owner, connection, path, "deferred"));
+        true <- message.contains("duplicate key");
+        Ok(None) <- Warehouse.find_in(owner, {tenant: "events", depot: "rollback"});
+        Ok(None) <- Warehouse.find_in(owner, {tenant: "events", depot: "deferred"});
+        false <- File.exists(path);
+        false <- File.exists(path + "-rollback");
+        false <- File.exists(path + "-deferred");
+        _ <- println("Rollback and deferred failure passed");
+        Ok(first) <- owner.commit[WarehouseRecord](connect, (connection) -> save(owner, connection, path, "ok"));
+        true <- first.key.depot == "ok" and File.read_text(path) == Ok("AEBC");
+        Ok("ok") <- File.read_text(path + "-ok");
+        _ <- println("Event and queue order passed");
+        Err(AfterCommitError {cause: reason}) <- owner.commit[WarehouseRecord](connect,
+            (connection) -> save(owner, connection, path, "reject"));
+        true <- reason.code == DeliveryFailed and reason.message == "Event listener failed";
+        false <- File.exists(path + "-reject");
+        Ok(Some(_)) <- Warehouse.find_in(owner, {tenant: "events", depot: "reject"});
+        _ <- println("Event refusal passed");
+        Err(AfterCommitError {cause: later}) <- owner.commit[WarehouseRecord](connect,
+            (connection) -> save(owner, connection, path, "stop"));
+        true <- later.code == DeliveryFailed and later.message == "Listener failed";
+        Ok("stop") <- File.read_text(path + "-stop");
+        Ok(Some(found)) <- Warehouse.find_in(owner, {tenant: "events", depot: "stop"})
+    } else { _ -> false };
+    found.value.label == "Dock" and File.read_text(path) == Ok("AEBCAEAEB").
+
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Ok(owner) <- Session(Environment.get("TERLAN_DATABASE_URL")).pooled(connect);
+        Ok(root) <- Directory.create_temporary("turlo-commit")
+    } else { _ -> false };
+    let passed = exercise(owner, root + "/events") and replay(owner, root + "/retry");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Commit ownership, bounded retries, rollback, deferred failure, event order, queue handoff and post-commit errors passed").

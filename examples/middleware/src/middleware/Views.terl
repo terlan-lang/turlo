@@ -1,0 +1,25 @@
+/** Serve a typed Terlan page from an ordinary application handler. */
+module middleware.Views.
+
+import std.core.Result.{Err, Ok}.
+import std.http.{Request, Response}.
+import turlo.http.Parameters.QueryParameter.
+import turlo.http.Parameters.
+import turlo.http.Parameters.TextParameter.
+
+template PageLayout from "./page-layout.terl.html" {
+    title: String,
+    description: String,
+}.
+
+template Greeting from "./greeting.terl.html" {
+    title: String,
+    name: String,
+}.
+
+/** Keep request values as plain text so Terlan escapes interpolations. */
+pub greeting(request: Request): Response ->
+    case QueryParameter("name").required(request, TextParameter) {
+        Err(_) -> Response.text("A name is required", 422);
+        Ok(name) -> Response.html(Greeting(title = "Welcome", name = name))
+    }.

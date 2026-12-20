@@ -1,0 +1,21 @@
+/** Define request admission and response transformation hooks for the standard HTTP router. */
+module turlo.routing.Middleware.
+
+import std.http.{Request, Response}.
+import std.http.Router.MiddlewareResult.
+
+/** Request filters run in declaration order and may stop dispatch with Respond. */
+pub trait RequestFilter[Filter] {
+    /** Return Continue to allow the next filter or handler to run, or Respond to short-circuit
+     * dispatch with an HTTP response.
+     */
+    (filter: Filter) inspect(request: Request): MiddlewareResult.
+}.
+
+/** Response filters run in reverse declaration order, including early responses. */
+pub trait ResponseFilter[Filter] {
+    /** Return the response to pass to the next outer filter. The original request is available
+     * even when admission stopped early.
+     */
+    (filter: Filter) transform(request: Request, response: Response): Response.
+}.

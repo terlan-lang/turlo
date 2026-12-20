@@ -1,0 +1,144 @@
+/** Scope concurrent application work to a VM actor and one request-aware deadline. */
+module turlo.runtime.Tasks.
+
+import std.collections.{List, Map}.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.vm.{Message, Process}.
+import std.vm.Process.Process.
+import turlo.runtime.Work.Budget.
+
+/** Parallelism must be at least one. */
+pub type InvalidParallelism.
+/** The scope reached its deadline or its request was cancelled. */
+pub type TaskExpired.
+/** An ordered result could not be assembled from the returned messages. */
+type IncompleteScope.
+
+/** A reusable limit on the number of active callbacks per map operation. */
+pub struct Parallel { #limit: Int }.
+
+/** Validate the limit before starting any actors. */
+pub parallel(limit: Int): Result[Parallel, Error] ->
+    if {
+        limit < 1 -> Err(Error(InvalidParallelism, "Task concurrency must be positive"));
+        _ -> Ok(Parallel { #limit: limit })
+    }.
+
+/** An owned callback transferred once to the shared VM entry. */
+struct Action { call: () -> Unit }.
+
+/** Internal VM entry for task callbacks. Yield to the serving scheduler
+ * before starting application work so the sender can return its response.
+ */
+pub spawn_27851(): Unit ->
+    let task = Message.unwrap[Action](Process.receive[Action]());
+    _ <- Process.yield_now();
+    let call = task.call;
+    call().
+
+/** Launch a request child. Each closure receives a copy of its captured values. */
+fork[T](_witness: T, call: () -> Unit): Process[Action] ->
+    let actor = Process.entry[Action](27851).spawn();
+    _ <- Process.send[Action](actor, Message.wrap[Action](Action(call = call)));
+    actor.
+
+/** Input position and the outcome sent back to the dedicated coordinator. */
+struct Reply[T] { index: Int, result: Result[T, Error] }.
+/** Track each admitted callback until its reply or scope cancellation. */
+struct RunningTask { index: Int, actor: Process[Action] }.
+/** Only the coordinator delivers this final message to the caller. */
+struct Completed[T] { result: Result[List[T], Error] }.
+
+/** Use one error for host cancellation and elapsed local deadlines. */
+expired(): Error -> Error(TaskExpired, "Task deadline exceeded").
+
+/** Return a callback's outcome to the actor that assigned the position. */
+reply[T](owner: Process[Reply[T]], index: Int, result: Result[T, Error]): Unit ->
+    Process.send[Reply[T]](owner, Message.wrap[Reply[T]](Reply[T](index = index, result = result))).
+
+/** Wake an otherwise blocked coordinator even if a child never replies. */
+alarm[T](owner: Process[Reply[T]], budget: Budget): Unit ->
+    let left = budget.remaining_ms();
+    if {
+        left <= 0 -> reply[T](owner, -1, Err(expired()));
+        _ -> _ <- Process.sleep(Process.timer(left)); alarm[T](owner, budget)
+    }.
+
+/** Request cancellation only for callbacks without a collected reply. */
+cancel_all(running: List[RunningTask]): Unit ->
+    case running {
+        [] -> Unit;
+        [task | rest] -> _ <- Process.cancel[Action](task.actor); cancel_all(rest)
+    }.
+
+/** Prepend completed values from the last input position to the first. */
+ordered[T](values: Map[Int, T], count: Int, result: List[T]): Result[List[T], Error] ->
+    if {
+        count == 0 -> Ok(result);
+        _ -> case values.get(count - 1) {
+            None -> Err(Error(IncompleteScope, "Missing task result"));
+            Some(value) -> ordered[T](values, count - 1, [value | result])
+        }
+    }.
+
+/** Recheck the shared budget after the child has received the callback. */
+apply_one[A, B](owner: Process[Reply[B]], index: Int, item: A, budget: Budget,
+    work: (A, Budget) -> Result[B, Error]): Unit ->
+    if {
+        budget.active() -> reply[B](owner, index, work(item, budget));
+        _ -> reply[B](owner, index, Err(expired()))
+    }.
+
+/** Refill one free slot at a time and store completions by their original positions. */
+collect[A, B](owner: Process[Reply[B]], remaining: List[A], index: Int, slots: Int,
+    running: List[RunningTask], values: Map[Int, B], budget: Budget,
+    work: (A, Budget) -> Result[B, Error]): Result[List[B], Error] ->
+    when { true <- budget.active() } else { _ -> _ <- cancel_all(running); Err(expired()) };
+    if {
+        slots > 0 and not remaining.is_empty() ->
+            when { [item | rest] <- remaining } else { _ -> _ <- cancel_all(running); Err(Error(IncompleteScope, "Missing input")) };
+            let actor = fork[A](item, () -> apply_one[A, B](owner, index, item, budget, work));
+            let child = RunningTask(index = index, actor = actor);
+            collect[A, B](owner, rest, index + 1, slots - 1, [child | running], values, budget, work);
+        running.is_empty() -> ordered[B](values, index, List[B]());
+        _ -> let done = Message.unwrap[Reply[B]](Process.receive[Reply[B]]());
+            let active = [task | task <- running, task.index != done.index];
+            case done.result {
+                Err(reason) -> _ <- cancel_all(active); Err(reason);
+                Ok(value) -> let _stored = values.put(done.index, value);
+                    collect[A, B](owner, remaining, index, slots + 1, active, values, budget, work)
+            }
+    }.
+
+/** The caller sees one completion. Late sibling replies stay in this actor's mailbox. */
+coordinate[A, B](caller: Process[Completed[B]], inputs: List[A], limit: Int,
+    budget: Budget, work: (A, Budget) -> Result[B, Error]): Unit ->
+    let owner = Process.current[Reply[B]]();
+    let timer = fork[Budget](budget, () -> alarm[B](owner, budget));
+    let result = collect[A, B](owner, inputs, 0, limit, List[RunningTask](), Map[Int, B](), budget, work);
+    _ <- Process.cancel[Action](timer);
+    Process.send[Completed[B]](caller, Message.wrap[Completed[B]](Completed[B](result = result))).
+
+/** Evaluate callbacks concurrently and return results in input order. The first received
+ * error cancels active siblings and drops waiting work. Each callback owns its resources.
+ * Use the supplied budget for I/O and open actor-local handles inside the callback.
+ */
+pub (scope: Parallel) map[A, B](inputs: List[A], budget: Budget,
+    work: (A, Budget) -> Result[B, Error]): Result[List[B], Error] ->
+    when { true <- budget.active() } else { _ -> Err(expired()) };
+    when { false <- inputs.is_empty() } else { _ -> Ok(List[B]()) };
+    let caller = Process.current[Completed[B]]();
+    let _owner = fork[Parallel](scope, () -> coordinate[A, B](caller, inputs, scope.#limit, budget, work));
+    let done = Message.unwrap[Completed[B]](Process.receive[Completed[B]]());
+    done.result.
+
+/** Run a callback outside the current request lifetime. It may start immediately
+ * and continue after the HTTP response. Capture only owned values. The child has
+ * no request deadline, trace or transaction. Bound waits inside the callback.
+ * Shutdown or worker failure may discard the work. Use a queue for durable effects.
+ */
+pub background(work: () -> Unit): Unit ->
+    let actor = Process.entry[Action](27851).spawn_detached();
+    Process.send[Action](actor, Message.wrap[Action](Action(call = work))).

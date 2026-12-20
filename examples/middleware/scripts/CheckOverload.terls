@@ -1,0 +1,128 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Int.
+import std.collections.List.
+import std.data.Json.
+import std.io.File.
+import std.time.Clock.
+import std.core.Result.Ok.
+import std.core.String.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Process}.
+
+/** Three simultaneous slow requests compete for one execution slot. */
+saturate(base: String, policy: String): Bool ->
+    let slow = base + "/verbs/slow";
+    when { Ok(output) <- Process.command("curl").with_arguments([
+        "--disable", "--silent", "--show-error", "--noproxy", "*",
+        "--parallel", "--parallel-immediate", "--max-time", "9", "--write-out", "%{http_code}",
+        "--output", "/dev/null", slow, "--output", "/dev/null", slow, "--output", "/dev/null", slow
+    ]).with_timeout_ms(11000).run() } else { _ -> false };
+    let expected = if { policy == "queue" -> "503200200"; _ -> "503503200" };
+    if {
+        output.status == 0 and output.stdout == expected -> true;
+        _ -> let _printed = eprintln(policy + " received " + output.stdout + output.stderr); false
+    }.
+
+healthy(base: String): Bool ->
+    when { Ok(output) <- Process.command("curl").with_arguments([
+        "--disable", "--silent", "--fail", "--noproxy", "*", "--max-time", "1", base + "/public"
+    ]).with_timeout_ms(2000).run() } else { _ -> false };
+    output.status == 0 and output.stdout.contains("accepted").
+
+disconnect(base: String): Bool ->
+    when { Ok(output) <- Process.command("curl").with_arguments([
+        "--disable", "--silent", "--noproxy", "*", "--max-time", "0.3", base + "/verbs/slow"
+    ]).with_timeout_ms(2000).run() } else { _ -> false };
+    output.status == 28.
+
+/** With two curl transfers allowed, the short stream must time out before
+ * the ordinary request starts. The long stream remains connected throughout.
+ */
+stream_handoff(base: String): Bool ->
+    when { Ok(output) <- Process.command("curl").with_arguments([
+        "--disable", "--silent", "--parallel", "--parallel-immediate", "--parallel-max", "2",
+        "--noproxy", "*", "--limit-rate", "512", "--max-time", "2",
+        "--output", "/dev/null", "--write-out", "long-%{http_code}", base + "/live/feed/long",
+        "--next", "--silent", "--noproxy", "*", "--max-time", "0.5",
+        "--output", "/dev/null", "--write-out", "short-%{http_code}", base + "/live/feed/short",
+        "--next", "--silent", "--noproxy", "*", "--max-time", "1",
+        "--output", "/dev/null", "--write-out", "ordinary-%{http_code}", base + "/public"
+    ]).with_timeout_ms(5000).run() } else { _ -> false };
+    if {
+        output.stdout == "short-200ordinary-200long-200" -> true;
+        _ -> let _printed = eprintln(output.stdout + output.stderr); false
+    }.
+
+/** Missing fields cannot accidentally pass an expected zero check. */
+number(value: Json, name: String): Int ->
+    when { Ok(field) <- value.get(name); Ok(count) <- field.as_int() } else { _ -> -1 };
+    count.
+
+/** Match actual pressure, then require capacity to return without losing totals. */
+matches(report: Json, policy: String, busy: Bool): Bool ->
+    when {
+        Ok(protocol) <- report.get("protocol");
+        Ok(routers) <- report.get("routers");
+        Ok(router) <- routers.get("middleware.Http");
+        Ok(mode) <- router.get("policy");
+        Ok(label) <- mode.as_string()
+    } else { _ -> false };
+    let queued = if { policy == "queue" -> 1; _ -> 0 };
+    let active = if { busy -> 1; _ -> 0 };
+    let reserved = number(protocol, "reserved");
+    label == policy and number(router, "activeLimit") == 1 and number(router, "waitingLimit") == queued
+        and number(router, "active") == active and number(router, "waiting") == active * queued
+        and number(router, "peakActive") == 1 and number(router, "peakWaiting") == queued
+        and number(router, "queued") == queued and number(router, "abandoned") == 0
+        and number(router, "rejected") == 2 - queued
+        and number(router, "admitted") == (if { busy -> 2; _ -> 3 + queued })
+        and number(protocol, "capacity") > 0 and number(protocol, "fullSchedulers") == 0
+        and reserved <= number(protocol, "capacity")
+        and (if { busy -> reserved >= 1 + queued; _ -> reserved == 0 }).
+
+/** Ignore unrelated server diagnostics and partially written log lines. */
+observed(lines: List[String], policy: String, busy: Bool): Bool ->
+    case lines {
+        [] -> false;
+        [line | rest] -> when {
+            Some({"", text}) <- line.split_once("terlc serve: pressure ");
+            Ok(report) <- Json.parse(text);
+            true <- matches(report, policy, busy)
+        } else { _ -> observed(rest, policy, busy) };
+        true
+    }.
+
+/** Signal the fixture after all three requests finish and wait for its idle sample. */
+recovered(root: String, pid: String, policy: String, left: Int): Bool ->
+    when {
+        true <- left > 0;
+        Some(id) <- Int.from_string(pid);
+        true <- id > 1;
+        Ok(result) <- Process.command("kill").with_arguments(["-USR1", id.to_string()]).with_timeout_ms(1000).run();
+        0 <- result.status
+    } else { _ -> false };
+    let _wait = Clock.sleep_ms(60);
+    when { Ok(log) <- File.read_text(root + "/server.log") } else { _ -> false };
+    let lines = log.split("\n");
+    if {
+        observed(lines, policy, false) -> observed(lines, policy, true);
+        _ -> recovered(root, pid, policy, left - 1)
+    }.
+
+/** Start sampling only after the script has compiled and the application is warm. */
+check(): Bool ->
+    when {
+        Some(base) <- Arguments.get(0);
+        Some(policy) <- Arguments.get(1);
+        Some(root) <- Arguments.get(2);
+        Some(pid) <- Arguments.get(3);
+        true <- healthy(base);
+        Ok(_) <- File.write_text(root + "/ready", "ready")
+    } else { _ -> false };
+    saturate(base, policy) and healthy(base) and recovered(root, pid, policy, 10)
+        and disconnect(base) and healthy(base)
+        and (policy != "queue" or stream_handoff(base)) and healthy(base).
+
+assert(check());
+println("Live admission counters, protocol capacity, saturation, completion and disconnect recovery passed").

@@ -1,0 +1,250 @@
+/** Compose typed JSON decoders, indexed field errors and OpenAPI 3.1 schemas. */
+module turlo.validation.JsonRules.
+
+import std.collections.List.
+import std.core.{Option, Result}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.core.Int.{to_string}.
+import std.data.Json.
+import turlo.http.Endpoints.JsonInput.
+import turlo.validation.Fields.NonblankText.
+import turlo.validation.Input.{InputError, InvalidFields, MalformedJson, error_body}.
+import turlo.http.OpenApi.
+import turlo.validation.Validation.{FieldError, Validation, ValueRule, error_schema}.
+
+/** A typed decoder and its input schema. Paths are relative to the enclosing object or array. */
+pub struct Rule[T] {
+    #decode: (Json, String) -> Result[T, Validation],
+    #schema: Json,
+}.
+
+/** Keep the reader and schema together through generic composition. */
+constructor Rule[T] {
+    /** Bind decoding and documentation together. */
+    (reader: (Json, String) -> Result[T, Validation], schema: Json): Rule[T] ->
+        Rule { #decode: reader, #schema: schema }
+}.
+
+/** Distinguish a root failure from a missing named field. */
+failure(path: String, code: String): Validation ->
+    let name = if { path == "" -> "$"; _ -> path };
+    Validation(errors = [FieldError(field = name, code = code)]).
+
+/** Append one property or zero-based array index. */
+child(path: String, name: String): String ->
+    if { path == "" -> name; _ -> path + "." + name }.
+
+/** Read a scalar without coercing JSON numbers, booleans or null to strings. */
+read_text(value: Json, path: String): Result[String, Validation] ->
+    case value.as_string() {
+        Ok(text) -> if { text.trim().is_empty() -> Err(failure(path, "blank")); _ -> Ok(text) };
+        Err(_) -> Err(failure(path, if { value.is_null() -> "null"; _ -> "string" }))
+    }.
+
+/** Require nonblank text and preserve the supplied whitespace. */
+pub type TextRule = Rule[String].
+
+/** Use the nonblank text constraint for decoding and OpenAPI. */
+pub constructor TextRule {
+    /** Require nonblank text. */
+    (): TextRule ->
+        Rule[String]((value: Json, path: String) -> read_text(value, path), NonblankText(name = "").property_schema())
+}.
+
+/** Evaluate the integer rule at the current input path. */
+read_integer(minimum: Int, value: Json, path: String): Result[Int, Validation] ->
+    case value.as_int() {
+        Err(_) -> Err(failure(path, if { value.is_null() -> "null"; _ -> "integer" }));
+        Ok(number) -> if { number < minimum -> Err(failure(path, "minimum")); _ -> Ok(number) }
+    }.
+
+/** Require a JSON integer at or above the inclusive minimum. */
+pub type IntegerRule = Rule[Int].
+
+/** Validate signed integers and publish their accepted range. */
+pub constructor IntegerRule {
+    /** Set the inclusive minimum or accept the full integer range. */
+    (minimum: Int = -9223372036854775807 - 1): IntegerRule ->
+        Rule[Int]((value: Json, path: String) -> read_integer(minimum, value, path),
+            Json.encode({"type": "integer", minimum: minimum, maximum: 9223372036854775807})
+        )
+}.
+
+/** Run a nested decoder at its enclosing field path. */
+read_at[T](rule: Rule[T], body: Json, path: String): Result[T, Validation] ->
+    let decode = rule.#decode;
+    decode(body, path).
+
+/** Read one complete parsed JSON value. Invalid input returns all field violations. */
+pub (rule: Rule[T]) read(value: Json): Result[T, Validation] ->
+    read_at(rule, value, "").
+
+/** Return the input schema without running the decoder or any application code. */
+pub (rule: Rule[T]) schema(): Json -> rule.#schema.
+
+/** Evaluate the required rule at the current input path. */
+read_required[T](rule: Rule[T], name: String, body: Json, path: String): Result[T, Validation] ->
+    when { Ok(_) <- body.object_length() } else { _ -> Err(failure(path, "object")) };
+    let field = child(path, name);
+    case body.get(name) {
+        Err(_) -> Err(failure(field, "required"));
+        Ok(value) -> read_at(rule, value, field)
+    }.
+
+/** Require this rule at a named property. Undeclared properties never enter the typed result. */
+pub (rule: Rule[T]) required(name: String): Rule[T] ->
+    Rule[T]((body: Json, path: String) -> read_required[T](rule, name, body, path),
+        OpenApi.object_schema(Json.object().put(name, rule.#schema), [name])
+    ).
+
+/** Merge repeated structural errors once, preserving left-to-right field order. */
+join[T, U, V](rule: Rule[T], other: Rule[U], build: (T, U) -> V, body: Json, path: String): Result[V, Validation] ->
+    let first = read_at(rule, body, path);
+    let second = read_at(other, body, path);
+    case first {
+        Ok(a) -> case second { Ok(b) -> Ok(build(a, b)); Err(report) -> Err(report) };
+        Err(left) -> case second {
+            Ok(_) -> Err(left);
+            Err(right) -> Err(Validation(errors = left.errors.concat(right.errors.subtract(left.errors))))
+        }
+    }.
+
+/** Decode both parts against the same value. Build a domain value only after both succeed. */
+pub (rule: Rule[T]) combine[U, V](other: Rule[U], build: (T, U) -> V): Rule[V] ->
+    Rule[V]((body: Json, path: String) -> join[T, U, V](rule, other, build, body, path),
+        Json.encode({allOf: [rule.#schema, other.#schema]})
+    ).
+
+/** Traverse backwards to prepend each result and its errors in wire order. */
+elements[T](rule: Rule[T], body: Json, path: String, count: Int,
+    items: List[T], errors: List[FieldError]): Result[List[T], Validation] ->
+    if {
+        count == 0 -> Validation(errors = errors).finish(items);
+        _ ->
+            let index = count - 1;
+            when { Ok(value) <- body.at(index) } else { _ -> Err(failure(path, "array")) };
+            case read_at(rule, value, child(path, index.to_string())) {
+                Ok(item) -> elements(rule, body, path, index, [item | items], errors);
+                Err(report) -> elements(rule, body, path, index, items, report.errors.concat(errors))
+            }
+    }.
+
+/** Evaluate the list rule at the current input path. */
+read_list[T](rule: Rule[T], body: Json, path: String): Result[List[T], Validation] ->
+    case body.length() {
+        Ok(count) -> elements[T](rule, body, path, count, [], []);
+        Err(_) -> Err(failure(path, "array"))
+    }.
+
+/** Decode every array element, retaining its index in any nested field errors. */
+pub (rule: Rule[T]) list(): Rule[List[T]] ->
+    Rule[List[T]]((body: Json, path: String) -> read_list[T](rule, body, path),
+        OpenApi.typed("array").put("items", rule.#schema)
+    ).
+
+/** Evaluate the nullable rule at the current input path. */
+read_nullable[T](rule: Rule[T], body: Json, path: String): Result[Option[T], Validation] ->
+    if {
+        body.is_null() -> Ok(None);
+        _ -> case read_at(rule, body, path) {
+            Ok(value) -> Ok(Some(value));
+            Err(report) -> Err(report)
+        }
+    }.
+
+/** Accept explicit JSON null. Wrap a nullable rule in optional to distinguish null from omission. */
+pub (rule: Rule[T]) nullable(): Rule[Option[T]] ->
+    Rule[Option[T]]((body: Json, path: String) -> read_nullable[T](rule, body, path), Json.encode({anyOf: [rule.#schema, OpenApi.typed("null")]})).
+
+/** A sibling text comparison inside the current object, including each object in a list. */
+struct Condition { sibling: String, expected: String }.
+
+/** An absent or non-string sibling cannot activate a string equality condition. */
+matches(body: Json, condition: Option[Condition]): Bool ->
+    when {
+        Some(test) <- condition;
+        Ok(value) <- body.get(test.sibling);
+        Ok(text) <- value.as_string()
+    } else { _ -> false };
+    text == test.expected.
+
+/** Include the sibling in the condition's required list so absence cannot trigger it. */
+optional_schema(schema: Json, name: String, condition: Option[Condition]): Json ->
+    let base = OpenApi.object_schema(Json.object().put(name, schema), []);
+    case condition {
+        None -> base;
+        Some(test) ->
+            let trigger = Json.object().put(test.sibling, {"const": test.expected});
+            base.put("if", OpenApi.object_schema(trigger, [test.sibling])).put("then", {required: [name]})
+    }.
+
+/** Evaluate the optional rule at the current input path. */
+read_optional[T](rule: Rule[T], name: String, condition: Option[Condition], body: Json, path: String): Result[Option[T], Validation] ->
+    when { Ok(_) <- body.object_length() } else { _ -> Err(failure(path, "object")) };
+    let field = child(path, name);
+    case body.get(name) {
+        Err(_) -> if { matches(body, condition) -> Err(failure(field, "required")); _ -> Ok(None) };
+        Ok(value) -> case read_at(rule, value, field) {
+            Err(report) -> Err(report);
+            Ok(item) -> Ok(Some(item))
+        }
+    }.
+
+/** Decode a present property even if a conditional requirement is inactive. */
+maybe[T](rule: Rule[T], name: String, condition: Option[Condition]): Rule[Option[T]] ->
+    Rule[Option[T]]((body: Json, path: String) -> read_optional[T](rule, name, condition, body, path), optional_schema(rule.#schema, name, condition)).
+
+/** Allow an omitted property. An explicit null must be accepted by the inner rule. */
+pub (rule: Rule[T]) optional(name: String): Rule[Option[T]] ->
+    maybe(rule, name, None).
+
+/** Require the property only when the named sibling equals the supplied string exactly. */
+pub (rule: Rule[T]) required_if(name: String, sibling: String, expected: String): Rule[Option[T]] ->
+    maybe(rule, name, Some(Condition(sibling = sibling, expected = expected))).
+
+/** Replace display text only for the selected code within this rule. */
+display(error: FieldError, code: String, message: String): FieldError ->
+    if {
+        error.code == code -> FieldError(field = error.field, code = code, message = message);
+        _ -> error
+    }.
+
+/** Evaluate the message rule at the current input path. */
+read_message[T](rule: Rule[T], code: String, text: String, body: Json, path: String): Result[T, Validation] ->
+    case read_at(rule, body, path) {
+        Ok(value) -> Ok(value);
+        Err(report) -> Err(Validation(errors = [display(error, code, text) | error <- report.errors]))
+    }.
+
+/** Customize a failure message without changing the path, code or validation order. */
+pub (rule: Rule[T]) message(code: String, text: String): Rule[T] ->
+    Rule[T]((body: Json, path: String) -> read_message[T](rule, code, text, body, path), rule.#schema).
+
+/** Apply domain rules only to successfully decoded values. */
+validated[T, Check](rule: Rule[T], check: ValueRule[Check, T], body: Json, path: String): Result[T, Validation] ->
+    when { Ok(value) <- read_at(rule, body, path) } else { Err(report) -> Err(report) };
+    let name = if { path == "" -> "$"; _ -> path };
+    Validation().check(name, value, check).finish(value).
+
+/** Add an application value rule and describe its constraint for clients. */
+pub (rule: Rule[T]) check[Check](check: ValueRule[Check, T], description: String): Rule[T] ->
+    Rule[T]((body: Json, path: String) -> validated[T, Check](rule, check, body, path),
+        Json.encode({allOf: [rule.#schema], description: description})).
+
+/** Report malformed documents separately from well-formed values rejected by the contract. */
+responses(): Json ->
+    let malformed = OpenApi.typed("object").put("const", error_body(MalformedJson));
+    Json.object().put("400", OpenApi.response("Malformed JSON", malformed))
+        .put("422", OpenApi.response("Invalid fields", error_schema())).
+
+/** Use this rule as a typed endpoint input. Only valid requests reach the action. */
+pub (rule: Rule[T]) input(): JsonInput[T] ->
+    JsonInput[T](
+        decode = (body: Json) -> case rule.read(body) {
+            Ok(value) -> Ok(value);
+            Err(report) -> Err(InvalidFields(report))
+        },
+        schema = () -> rule.schema(),
+        errors = () -> responses()
+    ).

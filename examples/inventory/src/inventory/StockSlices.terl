@@ -1,0 +1,17 @@
+/** Compare PostgreSQL text functions with the generated product query. */
+module inventory.StockSlices.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+
+/** Replacing with an absent backup yields NULL even when the needle is absent. */
+pub struct Slice { code: String, portion: String, changed: String, fallback: Option[String] }.
+
+/** Slice warehouse codes and substitute either a bound value or the backup warehouse. */
+pub slices(project: String, offset_by: Int, width: Int, needle: String, token: String): Result[List[Slice], Error] ->
+    sql[Slice] {
+        SELECT code, substr(warehouse, ${offset_by}, ${width}) AS portion,
+               replace(warehouse, ${needle}, ${token}) AS changed,
+               replace(warehouse, ${needle}, backup) AS fallback
+        FROM products WHERE project = ${project} ORDER BY code
+    }.

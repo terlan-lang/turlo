@@ -1,0 +1,23 @@
+#!/usr/bin/env -S terlc run
+/** Check the exact event order, captured generation and completed responses. */
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.io.Console.println.
+import std.io.File.
+import std.system.Arguments.
+
+verify(): Bool ->
+    when {
+        Some(root) <- Arguments.get(0);
+        Ok(events) <- File.read_text(root + "/events");
+        Ok(first) <- File.read_text(root + "/first.response");
+        Ok(second) <- File.read_text(root + "/second.response");
+        Ok(log) <- File.read_text(root + "/server.log")
+    } else { _ -> false };
+    first == "first" and second == "second"
+        and events == "first start\nfirst finish\nfirst plugin\nfirst two\nfirst one\nsecond start\nsecond finish\nsecond plugin\nsecond two\nsecond one\n"
+        and log.contains("drain complete") and not log.contains("error[serve.")
+        and not File.exists(root + "/app/offline.log").
+
+assert(verify());
+println("Reload and termination stopped the plugin before application cleanup after the held request").

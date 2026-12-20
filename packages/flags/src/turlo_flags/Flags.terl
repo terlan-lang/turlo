@@ -1,0 +1,63 @@
+/** Evaluate feature flags for an explicit subject with per-feature fallback values. */
+module turlo_flags.Flags.
+
+import std.collections.Map.
+import turlo.cache.FeatureFlags.FeatureKey.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+
+/** A named feature and its value when the provider has no applicable setting. */
+pub struct Feature { name: String, fallback: Bool }.
+
+/** Use the same key for plugin registration, provider decisions and persistence. */
+pub impl FeatureKey for Feature {
+    /** Return the stable provider name. The fallback is not part of the identity. */
+    (feature: Feature) feature_name(): String -> feature.name.
+}.
+
+/** An application-selected source of feature decisions for a subject or tenant. */
+pub trait Decisions[Source] {
+    /** Return an explicit decision, None for no setting or Err for an unavailable source. */
+    (source: Source) resolve(name: String, subject: String): Result[Option[Bool], Error].
+}.
+
+/** A selectable decision provider that preserves missing values and errors. */
+pub struct DecisionSource { #resolve: (String, String) -> Result[Option[Bool], Error] }.
+
+/** Bind the provider for runtime selection without evaluating a feature. */
+pub source(provider: Decisions): DecisionSource ->
+    DecisionSource { #resolve: (name: String, subject: String) -> provider.resolve(name, subject) }.
+
+/** Adapt a selected provider to the ordinary feature contract. */
+pub impl Decisions for DecisionSource {
+    /** Forward the exact feature identity and trusted subject. */
+    (source: DecisionSource) resolve(name: String, subject: String): Result[Option[Bool], Error] ->
+        let lookup = source.#resolve;
+        lookup(name, subject).
+}.
+
+/** In-memory settings shared by all subjects using this instance. */
+pub struct Settings { values: Map[String, Bool] }.
+
+/** Evaluate static settings without accessing external services. */
+pub impl Decisions for Settings {
+    /** Look up the exact feature name. This source ignores the subject. */
+    (settings: Settings) resolve(name: String, subject: String): Result[Option[Bool], Error] ->
+        Ok(settings.values.get(name)).
+}.
+
+/** Evaluate a feature for a trusted subject identifier. Only a missing setting uses
+ * the fallback. Preserve provider errors for the caller. Enforce authorization separately.
+ */
+pub (feature: Feature) enabled(subject: String, source: Decisions): Result[Bool, Error] ->
+    case source.resolve(feature.name, subject) {
+        Ok(Some(value)) -> Ok(value);
+        Ok(None) -> Ok(feature.fallback);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Bind the source without performing a lookup. Use this resolver when registering
+ * the feature so missing values and provider failures retain their usual meaning. */
+pub (feature: Feature) using(source: Decisions): (String) -> Result[Bool, Error] ->
+    (subject: String) -> feature.enabled(subject, source).

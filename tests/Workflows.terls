@@ -1,0 +1,278 @@
+#!/usr/bin/env -S terlc run
+/** Run in a generated application. The harness terminates the paused worker. */
+import orders.{Database, Receipt}.
+import orders.Receipt.NewReceipt.
+import std.collections.List.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Pool, Row, query_one, batch_execute, transaction}.
+import turlo.database.PostgresSessions.TransactionSession.
+import std.io.Console.println.
+import std.io.File.
+import std.system.{Arguments, Environment}.
+import std.time.Clock.
+import turlo.workflows.{Workflows, PostgresWorkflows}.
+import turlo.queue.Queue.
+import turlo.orm.Locks.{RowLock, ForShare, ForUpdate, SkipLocked}.
+import turlo.orm.ReadModels.Relation.
+import turlo.runtime.{Tasks, Work}.
+import turlo.workflows.Workflows.{Run, State, Definition, WaitingFor, SleepingUntil, WorkflowCompleted, WorkflowCancelled,
+    Signal, Cancel, Wake, UnsupportedVersion, StaleSignal, ConcurrentAdvance, RunEnded, StillWaiting}.
+import turlo.workflows.PostgresWorkflows.{Ledger, StepHandler, StepPending, StepDone, StepRetry, StepFailed, UnfinishedStep, MissingRun}.
+
+type Purchase.
+type NewPurchase.
+type Rejected.
+struct Write { reject: Bool, pause: Bool }.
+struct Entry { operation: String }.
+
+/** A locking read must use the handler's transaction, including its ORM insert. */
+locked_entry(connection: Connection, project: String, code: String): Result[Option[Entry], Error] ->
+    connection.sql[Entry] {
+        SELECT operation FROM receipts WHERE project = ${project} AND code = ${code}
+        LIMIT 1 FOR UPDATE
+    }.
+
+/** A typed update participates in the workflow's savepoint. */
+record_entry(connection: Connection, project: String, code: String, value: String): Result[List[Entry], Error] ->
+    connection.sql[Entry] {
+        UPDATE receipts SET operation = ${value} WHERE project = ${project} AND code = ${code}
+        RETURNING operation
+    }.
+
+/** Observe only committed work, always through the supplied pool. */
+entries(pool: Pool, project: String): Result[List[Entry], Error] ->
+    pool.sql[Entry] { SELECT operation FROM receipts WHERE project = ${project} ORDER BY code }.
+
+/** Force a uniqueness violation after the handler has already written a receipt. */
+duplicate_entry(connection: Connection, project: String, name: String): Result[List[Entry], Error] ->
+    connection.sql[Entry] {
+        INSERT INTO receipts (project, code, operation) VALUES (${project}, ${name}, 'duplicate')
+        RETURNING operation
+    }.
+
+impl Definition for Purchase {
+    (program: Purchase) version(): Int -> 2.
+    (program: Purchase) resume(run: Run, now_ms: Int): Result[State, Error] ->
+        case run.state { WaitingFor(_) -> Ok(SleepingUntil(now_ms)); _ -> Ok(WorkflowCompleted) }.
+}.
+
+impl Definition for NewPurchase {
+    (program: NewPurchase) version(): Int -> 3.
+    (program: NewPurchase) resume(run: Run, now_ms: Int): Result[State, Error] -> Ok(WorkflowCompleted).
+}.
+
+impl StepHandler for Write {
+    (handler: Write) perform(connection: Connection, run: Run, name: String): Result[String, Error] ->
+        let session = TransactionSession(connection);
+        let project = run.id.to_string();
+        let value = "saved:" + name;
+        when {
+            Ok(saved) <- Receipt.create_in(session, project, NewReceipt(name, name));
+            Ok(Some(locked)) <- locked_entry(connection, project, name);
+            true <- locked.operation == name;
+            Ok([changed]) <- record_entry(connection, project, name, value);
+            Ok(Some(current)) <- Receipt.find_in(session, saved.key);
+            true <- current.value.operation == value and changed.operation == value
+        } else { _ -> Err(Error(Rejected, "Receipt unavailable in step transaction")) };
+        if {
+            handler.pause ->
+                when { Some(path) <- Environment.get("TURLO_WORKER_READY"); Ok(_) <- File.append_text(path, name) }
+                else { _ -> Err(Error(Rejected, "Missing worker signal")) };
+                let _wait = Clock.sleep_ms(60000);
+                Err(Error(Rejected, "Expected termination"));
+            handler.reject and name == "wait" ->
+                case duplicate_entry(connection, project, name) {
+                    Err(reason) -> Err(reason);
+                    Ok(_) -> Ok("Unexpected duplicate")
+                };
+            handler.reject -> Err(Error(Rejected, "Roll back"));
+            name == "invoice" or name == "packing" ->
+                when { Ok(_) <- query_one(connection, "SELECT meet() AS ready", []) } else { Err(reason) -> Err(reason) };
+                Ok("saved:" + name);
+            _ -> Ok("saved:" + name)
+        }.
+}.
+
+open_ledger(url: String): Result[Ledger, Error] ->
+    when { Ok(pool) <- Database.connect_default(url) } else { Err(reason) -> Err(reason) };
+    Ok(Ledger(pool = pool, workflow = "purchase")).
+
+setup(store: Ledger): Bool ->
+    let sql = "CREATE SEQUENCE entrants; "
+        + "CREATE FUNCTION meet() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('entrants'); "
+        + "FOR i IN 1..500 LOOP IF (SELECT last_value FROM entrants)>=2 THEN RETURN true; END IF; "
+        + "PERFORM pg_sleep(0.01); END LOOP; RAISE EXCEPTION 'missing parallel worker'; END $$";
+    when {
+        Ok(_) <- batch_execute(store.pool, sql);
+        Ok(first) <- store.start_once(1, WaitingFor("approve"), Purchase);
+        Ok(again) <- store.start_once(1, WaitingFor("changed"), Purchase);
+        true <- first == again;
+        Err(Error {code: UnsupportedVersion, message: _}) <- store.start_once(1, WaitingFor("approve"), NewPurchase);
+        Err(Error {code: ConcurrentAdvance, message: _}) <- Workflows.start(1, WaitingFor("approve"), Purchase, store)
+    } else { _ -> false };
+    true.
+
+pause_worker(store: Ledger): Bool ->
+    when {
+        Ok(run) <- store.inspect(1);
+        Ok(policy) <- Queue.retry_policy(2, 0);
+        Ok(_) <- store.plan(run, ["reserve","send"]);
+        Ok(StepDone("saved:reserve")) <- store.step(run, "reserve", policy, Write(reject = false, pause = false));
+        Ok(_) <- store.step(run, "send", policy, Write(reject = false, pause = true))
+    } else { _ -> false };
+    false.
+
+/** Decode the selected run identity for a lock probe. */
+read_id(row: Row): Result[Int, Error] -> row.int("id").
+
+/** Probe a running step from a second session. Readers can share the head,
+ * advances must wait, and only the claimed step is exclusively locked. */
+lock_scope(connection: Connection): Result[Bool, Error] ->
+    let runs = Relation[Int]("turlo_runs");
+    let steps = Relation[Int]("turlo_steps");
+    let revisions = Relation[Int]("turlo_revisions");
+    let head = runs.scoped(runs.integer("id").equal_to(1));
+    let revision = revisions.scoped(revisions.integer("id").equal_to(1)).filter(revisions.integer("revision").equal_to(1));
+    let work = steps.scoped(steps.integer("id").equal_to(1)).filter(steps.integer("revision").equal_to(1));
+    let shared = RowLock(connection, ForShare, SkipLocked);
+    let exclusive = RowLock(connection, ForUpdate, SkipLocked);
+    when {
+        Ok(_) <- batch_execute(connection, "SET LOCAL lock_timeout = '2s'");
+        Ok(["reserve"]) <- Receipt.bind(connection, "1").query().select(Receipt.column_code());
+        Ok(Some(1)) <- runs.fields(["id"]).first_locked(shared, head, read_id);
+        Ok(None) <- runs.fields(["id"]).first_locked(exclusive, head, read_id);
+        Ok(Some(1)) <- revisions.fields(["id"]).first_locked(exclusive, revision, read_id);
+        Ok(None) <- steps.fields(["id"]).first_locked(shared, work.filter(steps.text("name").equal_to("send")), read_id);
+        Ok(Some(1)) <- steps.fields(["id"]).first_locked(exclusive, work.filter(steps.text("name").equal_to("reserve")), read_id)
+    } else { Err(reason) -> Err(reason); _ -> Ok(false) };
+    Ok(true).
+
+resume_worker(store: Ledger, url: String): Bool ->
+    let handler = Write(reject = false, pause = false);
+    let other = Ledger(pool = store.pool, workflow = "other");
+    when {
+        Ok(run) <- store.inspect(1);
+        Err(Error {code: MissingRun, message: _}) <- other.inspect(1);
+        Err(Error {code: MissingRun, message: _}) <- other.start_once(1, WaitingFor("approve"), Purchase);
+        Ok(policy) <- Queue.retry_policy(2, 0);
+        Ok(Some(pending)) <- store.inspect_step(run, "send");
+        StepPending <- pending.result;
+        Err(Error {code: UnfinishedStep, message: _}) <- store.send(1, Signal(2,1,"approve"), Purchase);
+        Ok(StepDone("saved:reserve")) <- store.step(run, "reserve", policy, Write(reject = true, pause = false));
+        Ok(StepDone("saved:send")) <- store.step(run, "send", policy, handler);
+        Ok(scope) <- Tasks.parallel(2);
+        Ok(budget) <- Work.within_ms(20000);
+        Ok([StepDone("saved:invoice"), StepDone("saved:packing")]) <- store.parallel_steps(scope, budget,
+            () -> open_ledger(url), run, ["invoice","packing"], policy, handler)
+    } else { _ -> false };
+    when {
+        Ok(StepRetry(_)) <- store.step(run, "retry", policy, Write(reject = true, pause = false));
+        Err(Error {code: UnfinishedStep, message: _}) <- store.send(1, Signal(2,1,"approve"), Purchase);
+        Ok(StepDone("saved:retry")) <- store.step(run, "retry", policy, handler);
+        Ok(Some(info)) <- store.inspect_step(run, "retry");
+        2 <- info.attempts;
+        Err(Error {code: UnsupportedVersion, message: _}) <- store.send(1, Signal(3,1,"approve"), Purchase);
+        Err(Error {code: StaleSignal, message: _}) <- store.send(1, Signal(2,2,"approve"), Purchase);
+        Ok(_) <- store.send(1, Signal(2,1,"approve"), Purchase);
+        Err(Error {code: ConcurrentAdvance, message: _}) <- store.step(run, "stale", policy, handler);
+        Ok(None) <- other.wake_due(Purchase);
+        Ok(Some(done)) <- store.wake_due(Purchase);
+        WorkflowCompleted <- done.state;
+        Ok(existing) <- store.start_once(1, WaitingFor("approve"), Purchase);
+        true <- existing == done;
+        Ok(None) <- store.wake_due(Purchase);
+        Ok(Some(old)) <- store.revision(1, 1);
+        Ok(Some(saved)) <- store.inspect_step(old, "reserve");
+        1 <- saved.attempts;
+        Ok(["invoice", "packing", "reserve", "retry", "send"]) <- Receipt.bind(store.pool, "1").query().select(Receipt.column_code())
+    } else { _ -> false };
+    true.
+
+cancel_run(store: Ledger): Bool ->
+    let handler = Write(reject = true, pause = false);
+    when {
+        Ok(run) <- Workflows.start(2, SleepingUntil(4102444800000), Purchase, store);
+        Err(Error {code: StillWaiting, message: _}) <- store.send(2, Wake, Purchase);
+        Err(Error {code: ConcurrentAdvance, message: _}) <- run.advance(Wake, 4102444800000, Purchase, store);
+        Ok(None) <- store.revision(2, 2);
+        Ok(policy) <- Queue.retry_policy(2, 60000);
+        Ok(StepRetry(at)) <- store.step(run, "backoff", policy, handler);
+        Ok(StepRetry(again)) <- store.step(run, "backoff", policy, handler);
+        true <- at == again;
+        Ok(once) <- Queue.retry_policy(1, 0);
+        Ok(StepFailed) <- store.step(run, "failed", once, handler);
+        Ok(StepFailed) <- store.step(run, "failed", once, Write(reject = false, pause = false));
+        Ok([]) <- Receipt.bind(store.pool, "2").query().select(Receipt.column_code());
+        Ok(cancelled) <- store.send(2, Cancel, Purchase);
+        WorkflowCancelled <- cancelled.state;
+        Err(Error {code: RunEnded, message: _}) <- store.send(2, Wake, Purchase);
+        Err(Error {code: ConcurrentAdvance, message: _}) <- store.step(run, "later", policy, handler)
+    } else { _ -> false };
+    true.
+
+/** A failed attempt must leave the preceding receipt intact and its own write invisible. */
+step_receipts(store: Ledger, run: Run): Bool ->
+    when {
+        Ok(policy) <- Queue.retry_policy(2, 0);
+        Ok(StepDone("saved:owner's ticket")) <- store.step(run, "owner's ticket", policy, Write(reject = false, pause = false));
+        Ok(StepRetry(_)) <- store.step(run, "wait", policy, Write(reject = true, pause = false));
+        Ok(["owner's ticket"]) <- Receipt.bind(store.pool, run.id.to_string()).query().select(Receipt.column_code());
+        Ok([committed]) <- entries(store.pool, run.id.to_string());
+        true <- committed.operation == "saved:owner's ticket"
+    } else { _ -> false };
+    true.
+
+/** Exercise explicit pool selection, historical reads, blocked timers and tie-breaking. */
+pool_reads(pool: Pool, base: Int): Bool ->
+    let store = Ledger(pool = pool, workflow = "owner's timer " + base.to_string());
+    let other = Ledger(pool = pool, workflow = "other");
+    when {
+        Ok(blocked) <- store.start_once(base, SleepingUntil(0), Purchase);
+        Err(Error {code: ConcurrentAdvance, message: _}) <- other.plan(blocked, ["foreign"]);
+        Ok(None) <- store.inspect_step(blocked, "foreign");
+        Ok(_) <- store.plan(blocked, ["wait", "owner's ticket", "wait"]);
+        Ok(Some(reserved)) <- store.inspect_step(blocked, "owner's ticket");
+        StepPending <- reserved.result;
+        true <- step_receipts(store, blocked);
+        Ok(_) <- store.start_once(base + 3, SleepingUntil(1), Purchase);
+        Ok(first) <- store.start_once(base + 2, SleepingUntil(1), Purchase);
+        Ok(_) <- store.start_once(base + 1, SleepingUntil(2), Purchase);
+        Ok(None) <- other.revision(base, 1);
+        Ok(None) <- other.inspect_step(blocked, "wait");
+        Ok(Some(pending)) <- store.inspect_step(blocked, "wait");
+        StepRetry(_) <- pending.result;
+        Ok(None) <- store.wake_due(NewPurchase);
+        Ok(Some(a)) <- store.wake_due(Purchase);
+        Ok(Some(b)) <- store.wake_due(Purchase);
+        Ok(Some(c)) <- store.wake_due(Purchase);
+        true <- a.id == first.id and b.id == base + 3 and c.id == base + 1;
+        Ok(None) <- store.wake_due(Purchase);
+        Err(Error {code: ConcurrentAdvance, message: _}) <- store.plan(first, ["stale"]);
+        Err(Error {code: ConcurrentAdvance, message: _}) <- store.plan(a, ["ended"]);
+        Ok(None) <- store.inspect_step(a, "ended");
+        Ok(latest) <- store.inspect(first.id);
+        Ok(Some(saved)) <- store.revision(first.id, 1);
+        Ok(None) <- store.revision(first.id, 3)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    latest == a and saved == first and latest.revision == 2.
+
+verify(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TURLO_LEDGER_URL");
+        Ok(store) <- open_ledger(url)
+    } else { _ -> false };
+    case Arguments.get(0) {
+        Some("setup") -> setup(store);
+        Some("unset") -> pool_reads(store.pool, 100);
+        Some("different") -> pool_reads(store.pool, 200);
+        Some("pause") -> pause_worker(store);
+        Some("locks") -> transaction[Bool](store.pool, lock_scope) == Ok(true);
+        Some("resume") -> resume_worker(store, url) and cancel_run(store);
+        _ -> false
+    }.
+
+assert(verify());
+println("Workflow stage passed").

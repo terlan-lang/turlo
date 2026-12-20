@@ -1,0 +1,282 @@
+#!/usr/bin/env -S terlc run
+/** Exercise optional packages together without sending external traffic. */
+import turlo_mail.Testing.{Inbox, MailOffline, MultipartInbox}.
+import std.collections.{List, Map}.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.http.Request.
+import turlo.testing.TestClient.TestClient.
+import std.io.Console.println.
+import std.io.Directory.
+import std.vm.Bytes.
+import providers.Delivery.
+import std.template.Template.
+import providers.Delivery.{Alerts, LocalMail, Subscription}.
+import turlo.auth.Recovery.{EmailVerification, PasswordReset}.
+import turlo_cache.Cache.
+import turlo_cache.Cache.{CacheFull, InvalidCacheInput, Monotonic, TimeSource}.
+import turlo.cache.FeatureFlags.{InvalidFeature, UnknownFeature}.
+import turlo.foundation.Extensions.{Packages, Extension, Package, Drivers, DuplicateDriver, UnknownDriver, RegistrationError}.
+import turlo_flags.Flags.
+import turlo_flags.Flags.{DecisionSource, Decisions, Feature, Settings}.
+import turlo_mail.Mail.
+import turlo_mail.Mail.{Letter, Mailer, InvalidHeader}.
+import turlo_mail.Testing.
+import turlo_notifications.Notifications.{Notice, NoticeAccepted, NoticeSuppressed}.
+import turlo_storage.Storage.{Disk, ObjectKey}.
+
+/** A deterministic cache clock. */
+struct Sample { ms: Int }.
+
+/** Provide the exact instant requested by each assertion. */
+impl TimeSource for Sample {
+    /** Read this sample without advancing it. */
+    (sample: Sample) now_ms(): Int -> sample.ms.
+}.
+
+/** A flag source with an explicit outage. */
+type DecisionsOffline.
+
+/** Check that a failure cannot silently turn on a default-enabled feature. */
+impl Decisions for DecisionsOffline {
+    /** Return the controlled outage for every lookup. */
+    (source: DecisionsOffline) resolve(name: String, subject: String): Result[Option[Bool], Error] ->
+        Err(Error(DecisionsOffline, "Test source offline")).
+}.
+
+type Primary.
+type Backup.
+type Missing.
+type Backend = Primary | Backup | Missing.
+
+struct PostOffice { name: String, inbox: Inbox }.
+impl Extension for PostOffice {
+    (office: PostOffice) contribute(): Package ->
+        Package(office.name).feature(Feature(name = "receipts", fallback = false), (_subject: String) -> Ok(true)).
+}.
+
+mailers(office: PostOffice): List[{Backend, Mailer}] ->
+    [{Primary, Mail.transport(office.inbox)}, {Backup, Mail.transport(MailOffline)}].
+
+sources(alerts: Alerts): List[{Backend, DecisionSource}] ->
+    [{Primary, Flags.source(alerts.settings)}, {Backup, Flags.source(DecisionsOffline)}].
+
+/** Exercise plugin defaults, local substitutions, unknown keys and conflicts on unselected keys. */
+driver_test(): Bool ->
+    let env = Map[String, String]();
+    let office = PostOffice(name = "office", inbox = Inbox());
+    let other = PostOffice(name = "other", inbox = Inbox());
+    let defaults = Drivers[Backend, Mailer]().add(office, mailers);
+    let custom = defaults.driver(Primary, Mail.transport(MailOffline));
+    let receipt = Feature(name = "receipts", fallback = false);
+    let letter = Letter(recipient = "reader@example.test", subject = "Driver", body = "hello");
+    let invalid = Letter(recipient = "", subject = "Blocked", body = "private");
+    when {
+        Err(Error {code: UnknownDriver}) <- defaults.select(Missing);
+        Err(Error {code: DuplicateDriver}) <- custom.add(other, mailers).select(Missing);
+        Err(Error {code: DuplicateDriver}) <- custom.driver(Primary, Mail.transport(office.inbox)).select(Backup);
+        Ok(selected) <- defaults.select(Primary);
+        Ok(replaced) <- custom.select(Primary);
+        Ok(backup) <- defaults.select(Backup);
+        Ok(first) <- selected.bootstrap(env);
+        Ok(second) <- replaced.bootstrap(env);
+        Ok(third) <- backup.bootstrap(env);
+        Ok(on) <- first.boot(env);
+        Ok(off) <- second.boot(env);
+        Ok(spare) <- third.boot(env);
+        Ok(true) <- on.services.features.enabled(receipt, "member");
+        Err(Error {code: MailOffline}) <- letter.send(off.services.value);
+        Err(Error {code: MailOffline}) <- letter.send(spare.services.value);
+        Err(Error {code: InvalidHeader}) <- invalid.send(on.services.value);
+        Ok(_) <- letter.send(on.services.value);
+        "Driver" <- Testing.next_letter().subject;
+        Ok(_) <- spare.shutdown();
+        Ok(_) <- off.shutdown();
+        Ok(_) <- on.shutdown()
+    } else { _ -> false };
+    let alerts = Alerts(flag = Feature(name = "shipping", fallback = false), settings = Settings(values = Map({"receipts", true})));
+    let choices = Drivers[Backend, DecisionSource](Packages()).add(alerts, sources);
+    when {
+        Ok(plan) <- choices.select(Primary);
+        Err(Error {code: RegistrationError}) <- selected.combine(selected).bootstrap(env);
+        Ok(boot) <- selected.combine(plan).bootstrap(env);
+        Ok(app) <- boot.boot(env);
+        {outgoing, source} <- app.services.value;
+        Ok(true) <- receipt.enabled("member", source);
+        Ok(_) <- letter.send(outgoing);
+        "Driver" <- Testing.next_letter().subject;
+        ["receipts", "shipping"] <- app.services.features.names();
+        Ok(_) <- app.shutdown();
+        Ok(offline) <- choices.select(Backup);
+        Ok(fallback) <- offline.bootstrap(env);
+        Ok(failed) <- fallback.boot(env);
+        Err(Error {code: DecisionsOffline}) <- receipt.enabled("member", failed.services.value);
+        Ok(_) <- failed.shutdown()
+    } else { _ -> false };
+    true.
+
+/** Exercise expiry at equality, replacement, independent snapshots and capacity recovery. */
+cache_test(): Bool ->
+    let start = Sample(ms = 100);
+    let end = Sample(ms = 110);
+    when {
+        Err(InvalidCacheInput) <- Cache.open[Int](0);
+        Ok(empty) <- Cache.open[Int](1);
+        Ok(first) <- empty.put("a", 1, 10, start);
+        None <- empty.get("a", start);
+        Err(CacheFull) <- first.put("b", 2, 1, start);
+        Err(InvalidCacheInput) <- first.put("b", 2, 0, start);
+        Err(InvalidCacheInput) <- first.put("b", 2, 9_223_372_036_854_775_807, start);
+        Ok(updated) <- first.put("a", 3, 10, start);
+        Some(3) <- updated.get("a", Sample(ms = 109));
+        None <- updated.get("a", end);
+        Ok(reused) <- updated.put("b", 2, 10, end);
+        Some(2) <- reused.get("b", end);
+        None <- reused.forget("b").get("b", end);
+        Ok(_) <- empty.put("live", 4, 1000, Monotonic)
+    } else { _ -> false };
+    true.
+
+/** Boot two independent feature providers without losing fallback or error behavior. */
+plugin_flags(): Bool ->
+    let env = Map[String, String]();
+    let feature = Feature(name = "alerts", fallback = true);
+    let alias = Feature(name = "alerts", fallback = false);
+    let enabled = Alerts(flag = feature, settings = Settings(values = Map[String, Bool]()));
+    let disabled = Alerts(flag = feature, settings = Settings(values = Map({"alerts", false})));
+    let first = Packages().service[Alerts](enabled);
+    let second = Packages().service[Alerts](disabled);
+    when {
+        Err(Error {code: InvalidFeature}) <- Packages().feature(alias, (_subject: String) -> Ok(false)).add(enabled).resolve(env);
+        Err(Error {code: InvalidFeature}) <- Packages().feature(Feature(name = " bad", fallback = true), (_subject: String) -> Ok(true)).resolve(env);
+        Ok(offline) <- Packages().feature(feature, feature.using(DecisionsOffline)).resolve(env);
+        Err(Error {code: DecisionsOffline}) <- offline.features.enabled(feature, "team");
+        Ok(empty) <- Packages().resolve(env);
+        Err(Error {code: UnknownFeature}) <- empty.features.enabled(feature, "team");
+        Ok(a) <- first.bootstrap(env);
+        Ok(b) <- second.bootstrap(env);
+        Ok(on) <- a.boot(env);
+        Ok(off) <- b.boot(env);
+        Ok(true) <- on.services.features.enabled(alias, "team");
+        Ok(false) <- off.services.features.enabled(feature, "team");
+        Ok(true) <- on.services.features.enabled(feature, "team");
+        Ok(_) <- on.shutdown();
+        Ok(_) <- off.shutdown()
+    } else { _ -> false };
+    true.
+
+/** Verify independent flag settings, an unset flag and a provider outage. */
+flag_test(): Bool ->
+    let feature = Feature(name = "alerts", fallback = true);
+    when {
+        Ok(false) <- feature.enabled("team", Settings(values = Map({"alerts", false})));
+        Ok(true) <- feature.enabled("team", Settings(values = Map({"alerts", true})));
+        Ok(true) <- feature.enabled("team", Settings(values = Map[String, Bool]()));
+        Err(_) <- feature.enabled("team", DecisionsOffline)
+    } else { _ -> false };
+    true.
+
+/** Check scope separation and binary round trips under a strict read and write ceiling. */
+objects(root: String): Bool ->
+    let disk = Disk(root = root);
+    let file = ObjectKey(scope = "one", key = "../data", max_bytes = 3);
+    let other = ObjectKey(scope = "two", key = "../data", max_bytes = 3);
+    let small = ObjectKey(scope = "one", key = "../data", max_bytes = 2);
+    let data = Bytes.from_list([0, 255, 7]);
+    when {
+        Ok(_) <- file.write(data, disk);
+        Err(_) <- other.read(disk);
+        Err(_) <- small.write(data, disk);
+        Err(_) <- small.read(disk);
+        Ok(stored) <- file.read(disk);
+        [0, 255, 7] <- stored.to_list();
+        Ok(_) <- file.delete(disk);
+        Err(_) <- file.read(disk)
+    } else { _ -> false };
+    true.
+
+/** Remove the fixture even when an assertion fails. */
+storage_test(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-storage") } else { _ -> false };
+    let valid = objects(root);
+    when { Ok(_) <- Directory.remove_all(root) } else { _ -> false };
+    valid.
+
+/** Suppressed and rejected submissions cannot precede the expected letters in the inbox. */
+mail_test(): Bool ->
+    let address = "reader@example.test";
+    let mail = LocalMail(inbox = Inbox());
+    let notice = Notice(recipient = address, topic = "projects", event_id = "42", title = "Created", body = "Item 42");
+    when {
+        Ok(NoticeSuppressed) <- notice.dispatch(Subscription(address = "other@example.test"), mail);
+        Err(_) <- Letter(recipient = address, subject = "bad\r\nheader", body = "").send(mail.inbox);
+        Err(_) <- Letter(recipient = address, subject = "Unavailable", body = "").send(MailOffline);
+        Ok(NoticeAccepted) <- notice.dispatch(Subscription(address = address), mail);
+        Ok(_) <- mail.deliver(address, EmailVerification, "verify-test");
+        Ok(_) <- mail.deliver(address, PasswordReset, "reset-test")
+    } else { _ -> false };
+    let first = Testing.next_letter();
+    let second = Testing.next_letter();
+    let third = Testing.next_letter();
+    first.recipient == address and first.subject == "Created" and first.body == "Item 42"
+        and second.subject == "Verify address" and second.body == "verify-test"
+        and third.subject == "Reset password" and third.body == "reset-test".
+
+/** Three isolated routers share a capture. A final marker bounds the expected mail count. */
+http_test(): Bool ->
+    let address = "reader@example.test";
+    let mail = LocalMail(inbox = Inbox());
+    let notice = Notice(recipient = address, topic = "projects", event_id = "43", title = "Published", body = "Item 43");
+    let subscribed = Subscription(address = address);
+    let enabled = Settings(values = Map({"alerts", true}));
+    let disabled = Settings(values = Map({"alerts", false}));
+    let off = TestClient(mail.router(disabled, subscribed, notice));
+    let opted_out = TestClient(mail.router(enabled, Subscription(address = "other@example.test"), notice));
+    let on = TestClient(mail.router(enabled, subscribed, notice));
+    let request = Request(method = "POST", path = "/notify");
+    when {
+        204 <- off.send(request).status_code();
+        204 <- opted_out.send(request).status_code();
+        202 <- on.send(request).status_code();
+        204 <- off.send(request).status_code();
+        Ok(_) <- Letter(recipient = address, subject = "End", body = "").send(mail.inbox)
+    } else { _ -> false };
+    let letter = Testing.next_letter();
+    letter.subject == "Published" and letter.body == "Item 43" and Testing.next_letter().subject == "End".
+
+/** Assert both alternatives and check that rejected submissions never reach the inbox. */
+template_test(): Bool ->
+    let inbox = MultipartInbox();
+    let name = "<b>A&B</b>";
+    let mail = Delivery.welcome("reader@example.test", name);
+    let data = Bytes.from_utf8("sample");
+    when {
+        Err(_) <- Delivery.welcome("bad\nheader", name).send(inbox);
+        Err(_) <- mail.attach("bad\rname", data).send(inbox);
+        Err(_) <- mail.attach("../part", data).send(inbox);
+        Ok(_) <- mail.attach("one.txt", data).attach("two.txt", data).send(inbox)
+    } else { _ -> false };
+    let captured = Testing.next_multipart();
+    captured.text.body == "Hello, <b>A&B</b>!"
+        and captured.html.to_string().contains("<p>Hello, &lt;b&gt;A&amp;B&lt;&#47;b&gt;!</p>")
+        and case captured.attachments {
+            [one, two] -> one.name == "one.txt" and one.data == data and two.name == "two.txt";
+            _ -> false
+        }.
+
+assert(template_test());
+println("Terlan mail templates, text alternatives and attachments passed");
+assert(cache_test());
+println("Cache passed");
+assert(driver_test());
+println("Plugin mail and feature driver selection passed");
+assert(flag_test());
+assert(plugin_flags());
+println("Flags passed");
+assert(storage_test());
+println("Storage passed");
+assert(mail_test());
+println("Notifications and mail passed");
+assert(http_test());
+println("In-process notification routes passed").

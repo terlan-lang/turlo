@@ -1,0 +1,47 @@
+#!/usr/bin/env -S terlc run
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.io.Console.println.
+import middleware.Http.
+import turlo.http.OpenApi.
+import turlo.validation.Input.{ExpectedObject, MissingField, NullField, ExpectedString, MalformedJson, error_body}.
+
+field(value: Json, path: List[String]): Json -> case path {
+    [] -> value;
+    [key | rest] -> case value.get(key) { Ok(child) -> field(child, rest); _ -> Json.null() }
+}.
+item(value: Json, index: Int): Json -> case value.at(index) { Ok(child) -> child; _ -> Json.null() }.
+matches(value: Json, path: List[String], expected: Json): Bool ->
+    field(value, path).to_string() == expected.to_string().
+
+let paths = OpenApi.paths(Json.object(), Http.route_set());
+let operation = field(paths, ["/verbs/submissions", "post"]);
+assert(matches(operation, ["operationId"], Json.encode("previewSubmission")));
+assert(matches(operation, ["requestBody", "required"], Json.encode(true)));
+let request = field(operation, ["requestBody", "content", "application/json", "schema"]);
+let success = field(operation, ["responses", "200", "content", "application/json", "schema"]);
+assert(request.to_string() == success.to_string());
+assert(matches(request, ["required"], Json.encode(["title", "text"])));
+assert(matches(request, ["properties", "title", "type"], Json.encode("string")));
+assert(matches(request, ["properties", "text", "type"], Json.encode("string")));
+assert(matches(operation, ["responses", "400", "content", "application/json", "schema", "const"], error_body(MalformedJson)));
+let alternatives = field(operation, ["responses", "422", "content", "application/json", "schema", "oneOf"]);
+assert(alternatives.length() == Ok(2));
+let decoding = item(alternatives, 0);
+assert(matches(decoding, ["enum"], Json.encode([
+    error_body(ExpectedObject),
+    error_body(MissingField("title")), error_body(NullField("title")), error_body(ExpectedString("title")),
+    error_body(MissingField("text")), error_body(NullField("text")), error_body(ExpectedString("text")),
+])));
+let validation = item(alternatives, 1);
+assert(matches(validation, ["type"], Json.encode("object")));
+assert(matches(validation, ["required"], Json.encode(["error", "errors"])));
+assert(matches(validation, ["properties", "error", "const"], Json.encode("invalid_fields")));
+assert(matches(validation, ["properties", "errors", "type"], Json.encode("array")));
+let problem = field(validation, ["properties", "errors", "items"]);
+assert(matches(problem, ["required"], Json.encode(["field", "code"])));
+assert(matches(problem, ["properties", "field", "type"], Json.encode("string")));
+assert(matches(problem, ["properties", "code", "type"], Json.encode("string")));
+// Custom application codes remain open; documentation must not imply a closed list.
+assert(field(problem, ["properties", "code", "enum"]).is_null());
+println("Mounted validation contract preserves decoding variants and structured domain errors").

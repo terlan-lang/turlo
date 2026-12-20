@@ -1,0 +1,39 @@
+/** Compare local stock with external catalog entries in the authorized project. */
+module inventory.CatalogCoverage.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+
+/** The merged code is always present. Either source may lack the corresponding row. */
+pub struct Coverage { code: String, units: Option[Int], label: Option[String] }.
+
+/** Return matched products and codes found on only one side of the catalog. */
+pub coverage(project: String): Result[List[Coverage], Error] ->
+    sql[Coverage] {
+        SELECT code, p.quantity AS units, a.label
+        FROM products p FULL JOIN catalog_aliases a USING (project, code)
+        WHERE project = ${project} ORDER BY code
+    }.
+
+/** A label whose project, code and revision agree with the product. */
+pub struct CurrentLabel { code: String, label: String }.
+
+/** Exercise NATURAL JOIN on the three shared snapshot columns. New shared names change this match. */
+pub current_labels(project: String): Result[List[CurrentLabel], Error] ->
+    sql[CurrentLabel] {
+        SELECT code, label FROM products NATURAL JOIN catalog_aliases
+        WHERE project = ${project} ORDER BY code
+    }.
+
+/** A catalog code at a warehouse. None means the project has no matching product. */
+pub struct Placement { depot: String, item: String, assigned: Option[Bool] }.
+
+/** Compare every warehouse with every catalog entry in the project, including unassigned codes. */
+pub placements(project: String): Result[List[Placement], Error] ->
+    sql[Placement] {
+        SELECT w.code AS depot, c.code AS item, w.code = p.warehouse AS assigned
+        FROM warehouses w, catalog_aliases c
+        LEFT JOIN products p ON p.project = c.project AND p.code = c.code
+        WHERE w.project = ${project} AND c.project = w.project
+        ORDER BY w.code, c.code
+    }.

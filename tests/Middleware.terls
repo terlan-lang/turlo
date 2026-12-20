@@ -1,0 +1,72 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.data.Json.
+import std.io.Console.{eprintln, println}.
+import std.system.{Arguments, Environment, Process}.
+
+rejects_missing_trait(compiler: String, fixture: String, expected: String): Bool ->
+    case Process.command(compiler).with_arguments(["check", fixture]).with_timeout_ms(60_000).run() {
+        Err(error) -> let _printed = eprintln(error.message); false;
+        Ok(output) -> if {
+            output.status != 0 and output.stderr.contains("error[type_error]") and output.stderr.contains(expected) -> true;
+            _ -> let _printed = eprintln(output.stdout + output.stderr); false
+        }
+    }.
+
+labels(lines: List[String]): List[String] ->
+    case lines {
+        [] -> [];
+        [line | rest] -> case line.split_once(":") {
+            Some({name, value}) -> if {
+                name.lowercase() == "x-filter-order" -> [value.trim() | labels(rest)];
+                _ -> labels(rest)
+            };
+            None -> labels(rest)
+        }
+    }.
+
+matches(output: String, status: String, body: String, expected_labels: List[String]): Bool ->
+    when {
+        Some({headers, payload}) <- output.split_once("\r\n\r\n");
+        Some({actual_body, actual_status}) <- payload.split_once("\nHTTP ");
+        Ok(actual) <- Json.parse(actual_body);
+        Ok(expected) <- Json.parse(body)
+    } else { _ -> false };
+    actual_status == status and actual.to_string() == expected.to_string()
+        and labels(headers.split("\r\n")) == expected_labels.
+
+check(base: String, path: String, first: String, second: String, status: String, body: String, expected_labels: List[String]): Bool ->
+    let result = Process.command("curl").with_arguments([
+        "--disable", "--silent", "--show-error", "--include", "--noproxy", "*",
+        "--max-time", "10", "--header", "X-First: " + first,
+        "--header", "X-Second: " + second, "--write-out", "\nHTTP %{http_code}", base + path
+    ]).with_timeout_ms(12_000).run();
+    case result {
+        Err(error) -> let _printed = eprintln(error.message); false;
+        Ok(output) -> if {
+            output.status == 0 and matches(output.stdout, status, body, expected_labels) -> true;
+            _ -> let _printed = eprintln(path + " expected " + status + " " + body + " got " + output.stdout + output.stderr); false
+        }
+    }.
+
+assert(case Environment.get("TERLC") {
+    Some(compiler) ->
+        rejects_missing_trait(compiler, "tests/fixtures/MissingRequestFilter.terl", "no impl for receiver method `filter`")
+        and rejects_missing_trait(compiler, "tests/fixtures/MissingResponseFilter.terl", "no impl for trait method RouterFilters.response_filter")
+        and rejects_missing_trait(compiler, "tests/fixtures/MissingValueRule.terl", "no receiver method `check` / 3");
+    None -> false
+});
+assert(case Arguments.get(0) {
+    Some(base) ->
+        check(base, "/public", "", "", "200", "{\"accepted\":true}", ["outer"])
+        and check(base, "/guarded", "", "", "401", "{\"error\":\"X-First\"}", ["inner", "outer"])
+        and check(base, "/guarded", "first", "", "403", "{\"error\":\"X-Second\"}", ["inner", "outer"])
+        and check(base, "/guarded", "wrong", "second", "401", "{\"error\":\"X-First\"}", ["inner", "outer"])
+        and check(base, "/guarded", "first", "second", "200", "{\"accepted\":true}", ["inner", "outer"])
+        and check(base, "/public", "wrong", "wrong", "200", "{\"accepted\":true}", ["outer"]);
+    None -> false
+});
+println("Typed middleware ordering, early responses, response unwinding, and group isolation passed").

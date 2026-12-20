@@ -1,0 +1,71 @@
+/** Cardinality checks shared by scoped model queries and typed projections. */
+module turlo.orm.Retrieval.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Row.
+import turlo.orm.Records.MissingRecord.
+import turlo.orm.Keysets.
+import turlo.orm.Keysets.Window.
+
+/** At least two rows matched a query that required exactly one. */
+pub type MultipleRecords.
+
+/** Distinguish absence, ambiguity and a storage or decoding failure. */
+pub type SoleError = MissingRecord | MultipleRecords | Error.
+
+/** Decode the first row of a bounded read, preserving absence and driver errors. */
+pub first[T](result: Result[List[Row], Error], read: (Row) -> Result[T, Error]): Result[Option[T], Error] ->
+    case result {
+        Err(reason) -> Err(reason);
+        Ok([]) -> Ok(None);
+        Ok([row | _]) -> when { Ok(value) <- read(row) } else { Err(reason) -> Err(reason) };
+            Ok(Some(value))
+    }.
+
+/** Require exactly one match before decoding. Callers must allow at least two rows. */
+pub sole[T](result: Result[List[Row], Error], read: (Row) -> Result[T, Error]): Result[T, SoleError] ->
+    case result {
+        Err(reason) -> Err(reason);
+        Ok([]) -> Err(MissingRecord);
+        Ok([row]) -> when { Ok(value) <- read(row) } else { Err(reason) -> Err(reason) };
+            Ok(value);
+        Ok(_) -> Err(MultipleRecords)
+    }.
+
+/** Restore the order of the decoded selection. */
+reverse[T](items: List[T], result: List[T]): List[T] ->
+    case items {
+        [] -> result;
+        [head | rest] -> reverse[T](rest, [head | result])
+    }.
+
+/** Decode in query order so the first invalid row stops the selection. */
+decode[T](rows: List[Row], read: (Row) -> Result[T, Error], items: List[T]): Result[List[T], Error] ->
+    when { [row | rest] <- rows } else { _ -> Ok(reverse[T](items, [])) };
+    when { Ok(item) <- read(row) } else { Err(reason) -> Err(reason) };
+    decode[T](rest, read, [item | items]).
+
+/** Decode all selected rows in statement order, propagating the first error. */
+pub collect[T](rows: List[Row], read: (Row) -> Result[T, Error]): Result[List[T], Error] ->
+    decode[T](rows, read, []).
+
+/** Decode a continuation only when the window has a visible edge. */
+edge[M](row: Option[Row], marker: (Row) -> Result[M, Error]): Result[Option[M], Error] ->
+    when { Some(item) <- row } else { _ -> Ok(None) };
+    when { Ok(value) <- marker(item) } else { Err(reason) -> Err(reason) };
+    Ok(Some(value)).
+
+/** Restore scan order from a reversed SQL window. Trim the lookahead before
+ * decoding visible results and read the cursor fields only on the two edges. */
+pub cursor_window[T, M](rows: List[Row], size: Int, resumed: Bool, backward: Bool,
+    read: (Row) -> Result[T, Error], marker: (Row) -> Result[M, Error]): Result[Window[T, M], Error] ->
+    when {
+        Ok(page) <- Keysets.window[Row, Row](size, reverse[Row](rows, []), (row: Row) -> row, resumed, backward);
+        Ok(items) <- collect[T](page.data, read);
+        Ok(previous) <- edge[M](page.previous, marker);
+        Ok(next) <- edge[M](page.next, marker)
+    } else { Err(reason) -> Err(reason) };
+    Ok({data: items, previous: previous, next: next}).

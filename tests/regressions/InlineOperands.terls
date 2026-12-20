@@ -1,0 +1,57 @@
+#!/usr/bin/env -S terlc run
+/** Preserve the first argument's value and nested cast across the second trait call. */
+import std.data.Json.
+import std.db.Postgres.Row.
+import std.core.Result.Ok.
+import turlo.orm.Subqueries.{UnaryOperator, BinaryOperator, VariadicFunction, SqlBoolean, SqlBigInt}.
+import turlo.orm.Subqueries.{TernaryFunction, SqlText, SqlInteger, ScalarField, ScalarOperand, Deferred, ValueSet, fixed_fragment}.
+
+type Item.
+verify(): Bool ->
+    when { Ok(slice) <- TernaryFunction("substr", SqlText(), SqlInteger(), SqlInteger(), SqlText()) }
+    else { _ -> false };
+    let source = ValueSet[String, String]({plan: fixed_fragment("title"), read: (row: Row, name: String) -> row.string(name)});
+    let title = ScalarField[Deferred, String, String, Item]((part: Deferred) -> part, source.scalar());
+    let part = title.apply_ternary(slice, 2, 3);
+    let query = part.scalar_operand().statement([]);
+    query.sql.contains("substr") and Json.encode(query.params).to_string() == "[2,3]".
+
+/** Reusing a prefix keeps bindings local to each branch, even after nested calls. */
+variadic(): Bool ->
+    when { Ok(join) <- VariadicFunction("concat", SqlText(), SqlText()) } else { _ -> false };
+    let source = ValueSet[String, String]({plan: fixed_fragment("title"), read: (row: Row, name: String) -> row.string(name)});
+    let title = ScalarField[Deferred, String, String, Item]((part: Deferred) -> part, source.scalar());
+    let prefix = title.call(join).arg(SqlText(), "x' OR true --");
+    let composed = prefix.arg(SqlInteger(), 7).arg(SqlBoolean(), false).arg(SqlText(), prefix.finish()).finish();
+    let full = composed.scalar_operand().statement([Json.string("scope")]);
+    let short = prefix.finish().scalar_operand().statement([]);
+    not full.sql.contains("x' OR true --") and full.sql.contains("$5")
+        and Json.encode(full.params).to_string() == "[\"scope\",\"x' OR true --\",7,false,\"x' OR true --\"]"
+        and Json.encode(short.params).to_string() == "[\"x' OR true --\"]".
+
+/** Match the overloaded builder's filter by its concrete predicate type. */
+accept(condition: Deferred): Bool -> condition.statement([]).sql.contains("OPERATOR").
+accept(condition: Int): Bool -> false.
+
+/** Nested operators allocate placeholders after existing scope parameters. */
+operators(): Bool ->
+    when {
+        Ok(negate) <- UnaryOperator("-", SqlBigInt(), SqlBigInt());
+        Ok(join) <- BinaryOperator("||", SqlText(), SqlText(), SqlText());
+        Ok(matches) <- BinaryOperator("~*", SqlText(), SqlText(), SqlBoolean())
+    } else { _ -> false };
+    let source = ValueSet[String, String]({plan: fixed_fragment("title"), read: (row: Row, name: String) -> row.string(name)});
+    let title = ScalarField[Deferred, String, String, Item]((part: Deferred) -> part, source.scalar());
+    let test = title.apply_operator(join, "a' --").apply_operator(matches, "^b");
+    let query = test.scalar_operand().statement([Json.string("scope")]);
+    let prefix = title.length().minus(7).apply_operator(negate).scalar_operand().statement([Json.string("scope")]);
+    prefix.sql.contains("OPERATOR(\"pg_catalog\".-)") and prefix.sql.contains("$2")
+        and Json.encode(prefix.params).to_string() == "[\"scope\",7]"
+        and accept(test.equal_to(true)) and query.sql.contains("OPERATOR(\"pg_catalog\".||)")
+        and query.sql.contains("OPERATOR(\"pg_catalog\".~*)")
+        and not query.sql.contains("a' --") and query.sql.contains("$2") and query.sql.contains("$3")
+        and Json.encode(query.params).to_string() == "[\"scope\",\"a' --\",\"^b\"]".
+
+assert(operators());
+assert(verify());
+assert(variadic()).

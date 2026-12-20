@@ -1,0 +1,35 @@
+/** Fixed private orders topic with independent subscriber and worker credentials. */
+module orders.Live.
+
+import orders.Database.
+import std.collections.Map.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.http.{Request, Router}.
+import std.http.Router.{Continue, MiddlewareResult, Respond}.
+import turlo.auth.Auth.
+import turlo.events.PostgresBroadcast.Feed.
+import turlo.events.Broadcast.Topic.
+import turlo.routing.Middleware.RequestFilter.
+
+struct Access { digest: String }.
+
+impl RequestFilter for Access {
+    (access: Access) inspect(request: Request): MiddlewareResult ->
+        when { Ok(key) <- Auth.credential(access.digest); true <- key.verifies(request.header("authorization")) }
+        else { _ -> Respond(Auth.unauthenticated()) };
+        Continue.
+}.
+
+setting(env: Map[String, String], key: String): String ->
+    case env.get(key) { Some(value) -> value; None -> "" }.
+
+pub topic(): Topic -> Topic(name = "orders.v1", capacity = 5, pending = 2, max_bytes = 512).
+
+pub mount(router: Router, env: Map[String, String]): Router ->
+    let url = setting(env, "TERLAN_DATABASE_URL");
+    let readers = Access(digest = setting(env, "TURLO_READER_SHA256"));
+    let writers = Access(digest = setting(env, "TURLO_WRITER_SHA256"));
+    when { Ok(source) <- Feed(topic(), 2) } else { _ -> Router() };
+    source.authorize(readers, writers).mount(router, "/orders",
+        (request: Request) -> source.catch_up(request, Database.connect_default(url))).

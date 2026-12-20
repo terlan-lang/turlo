@@ -1,0 +1,9 @@
+[ng-cloak], .ng-hide { display: none; }
+body { background: #eff4f6; color: #17354b; font: 1rem/1.5 system-ui, sans-serif; margin: 0; }
+article { max-width: 26rem; margin: 12vh auto; padding: 2rem; background: white; border-radius: 1rem; box-shadow: 0 1rem 3rem #17354b12; }
+h1 { margin: 0 0 .75rem; overflow-wrap: anywhere; }
+label { color: #486070; }
+button { margin: .75rem .5rem 0 0; padding: .6rem 1rem; background: #e6eff7; border: none; border-radius: .5rem; color: inherit; font: inherit; cursor: pointer; }
+button[ng-post] { color: white; background: #195884; }
+button:hover { text-decoration: underline; }
+output { display: block; min-height: 1.5em; margin-top: 1rem; font-weight: 600; }

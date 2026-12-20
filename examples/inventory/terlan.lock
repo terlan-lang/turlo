@@ -1,0 +1,12 @@
+version = 1
+resolver = "terlan-0.0.7"
+
+[[package]]
+alias = "terlan-postgres"
+name = "terlan-postgres"
+version = "0.1.0-dev"
+source = "git"
+url = "https://github.com/terlan-lang/terlan-postgres.git"
+rev = "e6a75e70e00081cc62e5f3e9e4deffbcabeda48d"
+checksum = "git-tree:b68e382a0c923cecc420d39df0f4fa8bcea204ae"
+capabilities = []

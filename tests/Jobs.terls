@@ -1,0 +1,285 @@
+#!/usr/bin/env -S terlc run
+/** Exercise durable work in an isolated generated application. */
+import orders.Database.
+import std.collections.{List, Map}.
+import turlo.foundation.Extensions.{Drivers, Extension, Package, Packages}.
+import turlo.foundation.Background.{Background, InvalidRegistration, UnknownJob}.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Pool, Connection, execute, transaction, query_one}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.routing.Routes.RouteSet.
+import turlo.events.Events.Dispatcher.
+import turlo.queue.{PostgresJobs, Queue}.
+import turlo.runtime.Work.
+import turlo.queue.PostgresJobs.{Jobs, Destination, JobHandler, QueuedJob, Released}.
+import turlo.queue.Queue.{Idle, Processed, Quarantined}.
+import turlo.runtime.Work.Budget.
+import turlo.orm.Locks.{RowLock, ForUpdate}.
+import turlo.orm.ReadModels.Relation.
+
+struct Packed { code: String }.
+struct Fulfillment { fail: Bool }.
+struct Delivery { independent: Pool, disconnect: Bool }.
+type Rejected.
+
+/** The receipt commits independently. Drop only this fixture's worker connection
+ * after writing the local effect but before acknowledgement.
+ */
+impl JobHandler for Delivery {
+    (handler: Delivery) perform(connection: Connection, job: QueuedJob, budget: Budget): Result[Unit, Error] ->
+        let params = [Json.int(job.id), Json.encode(job.kind)];
+        when {
+            Ok(_) <- execute(handler.independent,
+                "INSERT INTO receipts(id,kind) VALUES ($1,$2) ON CONFLICT (id) DO NOTHING", params);
+            Ok(_) <- execute(connection, "INSERT INTO effects(id,kind,code) VALUES ($1,$2,'recovered')", params)
+        } else { Err(reason) -> Err(reason) };
+        if {
+            handler.disconnect ->
+                when { Ok(_) <- query_one(connection, "SELECT pg_terminate_backend(pg_backend_pid())", []) }
+                else { Err(reason) -> Err(reason) };
+                Err(Error(Rejected, "Expected the worker to disconnect"));
+            _ -> Ok(Unit)
+        }.
+}.
+
+recover(pool: Pool, url: String, kind: String, version: Int, before: Int): Bool ->
+    when {
+        Ok(lost) <- Database.connect_default(url);
+        Ok(crashing) <- PostgresJobs.named(lost, "recover");
+        Ok(restarted) <- PostgresJobs.named(pool, "recover");
+        Ok(dest) <- restarted.destination(kind, version, 0);
+        Ok(id) <- dest.dispatch({code: "recover"});
+        Ok(worker) <- Queue.worker(1, 0);
+        Ok(policy) <- Queue.retry_policy(1, 0);
+        Ok(budget) <- Work.within_ms(30000);
+        Err(_) <- worker.once(crashing.consumer(Delivery(independent = pool, disconnect = true), policy), budget);
+        true <- count(pool, before);
+        Ok(Some(_)) <- query_one(pool, "SELECT id FROM receipts WHERE id=$1 AND kind=$2", [Json.int(id), Json.encode(kind)]);
+        Ok(Processed) <- worker.once(restarted.consumer(Delivery(independent = pool, disconnect = false), policy), budget);
+        Ok(Idle) <- worker.once(restarted.consumer(Delivery(independent = pool, disconnect = false), policy), budget);
+        Ok(Some(row)) <- query_one(pool, "SELECT count(*) AS n FROM receipts JOIN effects USING(id,kind) WHERE code='recovered'", []);
+        Ok(n) <- row.int("n")
+    } else { _ -> false };
+    count(pool, before + 1) and n == before - 1.
+
+impl JobHandler for Fulfillment {
+    (handler: Fulfillment) perform(connection: Connection, job: QueuedJob, budget: Budget): Result[Unit, Error] ->
+        when {
+            true <- budget.active();
+            true <- (job.kind == "ship" and job.version == 2) or (job.kind == "audit" and job.version == 1);
+            Ok(field) <- job.payload.get("code");
+            Ok(code) <- field.as_string()
+        } else { _ -> Err(Error(Rejected, "Unexpected contract")) };
+        let sql = "INSERT INTO effects(id,kind,code) VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING";
+        when { Ok(_) <- execute(connection, sql, [Json.encode(job.id), Json.encode(job.kind), Json.encode(code)]) }
+        else { Err(reason) -> Err(reason) };
+        if {
+            handler.fail -> when { Ok(_) <- execute(connection, "INSERT INTO effects SELECT * FROM effects", []) }
+                else { Err(reason) -> Err(reason) };
+                Err(Error(Rejected, "Expected duplicate key"));
+            _ -> Ok(Unit)
+        }.
+}.
+
+abort(dest: Destination, connection: Connection): Result[Unit, Error] ->
+    when { Ok(_) <- dest.dispatch_in(connection, {code: "rollback"}) } else { Err(reason) -> Err(reason) };
+    Err(Error(Rejected, "rollback")).
+
+count(pool: Pool, expected: Int): Bool ->
+    when {
+        Ok(Some(row)) <- query_one(pool, "SELECT count(*) AS n FROM effects", []);
+        Ok(total) <- row.int("n")
+    } else { _ -> false };
+    expected == total.
+
+type ShippingPlugin.
+
+impl Extension for ShippingPlugin {
+    (provider: ShippingPlugin) contribute(): Package ->
+        Package("shipping")
+            .job("orders", "ship", 2, Fulfillment(fail = false))
+            .job("orders", "ship", 1, Fulfillment(fail = true))
+            .job("archive", "ship", 2, Fulfillment(fail = true)).
+}.
+
+type Orders.
+type OpenQueue = (Pool) -> Result[Jobs, Error].
+
+queues(plugin: ShippingPlugin): List[{Orders, OpenQueue}] ->
+    [{Orders, (pool: Pool) -> PostgresJobs.named(pool, "orders")}].
+
+exercise(pool: Pool): Bool ->
+    let drivers = Drivers[Orders, OpenQueue]().add(ShippingPlugin, queues);
+    let env = Map[String, String]();
+    let local = Background().job("orders", "audit", 1, Fulfillment(fail = false));
+    when {
+        Ok(services) <- drivers.select(Orders);
+        Ok(plan) <- services.bootstrap(env, RouteSet(), local);
+        Ok(app) <- plan.boot(env)
+    } else { _ -> false };
+    let open_queue = app.services.value;
+    when {
+        Ok(_) <- execute(pool, "CREATE TABLE effects(id bigint PRIMARY KEY, kind text NOT NULL, code text NOT NULL)", []);
+        Ok(jobs) <- open_queue(pool);
+        Ok(other) <- PostgresJobs.named(pool, "other");
+        Ok(ship) <- jobs.destination("ship", 2, 0);
+        Ok(audit) <- jobs.destination("audit", 1, 0);
+        Ok(later) <- jobs.destination("audit", 1, 60000);
+        Err(_) <- jobs.destination("invalid", 0, 0);
+        Err(_) <- jobs.destination("invalid", 1, -1);
+        Ok(worker) <- Queue.worker(1, 0);
+        Ok(policy) <- Queue.retry_policy(2, 0);
+        Ok(budget) <- Work.within_ms(30000)
+    } else { _ -> false };
+    let packages = Packages().add(ShippingPlugin);
+    when {
+        Err(Error {code: InvalidRegistration}) <- packages.resolve(env, local.job("orders", "ship", 2, Fulfillment(fail = true)));
+        Err(Error {code: InvalidRegistration}) <- packages.resolve(env, local.job("orders", "invalid", 0, Fulfillment(fail = true)));
+        Ok(isolated) <- Packages().resolve(env);
+        Err(Error {code: UnknownJob}) <- isolated.background.consumer(jobs, policy);
+        Err(Error {code: UnknownJob}) <- app.services.background.consumer(other, policy);
+        Ok(good) <- app.services.background.consumer(jobs, policy)
+    } else { _ -> false };
+    let bad = jobs.consumer(Fulfillment(fail = true), policy);
+    let events = Dispatcher[Packed]().queued(ship.events[Packed]((event: Packed) -> Json.encode({code: event.code})));
+    when {
+        Err(Error {code: Rejected, message: "rollback"}) <- transaction[Unit](pool, (connection) -> abort(ship, connection));
+        Ok(_) <- later.dispatch({code: "delayed"});
+        Ok(Idle) <- worker.once(good, budget);
+        Ok(_) <- events.dispatch(Packed(code = "parcel"));
+        Ok(Idle) <- worker.once(other.consumer(Fulfillment(fail = false), policy), budget);
+        Ok(Processed) <- worker.once(good, budget);
+        true <- count(pool, 1)
+    } else { _ -> false };
+    _ <- println("Transactional rollback, delayed dispatch, queue isolation and typed event processing passed");
+    when {
+        Ok(id) <- audit.dispatch({code: "inspection"});
+        Err(Error {code: Released, message: _}) <- worker.once(bad, budget);
+        Ok(Quarantined) <- worker.once(bad, budget);
+        true <- count(pool, 1);
+        Ok(Some(job)) <- jobs.failed_after(0);
+        true <- job.id == id and job.attempts == 2 and job.kind == "audit" and job.version == 1;
+        Ok(None) <- jobs.failed_after(id);
+        Ok(None) <- other.failed_after(0);
+        Ok(false) <- other.replay(id);
+        Ok(true) <- jobs.replay(id);
+        Ok(false) <- jobs.replay(id);
+        Ok(Processed) <- worker.once(good, budget);
+        Ok(Idle) <- worker.once(good, budget);
+        Ok(None) <- jobs.failed_after(0)
+    } else { _ -> false };
+    when {
+        Ok(unknown) <- jobs.destination("ship", 3, 0);
+        Ok(unknown_id) <- unknown.dispatch({code: "future"});
+        Err(Error {code: Released}) <- worker.once(good, budget);
+        Ok(Quarantined) <- worker.once(good, budget);
+        Ok(Some(unhandled)) <- jobs.failed_after(0);
+        true <- unhandled.id == unknown_id and unhandled.version == 3;
+        Ok(_) <- app.shutdown()
+    } else { _ -> false };
+    count(pool, 2).
+
+groups(pool: Pool): Bool ->
+    when {
+        Ok(jobs) <- PostgresJobs.named(pool, "bulk");
+        Ok(other) <- PostgresJobs.named(pool, "elsewhere");
+        Ok(ship) <- jobs.destination("ship", 2, 0);
+        Ok(audit) <- jobs.destination("audit", 1, 0);
+        Ok(foreign) <- other.destination("audit", 1, 0);
+        Ok(worker) <- Queue.worker(1, 0);
+        Ok(policy) <- Queue.retry_policy(1, 0);
+        Ok(budget) <- Work.within_ms(30000)
+    } else { _ -> false };
+    let good = jobs.consumer(Fulfillment(fail = false), policy);
+    let bad = jobs.consumer(Fulfillment(fail = true), policy);
+    let first = ship.job({code: "one"});
+    let second = audit.job({code: "two"});
+    when {
+        Err(_) <- jobs.batch([]);
+        Err(_) <- jobs.batch([first, foreign.job({code: "wrong"})]);
+        Ok(Idle) <- worker.once(good, budget);
+        Ok(chain) <- jobs.chain([first, second]);
+        Ok(Quarantined) <- worker.once(bad, budget);
+        Ok(Idle) <- worker.once(good, budget);
+        Ok(Some(blocked)) <- jobs.progress(chain);
+        true <- blocked.chained and blocked.total == 2 and blocked.pending == 2 and blocked.failed == 1;
+        Ok(Some(failed)) <- jobs.failed_after(0);
+        true <- failed.kind == "ship";
+        Ok(true) <- jobs.replay(failed.id);
+        Ok(Processed) <- worker.once(good, budget);
+        Ok(Some(partial)) <- jobs.progress(chain);
+        true <- partial.pending == 1 and partial.failed == 0;
+        Ok(Processed) <- worker.once(good, budget);
+        Ok(Some(done)) <- jobs.progress(chain);
+        true <- done.pending == 0;
+        Ok(false) <- jobs.cancel_group(chain)
+    } else { _ -> false };
+    _ <- println("Atomic group insertion and ordered chain recovery passed");
+    when {
+        Ok(batch) <- jobs.batch([first, second]);
+        Ok(Quarantined) <- worker.once(bad, budget);
+        Ok(Processed) <- worker.once(good, budget);
+        Ok(Some(open)) <- jobs.progress(batch);
+        true <- not open.chained and open.pending == 1 and open.failed == 1;
+        Ok(None) <- other.progress(batch);
+        Ok(false) <- other.cancel_group(batch);
+        Ok(true) <- jobs.cancel_group(batch);
+        Ok(false) <- jobs.cancel_group(batch);
+        Ok(Some(held)) <- jobs.failed_after(0);
+        Ok(false) <- jobs.replay(held.id);
+        Ok(cancelled) <- jobs.batch([first, second]);
+        Ok(true) <- jobs.cancel_group(cancelled);
+        Ok(Idle) <- worker.once(good, budget);
+        Ok(Some(stopped)) <- jobs.progress(cancelled)
+    } else { _ -> false };
+    stopped.cancelled and stopped.pending == 2.
+
+/** Keep the oldest job locked while an independent worker drains the other row. */
+skip_locked(pool: Pool, url: String): Bool ->
+    when {
+        Ok(owner) <- Database.connect_default(url);
+        Ok(jobs) <- PostgresJobs.named(pool, "competing");
+        Ok(dest) <- jobs.destination("ship", 2, 0);
+        Ok(first) <- dest.dispatch({code: "held"});
+        Ok(second) <- dest.dispatch({code: "available"});
+        Ok(worker) <- Queue.worker(1, 0);
+        Ok(policy) <- Queue.retry_policy(1, 0);
+        Ok(budget) <- Work.within_ms(5000)
+    } else { _ -> false };
+    let consumer = jobs.consumer(Fulfillment(fail = false), policy);
+    let jobs_table = Relation[QueuedJob]("turlo_jobs");
+    let id = jobs_table.integer("id");
+    let fields = jobs_table.fields(["id"]);
+    when {
+        Ok(_) <- transaction[Unit](owner, (connection) ->
+            when {
+                Ok(Some(held)) <- fields.first_locked(RowLock(connection, ForUpdate), jobs_table.scoped(id.equal_to(first)), (row) -> row.int("id"));
+                true <- held == first;
+                Ok(Processed) <- worker.once(consumer, budget);
+                Ok(None) <- fields.first(pool, jobs_table.scoped(id.equal_to(second)), (row) -> row.int("id"));
+                Ok(Idle) <- worker.once(consumer, budget)
+            } else { Err(reason) -> Err(reason); _ -> Err(Error(Rejected, "Worker failed to skip locked job")) };
+            Ok(Unit));
+        Ok(Processed) <- worker.once(consumer, budget);
+        Ok(Idle) <- worker.once(consumer, budget)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- Database.connect_default(url);
+        true <- exercise(pool);
+        Ok(_) <- execute(pool, "CREATE TABLE receipts(id bigint PRIMARY KEY, kind text NOT NULL)", []);
+        true <- recover(pool, url, "ship", 2, 2);
+        true <- recover(pool, url, "audit", 1, 3)
+    } else { _ -> false };
+    groups(pool) and skip_locked(pool, url).
+
+assert(run());
+println("Retry, replay, disconnect recovery, independent batches, cancellation, progress and competing claims passed").

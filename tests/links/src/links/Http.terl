@@ -1,0 +1,45 @@
+/** A report link behind a proxy with a fixed public origin. */
+module links.Http.
+
+import turlo.routing.Links.LinkFilter.
+import std.collections.Map.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.http.{Request, Response, Router}.
+import std.template.Template.
+import turlo.routing.Links.
+import turlo.http.Parameters.PathParameter.
+import turlo.http.Parameters.
+import turlo.http.Parameters.TextParameter.
+import turlo.routing.RouterFilters.RouterFilters.
+import turlo.routing.Routes.{Get, Route, RouteSet}.
+
+template Report from "./report.terl.html" {
+    code: String,
+}.
+
+/** Return the typed fragment for the HTML response overload. */
+report(code: String): Template.Html -> Report(code = code).
+
+/** Render the decoded report code as text after signature verification. */
+show(request: Request): Response ->
+    when { Ok(code) <- PathParameter("code").required(request, TextParameter) }
+    else { _ -> Response.text("Invalid report", 422) };
+    Response.html(report(code)).
+
+/** Describe the response without loading a signing key. */
+describe(): Json -> Json.encode({responses: {"200": {description: "Report"}, "403": {description: "Invalid link"}}}).
+
+/** Share the exact named route between the issuer and the HTTP server. */
+pub routes(): RouteSet ->
+    RouteSet().add(Route(Get, "/projects/:project/reports/:code", show, describe).named("reports.show")).
+
+/** Refuse access if runtime configuration is missing. */
+pub router(): Router -> configure_router(Map()).
+
+/** Bind the signer at startup. Only the dedicated test proxy may supply forwarded headers. */
+pub configure_router(environment: Map[String, String]): Router ->
+    let secret = case environment.get("TURLO_LINK_KEY") { Some(value) -> value; _ -> "" };
+    let signer = LinkFilter("https://reports.test", secret).behind_proxy("backend:8080");
+    routes().mount(Router().filter(signer)).

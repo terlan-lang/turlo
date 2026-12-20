@@ -1,0 +1,152 @@
+#!/usr/bin/env -S terlc run
+/** PostgreSQL full-text search, index compatibility and cursor checks. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{ProductRecord, ProductDescending, NewProduct}.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Result, String, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Pool, Connection, batch_execute, query_one, transaction}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.FullText.{Plain, Phrase, WebSearch, English, Simple, Configuration}.
+import turlo.orm.Keysets.IncompatibleCursor.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.QueryEvents.{QueryEvents, ExecutedQuery, QueryListener}.
+
+struct Capture { path: String }.
+impl QueryListener for Capture {
+    (trace: Capture) executed(event: ExecutedQuery): Unit ->
+        assert(File.write_text(trace.path, event.sql) == Ok(Unit));
+        Unit.
+}.
+
+codes(rows: List[ProductRecord]): String -> String.concat([row.key.code | row <- rows]).
+
+seed(pool: Pool): Bool ->
+    let products = Product.bind(pool, "catalog");
+    when {
+        Ok(_) <- Warehouse.bind(pool, "catalog").create(NewWarehouse("home", "Home"));
+        Ok(_) <- Warehouse.bind(pool, "outside-catalog").create(NewWarehouse("home", "Home"));
+        Ok(_) <- Product.bind(pool, "outside-catalog").create(NewProduct("x", "home").with_description(Some("red mug")));
+        Ok(_) <- products.create(NewProduct("a", "home").with_description(Some("red mug")));
+        Ok(_) <- products.create(NewProduct("b", "home").with_description(Some("red ceramic mugs")));
+        Ok(_) <- products.create(NewProduct("c", "home").with_description(Some("mug mug mug blue")));
+        Ok(_) <- products.create(NewProduct("d", "home").with_description(None));
+        Ok(_) <- products.create(NewProduct("e", "home").with_description(Some("red cup")));
+        Ok(_) <- products.create(NewProduct("f", "home").with_description(Some("blue mug")));
+        Ok(_) <- products.create(NewProduct("g", "home").with_description(Some("red mug")))
+    } else { _ -> false };
+    true.
+
+modes(pool: Pool): Bool ->
+    let query = Product.bind(pool, "catalog").query();
+    let text = Product.field_description();
+    let phrase = text.full_text("red mug", Phrase);
+    let across = Product.field_warehouse().full_text("home ceramic").including(text);
+    let web = text.full_text("\"red mug\" OR blue -ceramic", WebSearch);
+    when {
+        Ok(["a", "b", "g"]) <- query.filter(text.full_text("mug red").matches()).select(Product.column_code());
+        Ok(["a", "g"]) <- query.filter(phrase.matches()).select(Product.column_code());
+        Ok(0) <- query.filter(text.full_text("mug red", Phrase).matches()).count();
+        Ok(["a", "c", "f", "g"]) <- query.filter(web.matches()).select(Product.column_code());
+        Ok(["b"]) <- query.filter(across.matches()).select(Product.column_code());
+        Ok(7) <- query.filter(text.full_text("home").including(Product.field_warehouse()).matches()).count();
+        Ok(4) <- query.filter(text.full_text("mug", language = Simple).matches()).count();
+        Ok(5) <- query.filter(text.full_text("mug", Plain, English).matches()).count();
+        Ok(0) <- query.filter(text.full_text("").matches()).count();
+        Ok(0) <- query.filter(text.full_text("the").matches()).count();
+        Ok(3) <- query.filter(phrase.matches().or_where(Product.by_code("d"))).count();
+        Ok(7) <- query.filter(phrase.matches().or_where(Product.by_project("catalog"))).count();
+        Ok(2) <- query.filter(phrase.matches().or_where(Product.by_project("outside-catalog"))).count();
+        Ok(1) <- Warehouse.bind(pool, "catalog").query().filter(Warehouse.field_label().full_text("home").matches()).count()
+    } else { _ -> false };
+    true.
+
+/** Verify descending real scores, deterministic ties and exclusive cursor boundaries. */
+windows(pool: Pool): Bool ->
+    let query = Product.bind(pool, "catalog").query().order_by(ProductDescending);
+    let terms = Product.field_description().full_text("mug");
+    let ranked = query.search(terms);
+    when {
+        Ok(all) <- query.order_by_relevance(terms).take(7);
+        true <- codes(all) == "cgfbaed";
+        Ok(page) <- Pagination(default_size = 2).page();
+        Ok(first) <- ranked.fetch(page);
+        true <- first.body().total == 5 and codes(first.body().data) == "cg";
+        Ok(start) <- ranked.keyset(2);
+        true <- codes(start.data) == "cg";
+        Ok(middle) <- query.filter(terms.matches()).order_by_relevance(terms).keyset(2, start.next);
+        true <- codes(middle.data) == "fb";
+        Ok(last) <- ranked.keyset(2, middle.next);
+        true <- codes(last.data) == "a" and last.next == None;
+        Ok(back) <- ranked.keyset_before(2, last.previous);
+        true <- codes(back.data) == "fb";
+        Ok(high) <- ranked.keyset(1);
+        Ok(tied) <- ranked.keyset(1, high.next);
+        true <- codes(high.data) == "c" and codes(tied.data) == "g";
+        Err(changed) <- query.search(Product.field_description().full_text("cup")).keyset(2, start.next);
+        true <- changed.code == IncompatibleCursor;
+        Err(_) <- query.search(Product.field_description().full_text("mug", Phrase)).keyset(2, start.next);
+        Err(_) <- query.search(Product.field_description().full_text("mug", language = Simple)).keyset(2, start.next)
+    } else { _ -> false };
+    true.
+
+/** Bind the configuration, terms, scope and existing scalar filters independently. */
+bindings(pool: Pool, path: String): Bool ->
+    let observed = Product.bind(pool, "catalog").observing(QueryEvents().listen(Capture(path = path)));
+    let configured = Configuration(name = "pg_catalog.english");
+    let terms = Product.field_description().full_text("mug", WebSearch, configured);
+    when {
+        Ok(rows) <- observed.query().filter(Product.by_warehouse("home")).search(terms).take(3);
+        true <- codes(rows) == "cab";
+        Ok(sql) <- File.read_text(path);
+        true <- sql.contains("ts_rank(") and sql.contains("websearch_to_tsquery($2::text::regconfig, $3::text)");
+        true <- sql.contains("warehouse IS NOT DISTINCT FROM $4") and sql.contains("websearch_to_tsquery($5::text::regconfig, $6::text)");
+        false <- sql.contains("pg_catalog") or sql.contains("home") or sql.contains("mug") or sql.contains("catalog");
+        Ok(_) <- observed.query().filter(Product.field_description().full_text("Sam's \"mug\"", WebSearch).matches()).count();
+        Ok(redacted) <- File.read_text(path);
+        false <- redacted.contains("Sam") or redacted.contains("mug");
+        Err(_) <- observed.query().filter(Product.field_description().full_text("mug", language = Configuration(name = "missing_config")).matches()).count()
+    } else { _ -> false };
+    true.
+
+type Finished.
+/** Exercise the actual generated predicate against a matching GIN expression
+ * index. Discard the temporary index and planner settings on rollback. */
+indexed(connection: Connection, path: String): Result[Unit, Error] ->
+    let observed = Product.bind(connection, "catalog").observing(QueryEvents().listen(Capture(path = path)));
+    let terms = Product.field_description().full_text("ceramic").including(Product.field_warehouse());
+    when {
+        Ok(_) <- batch_execute(connection, "INSERT INTO products(project, code, warehouse, product_description) SELECT 'catalog', 'bulk' || i, 'home', 'other' FROM generate_series(1, 4000) i; CREATE INDEX test_catalog_search ON products USING gin ((to_tsvector('english', coalesce(product_description, '')) || to_tsvector('english', coalesce(warehouse, '')))); ANALYZE products; SET LOCAL enable_seqscan = off");
+        Ok(1) <- observed.query().filter(terms.matches()).count();
+        Ok(sql) <- File.read_text(path);
+        Ok(Some(row)) <- query_one(connection, "EXPLAIN (FORMAT JSON) " + sql, [Json.string("catalog"), Json.string("ceramic")]);
+        Ok(plan) <- row.json("QUERY PLAN");
+        true <- plan.to_string().contains("test_catalog_search")
+    } else { _ -> Err(Error(Finished, "Index check failed")) };
+    Err(Error(Finished, "verified")).
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        true <- seed(pool);
+        true <- modes(pool)
+    } else { _ -> _ <- println("Full-text matching failed"); false };
+    when { true <- windows(pool) } else { _ -> _ <- println("Relevance windows failed"); false };
+    when { Ok(root) <- Directory.create_temporary("turlo-full-text") } else { _ -> false };
+    let bound = bindings(pool, root + "/bindings");
+    let index = transaction[Unit](pool, (connection) -> indexed(connection, root + "/indexed"));
+    let removed = Directory.remove_all(root);
+    when { true <- bound } else { _ -> _ <- println("Search binding check failed"); false };
+    when { Err(reason) <- index; true <- reason.message == "verified" }
+    else { _ -> _ <- println("Search index check failed"); false };
+    removed == Ok(Unit).
+
+assert(run());
+println("Full-text modes, scoped documents, GIN plan, binding and bidirectional relevance passed").

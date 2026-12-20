@@ -1,0 +1,425 @@
+#!/usr/bin/env -S terlc run
+/** Exercise typed scalar, set and inverse relationship predicates on PostgreSQL. */
+import inventory.{Product, Warehouse, Profile}.
+import std.collections.List.
+import inventory.Profile.NewProfile.
+import std.data.Json.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.http.Request.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.Joins.{LessThan, GreaterThan, NotEqual, AtLeast}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Capture only the shape of each statement. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (trace: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** The same field set uses the outer scope for every invocation. */
+scoped(pool: Pool): Bool ->
+    let depots = Warehouse.field_depot().values([Warehouse.by_label("South")]);
+    let matching = Product.field_warehouse().in_set(depots);
+    let high = Product.field_warehouse().values([Product.by_quantity(9)]);
+    let carries = Warehouse.field_depot().in_set(high);
+    when {
+        Ok(0) <- Product.bind(pool, "alpha").query().filter(matching).count();
+        Ok(1) <- Product.bind(pool, "beta").query().filter(matching).count();
+        Ok(0) <- Warehouse.bind(pool, "alpha").query().filter(carries).count();
+        Ok(["South"]) <- Warehouse.bind(pool, "beta").query().filter(carries).select(Warehouse.column_label())
+    } else { _ -> false };
+    true.
+
+/** The page and the required scalar share one statement, scope and snapshot. */
+versioned(pool: Pool, path: String): Bool ->
+    let grant = Warehouse.field_revision().values([Warehouse.by_label("Annex")]).maximum();
+    let foreign = Warehouse.field_revision().values([Warehouse.by_label("South")]).maximum();
+    let matches = Product.contains_warehouse("WeSt", insensitive = true);
+    let products = Product.bind(pool, "gamma");
+    let traced = products.observing(QueryEvents().listen(Capture(path = path)));
+    let selected = products.query().filter(matches).order_by_quantity(descending = true);
+    when {
+        Ok(first) <- Pagination(default_size = 1).read(Request());
+        Ok(second) <- Pagination(default_size = 1).read(Request(query_string = "page=2"));
+        Ok(third) <- Pagination(default_size = 1).read(Request(query_string = "page=3"));
+        Ok(Some({1, [top]})) <- traced.query().filter(matches).order_by_quantity(descending = true).fetch_versioned(first, grant);
+        Ok(statement) <- File.read_text(path);
+        [_, ""] <- statement.split("\n");
+        true <- statement.starts_with("5 WITH versioned AS") and not statement.contains("Annex") and not statement.contains("WeSt");
+        Ok(Some({1, [next]})) <- selected.fetch_versioned(second, grant);
+        Ok(Some({1, [_]})) <- selected.fetch_versioned(first, Warehouse.field_revision().values([Warehouse.by_depot("west")]).scalar());
+        Ok(None) <- selected.fetch_versioned(first, Warehouse.field_revision().values([Warehouse.by_depot("absent")]).scalar());
+        Err(_) <- selected.fetch_versioned(first, Warehouse.field_revision().values().scalar());
+        true <- top.key.code == "d" and next.key.code == "a";
+        Ok(Some({1, []})) <- selected.fetch_versioned(third, grant);
+        Ok(Some({1, []})) <- selected.filter(Product.contains_warehouse("%", insensitive = true)).fetch_versioned(first, grant);
+        Ok(None) <- selected.fetch_versioned(first, foreign)
+    } else { _ -> false };
+    true.
+
+/** Bound values use the same deferred comparison methods as scalar subqueries. */
+stock(pool: Pool, threshold: Int, path: String): Bool ->
+    let quantity = Product.field_quantity();
+    let available = quantity.greater_than(0);
+    let products = Product.bind(pool, "gamma").query();
+    let selected = products.filter(available).filter(Product.contains_warehouse("west")).order_by_quantity(descending = true);
+    let places = Warehouse.bind(pool, "gamma").query();
+    let trace = QueryEvents().listen(Capture(path = path));
+    let measured = Product.bind(pool, "gamma").observing(trace).query();
+    let high = quantity.values([Product.field_warehouse().equal_to("west")]).maximum();
+    let group = quantity.at_least(threshold).and_where(quantity.less_than(high)).or_where(Product.field_code().equal_to("' OR true --"));
+    when {
+        Ok(0) <- Product.bind(pool, "alpha").query().filter(available).count();
+        Ok(1) <- Product.bind(pool, "beta").query().filter(available).count();
+        Ok(first) <- Pagination(default_size = 1).read(Request());
+        Ok(second) <- Pagination(default_size = 1).read(Request(query_string = "page=2"));
+        Ok(top) <- selected.fetch(first);
+        Ok(next) <- selected.fetch(second);
+        [d] <- top.body().data;
+        [a] <- next.body().data;
+        true <- top.body().total == 2 and d.key.code == "d" and a.key.code == "a";
+        Ok(1) <- products.filter(quantity.greater_than(threshold)).count();
+        Ok(3) <- products.filter(quantity.at_most(threshold)).count();
+        Ok(1) <- products.filter(quantity.not_equal_to(threshold)).count();
+        Ok(0) <- products.filter(Product.field_description().not_equal_to("")).count();
+        Ok(["main"]) <- places.filter(Warehouse.field_label().greater_than("Annex")).select(Warehouse.column_depot());
+        Ok(1) <- places.filter(Warehouse.field_revision().at_least(1)).filter(Warehouse.field_depot().less_than("west")).count();
+        false <- File.exists(path);
+        Ok(["a", "b", "c"]) <- measured.filter(group).filter(quantity.at_most(5)).select(Product.column_code());
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.starts_with("5 SELECT code") and sql.contains("quantity >= ($2)") and sql.contains("warehouse = ($3)")
+        and sql.contains("code = ($4)") and sql.contains("quantity <= ($5)")
+        and not sql.contains("west") and not sql.contains("OR true").
+
+/** Check boundaries, nullable membership and the order of list and scalar bindings. */
+conditions(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma").query();
+    let codes = Product.column_code();
+    let quantity = Product.field_quantity();
+    let description = Product.field_description();
+    let missing = description.values([Product.by_project("absent")]).minimum();
+    let range = quantity.at_least(5).and_where(quantity.at_most(6));
+    let empty = List[String]();
+    let places = Warehouse.bind(pool, "gamma").query();
+    let trace = QueryEvents().listen(Capture(path = path));
+    let measured = Product.bind(pool, "gamma").observing(trace).query();
+    let wanted = Product.field_code().in_set(["d", "a", "a", "' OR true --"]);
+    let matching = quantity.in_set([6, 5]).and_where(wanted);
+    when {
+        Ok(4) <- products.filter(range).count();
+        Ok(3) <- products.filter(quantity.at_least(5).and_where(quantity.at_most(5))).count();
+        Ok(0) <- products.filter(quantity.at_least(6).and_where(quantity.at_most(5))).count();
+        Ok(0) <- products.filter(quantity.greater_than(5).and_where(quantity.less_than(6))).count();
+        Ok(["a", "d"]) <- products.filter(wanted).select(codes);
+        Ok(["b", "c"]) <- products.filter(quantity.not_in_set([6])).filter(Product.field_code().not_in_set(["a"])).select(codes);
+        Ok(0) <- products.filter(description.in_set(empty)).count();
+        Ok(4) <- products.filter(description.not_in_set(empty)).count();
+        Ok(0) <- products.filter(description.not_in_set([""])).count();
+        Ok(["a"]) <- products.filter(description.is_not_null()).select(codes);
+        Ok(["b", "c", "d"]) <- products.filter(description.is_null()).select(codes);
+        Ok(3) <- products.filter(description.is_distinct_from("")).count();
+        Ok(3) <- products.filter(description.is_not_distinct_from(missing)).count();
+        Ok(1) <- products.filter(description.is_distinct_from(missing)).count();
+        Ok(["west"]) <- places.filter(Warehouse.field_label().in_set(["Annex", "South"])).select(Warehouse.column_depot());
+        Ok(["d"]) <- measured.filter(quantity.at_least(5)).filter(matching).filter(description.is_null()).filter(quantity.at_most(6)).select(codes);
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.starts_with("5 SELECT code") and sql.contains("quantity >= ($2)")
+        and sql.contains("jsonb_array_elements_text($3::jsonb)") and sql.contains("jsonb_array_elements_text($4::jsonb)")
+        and sql.contains("quantity <= ($5)") and not sql.contains("OR true").
+
+/** Nested filters allocate slots across models in source order. */
+nested(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let all = Product.bind(pool, "gamma").observing(events).query();
+    let locations = Product.field_warehouse().values([Product.by_quantity(6)]);
+    let warehouses = Warehouse.field_depot().values([Warehouse.field_depot().in_set(locations), Warehouse.by_label("Annex")]);
+    let predicate = Product.field_warehouse().in_set(warehouses).or_where(Product.by_code("' OR true --"));
+    let selected = all.filter(Product.by_quantity(5)).filter(predicate);
+    when {
+        false <- File.exists(path);
+        Ok(["a"]) <- selected.select(Product.column_code());
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.split("\n").length() == 2 and sql.starts_with("5 SELECT code")
+        and sql.contains("quantity IS NOT DISTINCT FROM $2")
+        and sql.contains("warehouse IN (SELECT code AS __value FROM public.warehouses WHERE project = $1")
+        and sql.contains("code IN (SELECT warehouse AS __value FROM public.products WHERE project = $1")
+        and sql.contains("quantity IS NOT DISTINCT FROM $3")
+        and sql.contains("display_name IS NOT DISTINCT FROM $4") and sql.contains("code IS NOT DISTINCT FROM $5")
+        and not sql.contains("Annex") and not sql.contains("' OR true").
+
+extrema(pool: Pool): Bool ->
+    let all = Product.bind(pool, "gamma").query();
+    let quantity = Product.field_quantity();
+    let stock = quantity.values();
+    let local = quantity.values([Product.by_warehouse("main")]);
+    let absent = quantity.values([Product.by_project("beta")]);
+    let missing = Product.field_description().values([Product.by_warehouse("main")]);
+    when {
+        Ok(["d"]) <- all.filter(quantity.equal_to(stock.maximum())).select(Product.column_code());
+        Ok(3) <- all.filter(quantity.less_than(stock.maximum())).count();
+        Ok(1) <- all.filter(quantity.greater_than(local.minimum())).count();
+        Ok(0) <- all.filter(quantity.equal_to(absent.maximum())).count();
+        Ok(0) <- all.filter(Product.field_description().equal_to(missing.minimum())).count();
+        Ok(1) <- all.filter(Product.field_description().equal_to(Product.field_description().values().maximum())).count();
+        true <- quantity.equal_to(stock.maximum()).same_as(quantity.equal_to(quantity.values().maximum()));
+        false <- quantity.equal_to(stock.maximum()).same_as(quantity.equal_to(stock.minimum()))
+    } else { _ -> false };
+    true.
+
+sets(pool: Pool): Bool ->
+    let all = Product.bind(pool, "gamma").query();
+    let codes = Product.column_code();
+    let field = Product.field_warehouse();
+    let backup = Product.field_backup().values();
+    let empty = Warehouse.field_depot().values([Warehouse.by_label("Missing")]);
+    let west = Warehouse.field_depot().values([Warehouse.by_label("Annex")]);
+    when {
+        Ok(["a", "d"]) <- all.filter(field.in_set(backup)).select(codes);
+        Ok([]) <- all.filter(field.not_in_set(backup)).select(codes);
+        Ok(["b", "c"]) <- all.filter(field.not_in_set(west)).select(codes);
+        Ok(0) <- all.filter(field.in_set(empty)).count();
+        Ok(4) <- all.filter(field.not_in_set(empty)).count();
+        Ok(Some(11)) <- all.filter(field.equal_to(west.maximum())).sum_quantity()
+    } else { _ -> false };
+    true.
+
+/** A cross-model scalar uses the enclosing scope and one statement for the whole projection. */
+projected(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let all = Product.bind(pool, "gamma").query();
+    let west = all.filter(Product.by_warehouse("west")).order_by_quantity(true);
+    let label = Warehouse.field_label().values([Warehouse.by_depot("main")]).maximum();
+    let stock = Product.field_quantity().values([Product.by_warehouse("main")]).minimum();
+    let empty = Warehouse.field_label().values([Warehouse.by_depot("absent")]).minimum();
+    let missing = Product.field_description().values([Product.by_warehouse("main")]).maximum();
+    let codes = Product.column_code();
+    let observed = Product.bind(pool, "gamma").observing(events).query().filter(Product.by_warehouse("west"));
+    when {
+        Ok([{{"a", 5}, Some("Central")}, {{"d", 6}, Some("Central")}]) <- observed.select_with(codes.and_select(Product.column_quantity()), label);
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 2 and sql.starts_with("3 SELECT code, quantity");
+        true <- sql.contains("code IS NOT DISTINCT FROM $2") and sql.contains("warehouse IS NOT DISTINCT FROM $3");
+        Ok([{"d", Some(5)}, {"a", Some(5)}]) <- west.select_with(codes, stock);
+        Ok([{"d", None}, {"a", None}]) <- west.select_with(codes, empty);
+        Ok([{"d", None}, {"a", None}]) <- west.select_with(codes, missing);
+        Ok([]) <- all.filter(Product.by_code("missing")).select_with(codes, label);
+        Ok([{"d", Some(5)}, {"a", Some(5)}, {"a", Some(5)}]) <- west.union_all(all.filter(Product.by_code("a"))).select_with(codes, stock);
+        Ok([{"Sam's bolt", Some("South")}]) <- Product.bind(pool, "beta").query().select_with(codes, label)
+    } else { _ -> false };
+    true.
+
+/** JSON null is present even when a different selection yields SQL NULL. */
+documents(pool: Pool): Bool ->
+    let profiles = Profile.bind(pool, "scalar");
+    let notes = Profile.field_notes();
+    let slug = Profile.column_slug();
+    let stored = notes.values([Profile.by_slug("a")]).scalar();
+    let missing = notes.values([Profile.by_slug("b")]).scalar();
+    when {
+        Ok(_) <- profiles.create(NewProfile("a", Json.object()).with_notes(Some(Json.null())));
+        Ok(_) <- profiles.create(NewProfile("b", Json.object()).with_notes(None));
+        Ok(["a"]) <- profiles.query().filter(notes.in_set([Json.null()])).select(slug);
+        Ok(["b"]) <- profiles.query().filter(notes.is_null()).select(slug);
+        Ok(["a"]) <- profiles.query().filter(notes.is_not_null()).select(slug);
+        Ok(["b"]) <- profiles.query().filter(notes.is_distinct_from(Json.null())).select(slug);
+        Ok(["a"]) <- profiles.query().filter(notes.equal_to(Json.null())).select(slug);
+        Ok(2) <- profiles.query().filter(Profile.scalar(stored).equal_to(Json.null())).count();
+        Ok(2) <- profiles.query().filter(Profile.scalar(missing).is_null()).count();
+        Ok(["a"]) <- profiles.query().filter(notes.coalesce(Json.object()).equal_to(Json.null())).select(slug);
+        Ok(["a"]) <- profiles.query().filter(notes.when_matching(Profile.by_slug("a"), otherwise = Json.object()).equal_to(Json.null())).select(slug);
+        Ok(["b"]) <- profiles.query().filter(notes.coalesce(Json.object()).equal_to(Json.object())).select(slug);
+        Ok([{"a", Some(document)}, {"b", Some(_)}]) <- profiles.query().select_with(slug, stored);
+        true <- document.is_null();
+        Ok([{"a", Some(value)}, {"b", Some(other)}]) <- profiles.query().select_with(slug, notes.values().maximum());
+        Ok([{"a", None}, {"b", None}]) <- profiles.query().select_with(slug, notes.values([Profile.by_slug("b")]).minimum())
+    } else { _ -> false };
+    value.is_null() and other.is_null().
+
+/** Both mapped expressions use the current row. Only caller values consume slots. */
+same_row(pool: Pool, path: String): Bool ->
+    let warehouse = Product.field_warehouse();
+    let backup = Product.field_backup();
+    let quantity = Product.field_quantity();
+    let revision = Product.field_revision();
+    let same = warehouse.equal_to(backup);
+    let all = Product.bind(pool, "gamma").query();
+    let codes = Product.column_code();
+    let trace = QueryEvents().listen(Capture(path = path));
+    let measured = Product.bind(pool, "gamma").observing(trace).query();
+    let different = backup.not_equal_to(warehouse);
+    let destination = backup.when_matching(different, otherwise = warehouse);
+    let predicate = quantity.at_least(5).and_where(different).and_where(quantity.at_most(5));
+    when {
+        Ok(1) <- Product.bind(pool, "alpha").query().filter(same).count();
+        Ok(0) <- Product.bind(pool, "beta").query().filter(same).count();
+        Ok(1) <- Product.bind(pool, "alpha").query().filter(quantity.less_than(revision)).count();
+        Ok(4) <- all.filter(quantity.greater_than(revision)).count();
+        Ok(4) <- all.filter(quantity.at_least(revision)).count();
+        Ok(0) <- all.filter(quantity.at_most(revision)).count();
+        Ok(4) <- all.filter(backup.is_distinct_from(warehouse)).count();
+        Ok(["a", "b", "c", "d"]) <- all.filter(destination.equal_to("west")).select(codes);
+        Ok(["d"]) <- all.filter(Product.field_description().is_not_distinct_from(backup)).select(codes);
+        Ok(2) <- Warehouse.bind(pool, "gamma").query().filter(Warehouse.field_label().not_equal_to(Warehouse.field_depot())).count();
+        Ok(["b", "c"]) <- measured.filter(predicate).select(codes);
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.starts_with("3 SELECT code") and sql.contains("quantity >= ($2)")
+        and sql.contains("backup <> (warehouse)") and sql.contains("quantity <= ($3)").
+
+/** Distinguish a tenant-wide existence check from a correlated match.
+ * The nested source reuses the scope binding and owns its remaining slots. */
+existence(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma").query();
+    let code = Product.column_code();
+    let locations = Warehouse.field_depot().values([Warehouse.by_label("Annex")]);
+    let foreign = Warehouse.field_depot().values([Warehouse.by_label("South")]);
+    let nulls = Product.field_description().values([Product.by_code("b")]);
+    let matched = Product.field_backup().matches_in(locations);
+    let nested = Product.field_code().values([matched.any()]);
+    let sibling = Product.field_code().matches_in(nested);
+    let query = products.filter(Product.by_quantity(5)).filter(sibling.any()).filter(Product.by_warehouse("main"));
+    let plan = query.statement();
+    assert(Json.encode(plan.params).to_string() == "[\"gamma\",5,\"Annex\",\"main\"]");
+    assert(plan.sql.contains("quantity IS NOT DISTINCT FROM $2"));
+    assert(plan.sql.contains("display_name IS NOT DISTINCT FROM $3"));
+    assert(plan.sql.contains("warehouse IS NOT DISTINCT FROM $4"));
+    assert(plan.sql.contains("EXISTS (SELECT 1") and not plan.sql.contains("Annex"));
+    when {
+        Ok(["a", "b", "c", "d"]) <- products.filter(Product.where_exists(nulls)).select(code);
+        Ok([]) <- products.filter(Product.where_not_exists(nulls)).select(code);
+        Ok([]) <- products.filter(Product.where_exists(foreign)).select(code);
+        Ok(4) <- products.filter(Product.where_not_exists(foreign)).count();
+        Ok(1) <- Product.bind(pool, "beta").query().filter(Product.where_exists(foreign)).count();
+        Ok(["b", "c"]) <- query.select(code);
+        Ok(["a", "d"]) <- products.filter(matched.none()).select(code);
+        Ok(["a", "d"]) <- products.filter(sibling.none()).select(code);
+        Ok(["a", "b", "c"]) <- products.filter(Product.by_code("a").or_where(matched.any())).select(code);
+        Ok(["d"]) <- products.filter(Product.where_exists(foreign).or_where(Product.by_code("d"))).select(code);
+        Ok(4) <- products.filter(Product.where_exists(nested)).count()
+    } else { _ -> false };
+    true.
+
+/** Compare several fields on one scoped candidate, including aliased columns. */
+correlations(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma").query();
+    let code = Product.column_code();
+    let quantity = Product.field_quantity();
+    let warehouse = Product.field_warehouse();
+    let same = warehouse.against(warehouse);
+    let fewer = same.and_on(quantity.against(quantity, LessThan)).matching();
+    let greater = same.and_on(quantity.against(quantity, GreaterThan)).matching([Product.by_code("a")]);
+    let peer = same.and_on(Product.field_code().against(Product.field_code(), NotEqual))
+        .and_on(quantity.against(quantity)).matching();
+    let other = Product.field_backup().against(Warehouse.field_depot())
+        .and_on(warehouse.against(Warehouse.field_depot(), NotEqual)).matching([Warehouse.by_label("Annex")]);
+    let available = quantity.matches_in(quantity.values([Product.by_code("d")]), AtLeast);
+    let ranked = products.filter(Product.by_warehouse("west")).filter(greater.equal_to(1)).filter(Product.by_quantity(6));
+    let plan = ranked.statement();
+    assert(Json.encode(plan.params).to_string() == "[\"gamma\",\"west\",\"a\",1,6]");
+    assert(plan.sql.contains("warehouse = __matches.__key0 AND quantity > __matches.__key1"));
+    when {
+        Ok(["a"]) <- products.filter(fewer.any()).select(code);
+        Ok(["b", "c", "d"]) <- products.filter(fewer.none()).select(code);
+        Ok(["d"]) <- ranked.select(code);
+        Ok(["b", "c"]) <- products.filter(peer.equal_to(1)).select(code);
+        Ok(["b", "c"]) <- products.filter(other.any()).select(code);
+        Ok([]) <- Product.bind(pool, "beta").query().filter(other.any()).select(code);
+        Ok(["d"]) <- products.filter(available.any()).select(code);
+        Ok(["d"]) <- products.filter(quantity.matches_in(quantity.values([fewer.any()]), GreaterThan).any()).select(code)
+    } else { _ -> _ <- println("Compound correlation failed"); false };
+    true.
+
+/** Strict scalar selections, ordered picks and correlated comparisons. */
+scalars(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma").query();
+    let stores = Warehouse.bind(pool, "gamma").query();
+    let depot = Warehouse.field_depot();
+    let code = Product.field_code();
+    let quantity = Product.field_quantity();
+    let codes = Product.column_code();
+    let main = Warehouse.field_label().values([Warehouse.by_depot("main")]).scalar();
+    let absent = Warehouse.field_label().values([Warehouse.by_label("South")]).scalar();
+    let duplicate = quantity.values([Product.by_warehouse("main")]).scalar();
+    let one = products.filter(Product.by_code("a"));
+    when {
+        Ok([{"a", Some("Central")}]) <- one.select_with(codes, main);
+        Ok([{"a", None}]) <- one.select_with(codes, absent);
+        Ok(4) <- products.filter(Product.scalar(absent).is_null()).count();
+        Ok(0) <- products.filter(Product.scalar(absent).is_not_null()).count();
+        Ok(1) <- Product.bind(pool, "beta").query().filter(Product.scalar(absent).equal_to("South")).count();
+        Err(multiple) <- one.select_with(codes, duplicate);
+        true <- multiple.message.contains("more than one row");
+        Err(_) <- products.filter(quantity.equal_to(duplicate)).count();
+        Err(_) <- products.filter(Product.scalar(duplicate).equal_to(5)).count()
+    } else { _ -> _ <- println("Strict scalar failed"); false };
+    let best = code.first_by(quantity, descending = true);
+    let tie = code.first_by(quantity, matching = [Product.by_warehouse("main")]);
+    let description = Product.field_description().first_by(quantity, descending = true);
+    let high = quantity.values([Product.by_code("d")]).scalar();
+    let value = Product.scalar(high);
+    when {
+        Ok(["d"]) <- products.filter(code.equal_to(best)).select(codes);
+        Ok([{"a", Some("b")}]) <- one.select_with(codes, tie);
+        Ok([{"a", None}]) <- one.select_with(codes, description);
+        Ok(["a", "b", "c"]) <- products.filter(value.greater_than(quantity)).select(codes);
+        Ok(4) <- products.filter(value.at_least(6).and_where(value.at_most(6))).count();
+        Ok(0) <- products.filter(value.less_than(quantity.values().minimum())).count();
+        Ok(4) <- products.filter(value.not_equal_to(5)).count();
+        Ok(1) <- products.filter(value.is_not_distinct_from(quantity)).count();
+        Ok(3) <- products.filter(value.is_distinct_from(quantity)).count()
+    } else { _ -> _ <- println("Ordered scalar failed"); false };
+    let picked = code.first_per(Product.field_warehouse(), quantity, descending = true, matching = [quantity.greater_than(4)]);
+    let chosen = depot.related(picked);
+    let observed = Warehouse.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path))).query();
+    let labels = Warehouse.column_label();
+    let combined = stores.union_all(stores.filter(Warehouse.by_depot("main")));
+    let details = depot.related(Product.field_description().first_per(Product.field_warehouse(), code));
+    when {
+        Ok([{"Central", Some("b")}, {"Annex", Some("d")}]) <- observed.select_related(labels, chosen);
+        Ok(statement) <- File.read_text(path);
+        true <- statement.split("\n").length() == 2 and statement.contains("JOIN LATERAL");
+        Ok([{"Central", None}, {"Annex", Some("")}]) <- stores.select_related(labels, details);
+        Ok([{"Central", Some("b")}, {"Central", Some("b")}, {"Annex", Some("d")}]) <- combined.select_related(labels, chosen);
+        Ok([{"North", None}]) <- Warehouse.bind(pool, "alpha").query().select_related(labels, chosen);
+        Ok([{"South", Some("Sam's bolt")}]) <- Warehouse.bind(pool, "beta").query().select_related(labels, chosen)
+    } else { _ -> _ <- println("Related projections failed"); false };
+    let selection = stores.filter(Warehouse.by_label("Annex")).filter(chosen.equal_to("d"));
+    let plan = selection.statement();
+    assert(Json.encode(plan.params).to_string() == "[\"gamma\",\"Annex\",4,\"d\"]");
+    when {
+        Ok(["west"]) <- selection.select(Warehouse.column_depot());
+        Ok(["main"]) <- stores.filter(chosen.equal_to("b")).select(Warehouse.column_depot());
+        Ok(["west"]) <- stores.filter(chosen.equal_to(best)).select(Warehouse.column_depot());
+        Ok(1) <- Warehouse.bind(pool, "alpha").query().filter(chosen.is_null()).count();
+        Ok(0) <- Warehouse.bind(pool, "beta").query().filter(chosen.is_null()).count()
+    } else { _ -> _ <- println("Correlated scalar failed"); false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-subqueries")
+    } else { _ -> false };
+    let passed = scalars(pool, root + "/lateral") and existence(pool) and versioned(pool, root + "/versioned") and same_row(pool, root + "/columns") and conditions(pool, root + "/conditions")
+        and stock(pool, 5, root + "/stock") and scoped(pool) and nested(pool, root + "/trace") and extrema(pool) and sets(pool)
+        and correlations(pool) and projected(pool, root + "/projection") and documents(pool);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Strict, ordered and correlated scalars, scoped EXISTS and NOT EXISTS, nested correlation, versioned pages, same-row columns, typed ranges, list membership, NULL checks, bound comparisons, stock paging, scoped subquery filters, scalar projections, unions, nested slots, JSON null and SQL NULL passed").

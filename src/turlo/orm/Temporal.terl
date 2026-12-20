@@ -1,0 +1,252 @@
+/** Typed instant and local calendar comparisons for mapped timestamptz fields. */
+module turlo.orm.Temporal.
+
+import std.collections.List.
+import std.core.Option.
+import std.core.Option.{None, Some}.
+import std.data.Json.
+import std.time.Clock.
+import std.time.Date.Date.
+import turlo.orm.Subqueries.Statement.
+import turlo.orm.Timestamps.{Timestamp, Times}.
+
+/** An immutable wall-clock sample shared by all predicates in a query. */
+pub struct ReferenceTime { #micros: Int }.
+
+/** Truncate a nanosecond wall-clock value toward the earlier microsecond. */
+sample(nanos: Int): ReferenceTime ->
+    let micros = nanos div 1000;
+    ReferenceTime { #micros: if { nanos rem 1000 < 0 -> micros - 1; _ -> micros } }.
+
+/** Capture the clock once, before the query is built. */
+pub constructor ReferenceTime {
+    /** Read the system wall clock once. */
+    (): ReferenceTime -> sample(Clock.unix_time_ns());
+    /** Supply Unix nanoseconds for deterministic comparisons. Round
+     * down to the containing PostgreSQL microsecond, including before 1970. */
+    (nanos: Int): ReferenceTime -> sample(nanos)
+}.
+
+/** Return the containing Unix millisecond, including negative instants. */
+pub (reference: ReferenceTime) unix_milliseconds(): Int ->
+    let milliseconds = reference.#micros div 1000;
+    if { reference.#micros rem 1000 < 0 -> milliseconds - 1; _ -> milliseconds }.
+
+/** Return the containing Unix second. Floor fractional times before the epoch. */
+pub (reference: ReferenceTime) unix_seconds(): Int ->
+    let seconds = reference.#micros div 1000000;
+    if { reference.#micros rem 1000000 < 0 -> seconds - 1; _ -> seconds }.
+
+/** Include the whole seconds containing both samples. Reversed instants
+ * fail even if they share the same second at PostgreSQL precision. */
+pub (reference: ReferenceTime) through(last: ReferenceTime): Times ->
+    if {
+        reference.#micros > last.#micros -> Times(1, 0);
+        _ -> Times(reference.unix_seconds(), last.unix_seconds())
+    }.
+
+/** Select the preceding whole seconds. Zero selects the clock sample itself.
+ * Negative and unrepresentable spans yield InvalidRange on a nonempty draw. */
+pub (reference: ReferenceTime) past(seconds: Int): Times ->
+    let now = reference.unix_seconds();
+    when { true <- seconds >= 0; Some(first) <- now.checked_sub(seconds) }
+    else { _ -> Times(1, 0) };
+    Times(first, if { seconds == 0 -> now; _ -> now - 1 }).
+
+/** Select the following whole seconds. Zero selects the clock sample itself.
+ * Negative and unrepresentable spans yield InvalidRange on a nonempty draw. */
+pub (reference: ReferenceTime) future(seconds: Int): Times ->
+    let now = reference.unix_seconds();
+    when { true <- seconds >= 0; Some(last) <- now.checked_add(seconds) }
+    else { _ -> Times(1, 0) };
+    Times(if { seconds == 0 -> now; _ -> now + 1 }, last).
+
+/** A local wall-clock reading, independent of date, UTC offset and time zone. */
+pub struct TimeOfDay { #micros: Int }.
+
+/** Validate a local time with PostgreSQL microsecond precision. */
+pub constructor TimeOfDay {
+    /** Hours are 0–23. Minutes and seconds are 0–59. Microseconds are
+     * 0–999999. Invalid components return None without wrapping to another day. */
+    (hour: Int, minute: Int = 0, second: Int = 0, microsecond: Int = 0): Option[TimeOfDay] ->
+        when { true <- hour >= 0 and hour < 24 and minute >= 0 and minute < 60
+            and second >= 0 and second < 60 and microsecond >= 0 and microsecond < 1_000_000 }
+        else { _ -> None };
+        Some(TimeOfDay { #micros: ((hour * 60 + minute) * 60 + second) * 1_000_000 + microsecond })
+}.
+
+/** A date without a time of day. */
+type CivilDay.
+/** A local clock reading in microseconds since midnight. */
+type CivilTime.
+/** An integer year, month or day of month. */
+type Component.
+/** An ISO timestamp with an explicit UTC offset. */
+type IsoTime.
+/** The signed count of microseconds from the Unix epoch. */
+type UnixMicros.
+/** Choose the PostgreSQL conversion used for a bound value. */
+type Storage = CivilDay | CivilTime | Component | IsoTime | UnixMicros.
+
+/** A reference value awaiting its parameter position in the containing query. */
+pub struct TimeBound { #value: Json, #storage: Storage }.
+
+/** A comparison operand compatible with the selected temporal projection.
+ * A date alone has no instant. Numeric thresholds apply only to date parts. */
+pub trait TimeOperand[Value, Kind] {
+    /** Bind the value without consulting the database clock. */
+    (value: Value) time_bound(): TimeBound.
+}.
+
+/** Use a calendar date only with the calendar view of a timestamp. */
+pub impl TimeOperand[Date] for Date {
+    /** Preserve the supplied calendar date in every time zone. */
+    (day: Date) time_bound(): TimeBound ->
+        TimeBound { #value: Json.string(day.to_iso()), #storage: CivilDay }.
+}.
+
+/** Use a local time exclusively with the time-of-day view. */
+pub impl TimeOperand[TimeOfDay] for TimeOfDay {
+    /** Bind the number of microseconds from local midnight. */
+    (value: TimeOfDay) time_bound(): TimeBound ->
+        TimeBound { #value: Json.int(value.#micros), #storage: CivilTime }.
+}.
+
+/** Compare a calendar component with an integer threshold. */
+pub impl TimeOperand[Int] for Int {
+    /** Pass the threshold as a bound integer. */
+    (value: Int) time_bound(): TimeBound ->
+        TimeBound { #value: Json.int(value), #storage: Component }.
+}.
+
+/** Use an explicit timestamp directly or compare its selected local part. */
+pub impl TimeOperand[Kind] for Timestamp {
+    /** Bind the checked ISO timestamp with its original offset. */
+    (stamp: Timestamp) time_bound(): TimeBound ->
+        TimeBound { #value: Json.string(stamp.text()), #storage: IsoTime }.
+}.
+
+/** Use the same sampled instant for clock-relative and calendar comparisons. */
+pub impl TimeOperand[Kind] for ReferenceTime {
+    /** Bind the captured microsecond count as an integer. */
+    (reference: ReferenceTime) time_bound(): TimeBound ->
+        TimeBound { #value: Json.int(reference.#micros), #storage: UnixMicros }.
+}.
+
+/** The entire calendar date. */
+type FullDate.
+/** The local time without its date. */
+type WallTime.
+/** Local calendar year. */
+type YearPart.
+/** Local calendar month. */
+type MonthPart.
+/** Local day of month. */
+type DayPart.
+/** A closed set of local timestamp projections. */
+type Part = FullDate | WallTime | YearPart | MonthPart | DayPart.
+
+/** A deferred comparison against a generated physical timestamp column. */
+pub struct TimeTest { #zone: Option[String], #part: Part, #op: String, #bound: TimeBound }.
+
+/** Convert seconds and the subsecond remainder separately to avoid losing
+ * microseconds to floating-point rounding in the full epoch count. */
+reference_sql(storage: Storage, slot: String): String ->
+    case storage {
+        CivilDay -> slot + "::date";
+        CivilTime -> "(time '00:00:00' + " + slot + "::bigint * interval '1 microsecond')";
+        Component -> slot + "::bigint";
+        IsoTime -> slot + "::timestamptz";
+        UnixMicros -> "(to_timestamp((" + slot + "::bigint / 1000000)::double precision) + mod("
+            + slot + "::bigint, 1000000) * interval '1 microsecond')"
+    }.
+
+/** Convert to local time before extracting a component on either side. */
+local_sql(part: Part, zone_slot: String, source: String): String ->
+    let local = "timezone(" + zone_slot + "::text, " + source + ")";
+    case part {
+        FullDate -> local + "::date";
+        WallTime -> local + "::time";
+        YearPart -> "extract(year FROM " + local + ")::int";
+        MonthPart -> "extract(month FROM " + local + ")::int";
+        DayPart -> "extract(day FROM " + local + ")::int"
+    }.
+
+/** Append a predicate for a trusted generated column. Both instants use
+ * the same bound zone for local comparisons. SQL NULL never matches. */
+pub (test: TimeTest) append_time(plan: Statement, column: String): Statement ->
+    let index = plan.params.length() + 1;
+    let bound = test.#bound;
+    case test.#zone {
+        None -> let rhs = reference_sql(bound.#storage, "$" + index.to_string());
+            {sql: plan.sql + column + test.#op + rhs, params: plan.params.concat([bound.#value])};
+        Some(zone) -> let slot = "$" + index.to_string();
+            let value = reference_sql(bound.#storage, "$" + (index + 1).to_string());
+            let rhs = if {
+                bound.#storage == IsoTime or bound.#storage == UnixMicros -> local_sql(test.#part, slot, value);
+                _ -> value
+            };
+            {sql: plan.sql + local_sql(test.#part, slot, column) + test.#op + rhs,
+                params: plan.params.concat([Json.string(zone), bound.#value])}
+    }.
+
+/** A mapped comparison target preserving its model filter and time precision. */
+pub struct TimeField[Filter, Kind] { #apply: (TimeTest) -> Filter, #zone: Option[String], #part: Part, #kind: List[Kind] }.
+
+/** Bind generated timestamp columns to the containing model's predicates. */
+pub constructor TimeField[Filter, Kind] {
+    /** Start with instant precision. Generated mappers supply the callback. */
+    (apply: (TimeTest) -> Filter): TimeField[Filter, Kind] ->
+        TimeField { #apply: apply, #zone: None, #part: FullDate, #kind: List[Kind]() }
+}.
+
+/** Compare local calendar days in a PostgreSQL zone. Defaults to UTC. */
+pub (field: TimeField[Filter, Timestamp]) date(zone: String = "UTC"): TimeField[Filter, Date] ->
+    TimeField { #apply: field.#apply, #zone: Some(zone), #part: FullDate, #kind: List[Date]() }.
+
+/** Compare the time of day in a PostgreSQL zone, defaulting to UTC.
+ * Both occurrences of a repeated local time compare equally. */
+pub (field: TimeField[Filter, Timestamp]) time(zone: String = "UTC"): TimeField[Filter, TimeOfDay] ->
+    TimeField { #apply: field.#apply, #zone: Some(zone), #part: WallTime, #kind: List[TimeOfDay]() }.
+
+/** Select a component of the already zoned calendar date. */
+component[Filter](field: TimeField[Filter, Date], part: Part): TimeField[Filter, Int] ->
+    TimeField { #apply: field.#apply, #zone: field.#zone, #part: part, #kind: List[Int]() }.
+
+/** Compare the local calendar year. */
+pub (field: TimeField[Filter, Date]) year(): TimeField[Filter, Int] -> component(field, YearPart).
+
+/** Compare the local month number, from 1 through 12. */
+pub (field: TimeField[Filter, Date]) month(): TimeField[Filter, Int] -> component(field, MonthPart).
+
+/** Compare the local day of the month, from 1 through 31. */
+pub (field: TimeField[Filter, Date]) day(): TimeField[Filter, Int] -> component(field, DayPart).
+
+/** Attach a fixed comparison to a bound temporal value. */
+predicate[Filter, Kind](field: TimeField[Filter, Kind], op: String, bound: TimeBound): Filter ->
+    let apply = field.#apply;
+    apply(TimeTest { #zone: field.#zone, #part: field.#part, #op: op, #bound: bound }).
+
+/** Match the same instant or local value. */
+pub (field: TimeField[Filter, Kind]) equal_to[Value](value: TimeOperand[Value, Kind]): Filter ->
+    predicate(field, " = ", value.time_bound()).
+
+/** Match a different non-null instant or local value. */
+pub (field: TimeField[Filter, Kind]) not_equal_to[Value](value: TimeOperand[Value, Kind]): Filter ->
+    predicate(field, " <> ", value.time_bound()).
+
+/** Match values strictly before the reference. */
+pub (field: TimeField[Filter, Kind]) less_than[Value](value: TimeOperand[Value, Kind]): Filter ->
+    predicate(field, " < ", value.time_bound()).
+
+/** Match values strictly after the reference. */
+pub (field: TimeField[Filter, Kind]) greater_than[Value](value: TimeOperand[Value, Kind]): Filter ->
+    predicate(field, " > ", value.time_bound()).
+
+/** Match the reference and earlier values. */
+pub (field: TimeField[Filter, Kind]) at_most[Value](value: TimeOperand[Value, Kind]): Filter ->
+    predicate(field, " <= ", value.time_bound()).
+
+/** Match the reference and later values. */
+pub (field: TimeField[Filter, Kind]) at_least[Value](value: TimeOperand[Value, Kind]): Filter ->
+    predicate(field, " >= ", value.time_bound()).

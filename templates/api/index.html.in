@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>__NAME__</title>
+</head>
+<body>
+  <main ng-controller="Workspace as vm">
+    <h1>__NAME__</h1>
+    <nav>
+      <a ng-state="'home'">Home</a>
+      <a ng-repeat="resource in vm.catalog.resources" ng-state="resource.state" ng-bind="resource.model"></a>
+    </nav>
+    <div ng-view></div>
+  </main>
+</body>
+</html>

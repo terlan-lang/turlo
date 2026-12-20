@@ -1,0 +1,117 @@
+/** Session-scoped server-sent snapshots for generated Turlo record and list views. */
+module turlo.live.Live.
+
+import std.core.Option.
+import std.core.Option.{None, Some}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.encoding.Base64.
+import std.http.{Request, Response, Router, Sse}.
+import std.http.Router.{Continue, MiddlewareResult, Respond}.
+import std.http.Sse.{Handler as SseHandler}.
+import std.time.Clock.
+import std.net.Uri.
+import turlo.live.EndpointFunctions.
+
+/** A monotonically versioned public projection. Never include credentials or hidden record fields. */
+pub struct Snapshot { revision: Int, data: Json }.
+
+/** Generated per view. Each read must reauthorize the current request and load committed state.
+ * Return None on missing records, lost access or failure. */
+pub struct Feed { name: String, read: (Request, String, EndpointFunctions.Binder) -> Option[Snapshot] }.
+
+/** Use decimal strings so JavaScript can compare revisions above its safe integer range. */
+frame(snapshot: Snapshot): String ->
+    Json.encode({revision: snapshot.revision.to_string(), data: snapshot.data}).to_string().
+
+/** Encode initial state for an HTML attribute without exposing interpolation syntax. */
+pub (snapshot: Snapshot) initial(): String -> Base64.encode_url(frame(snapshot)).
+
+/** The registered feeds shared by the stream route. */
+struct Streams { feeds: List[Feed] }.
+
+/** Revalidate the session, deadline and projection on every pull, including reconnect. */
+current(request: Request, feeds: List[Feed]): Option[Snapshot] ->
+    when {
+        Some({digest, key, links}) <- EndpointFunctions.subscription_key(request);
+        [feed] <- [item | item <- feeds, Hash.sha256(item.name) == digest];
+        read <- feed.read;
+        Some(snapshot) <- read(request, key, links);
+        true <- snapshot.revision >= 0
+    } else { _ -> None };
+    Some(snapshot).
+
+/** Reject unauthorized subscriptions before sending stream headers. */
+admit(request: Request, feeds: List[Feed]): MiddlewareResult ->
+    case current(request, feeds) {
+        Some(_) -> Continue;
+        None -> Respond(Response.text("Unavailable", 403).with_header("Cache-Control", "private, no-store"))
+    }.
+
+/** Read one absolute snapshot on demand. Slow clients never build an unbounded backlog. */
+pull(request: Request, feeds: List[Feed]): Option[Sse.Event] ->
+    _ <- Clock.sleep_ms(750);
+    when { Some(snapshot) <- current(request, feeds) } else { _ -> None };
+    Some(Sse.data(frame(snapshot)).with_id(snapshot.revision.to_string()).with_retry_ms(1000)).
+
+/** Bound the event queue and each encoded snapshot for slow readers. */
+impl SseHandler for Streams {
+    /** Create a producer with the original request and its session credentials. */
+    (streams: Streams) endpoint(request: Request): Sse.Endpoint ->
+        Sse.endpoint(2, 65536).producer(() -> pull(request, streams.feeds)).
+}.
+
+/** Add one private stream route for all live views. No route is installed for ordinary views. */
+pub mount(router: Router, feeds: List[Feed]): Router ->
+    case feeds {
+        [] -> router;
+        _ -> router.group("/_turlo/live", (routes) ->
+            routes.use((request: Request) -> admit(request, feeds)).sse_with("/:binding", Streams(feeds = feeds)))
+    }.
+
+/** Apply the same byte and control-character limits to initial and streamed searches. */
+pub valid_query(value: String): Bool ->
+    value.byte_size() <= 256 and [c | c <- value.codepoints(), c < 32 or c == 127].is_empty().
+
+/** Read the single public text filter on a live query. The private scope
+ * always comes from the session-bound link. Reject duplicates and controls. */
+pub query_input(request: Request): Option[String] ->
+    let raw = request.query_string();
+    when { true <- raw != "" } else { _ -> Some("") };
+    when {
+        true <- raw.byte_size() <= 770 and raw.starts_with("q=") and not raw.contains("&");
+        [{"q", value}] <- Uri.query_pairs(raw);
+        true <- valid_query(value)
+    } else { _ -> None };
+    Some(value).
+
+/** A repeatable, authorized read of ordered current state. The adapter maps its
+ * own version to a monotone view revision and provides stable row identities. */
+pub struct Source[T] {
+    read: (Request, String) -> Option[{Int, List[T]}],
+    identify: (T) -> String,
+}.
+
+/** Capture identity once per row before projecting fields or issuing links.
+ * Missing access, invalid revisions and invalid pages fail the whole read. */
+pub (source: Source[T]) checked(request: Request, scope: String): Option[{Int, List[{String, T}]}] ->
+    let read = source.read;
+    let identify = source.identify;
+    when {
+        Some({revision, items}) <- read(request, scope);
+        true <- revision >= 0 and items.length() <= 100;
+        rows <- [{identify(item), item} | item <- items];
+        true <- valid_page([key | {key, _} <- rows])
+    } else { _ -> None };
+    Some({revision, rows}).
+
+/** Reject duplicate or oversized keys before issuing callbacks for a bounded page. */
+pub valid_page(keys: List[String]): Bool ->
+    keys.length() <= 100 and distinct(keys, []).
+
+/** Check identity before sending any rows to AngularTS. */
+distinct(keys: List[String], seen: List[String]): Bool ->
+    case keys {
+        [] -> true;
+        [key | rest] -> key != "" and key.byte_size() <= 512 and [k | k <- seen, k == key] == [] and distinct(rest, seen.concat([key]))
+    }.

@@ -1,0 +1,47 @@
+/** Test-only HTTP entry point installed in a disposable inventory build. */
+module inventory.Http.
+
+import inventory.{Product, Warehouse}.
+import inventory.Product.NewProduct.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.collections.Map.
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Connection.
+import std.http.{Request, Response, Router}.
+import turlo.database.PostgresSessions.{Session, Commit}.
+
+/** Both generated inserts must use the host deadline and the same transaction. */
+related(storage: Session, connection: Connection, scope: String = "deadline"): Result[Unit, Error] ->
+    let session = storage.borrow(connection);
+    when {
+        Ok(_) <- Warehouse.create_in(session, scope, NewWarehouse("main", "Dock"));
+        Ok(_) <- Product.create_in(session, scope, NewProduct("part", "main"))
+    } else { Err(error) -> Err(error) };
+    Ok(Unit).
+
+/** Allow a retry with the same keys to demonstrate rollback and recovery. */
+write(storage: Session): Response ->
+    case storage.run[Unit](connect, (connection) -> related(storage, connection)) {
+        Ok(_) -> Response().with_status(201).json({saved: true});
+        Err(_) -> Response().with_status(503).json({saved: false})
+    }.
+
+/** A serialization abort must spend part of the original request budget. */
+retry_write(storage: Session): Response ->
+    case storage.commit[Unit](connect, (connection) ->
+        when { Ok(_) <- related(storage, connection, "retry") } else { Err(reason) -> Err(reason) };
+        Ok(Commit(Unit)), attempts = 2) {
+        Ok(_) -> Response().with_status(201).json({saved: true});
+        Err(_) -> Response().with_status(503).json({saved: false})
+    }.
+
+/** Accept a write only on the local fixture server. */
+pub configure_router(environment: Map[String, String]): Router ->
+    let storage = Session(environment.get("TERLAN_DATABASE_URL"));
+    Router().post("/related", (_request) -> write(storage))
+        .post("/retry", (_request) -> retry_write(storage)).
+
+/** Supply the same route for offline discovery. */
+pub router(): Router -> configure_router(Map[String, String]()).

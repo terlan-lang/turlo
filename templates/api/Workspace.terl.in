@@ -1,0 +1,26 @@
+/** Browser behavior for the generated AngularTS workspace. */
+module browser.Workspace.
+
+import std.collections.List.
+
+/** Select this application's AngularTS module. */
+pub application(): String -> "__APP__".
+
+/** Map the API health response to a user-facing status. */
+pub health(status: String): String ->
+    if { status == "ok" -> "API connected"; _ -> "API unavailable" }.
+
+/** A public listing and its AngularTS route. */
+pub type Screen = { model: String, table: String, fields: List[String], state: String, url: String }.
+
+/** Derive the navigation item and router state from a public model projection. */
+pub screen(model: String, table: String, fields: List[String]): Screen ->
+    { model: model, table: table, fields: fields, state: "list" + model, url: "/ui/" + table }.
+
+/** Reject incomplete credentials and project names that resolve as relative paths. */
+pub ready(project: String, token: String): Bool ->
+    project != "" and project != "." and project != ".." and token != "".
+
+/** Discard responses after either input changes. */
+pub current(project: String, token: String, active_project: String, active_token: String): Bool ->
+    project == active_project and token == active_token.

@@ -1,0 +1,41 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.crypto.Entropy.
+import std.encoding.Base64.
+import std.http.{Request, Response}.
+import std.io.Console.println.
+import turlo.auth.ProtectedCookies.
+
+key(): String -> Base64.encode_url_unpadded_bytes(Entropy.bytes(32)).
+
+check(): Bool ->
+    let first = key();
+    let second = key();
+    when {
+        Err(_) <- ProtectedCookies.keys("short", []);
+        Err(_) <- ProtectedCookies.keys(second, [""]);
+        Ok(old) <- ProtectedCookies.keys(first, []);
+        Ok(active) <- ProtectedCookies.keys(second, [first]);
+        Ok(retired) <- ProtectedCookies.keys(second, []);
+        Ok(encoded) <- old.seal("cart", "a:café", 101);
+        Some("a:café") <- active.open_at("cart", encoded, 100);
+        None <- retired.open_at("cart", encoded, 100);
+        None <- active.open_at("cart", encoded, 101);
+        None <- active.open_at("other", encoded, 100);
+        None <- active.open_at("cart", encoded + "a", 100);
+        Err(_) <- active.seal("bad;name", "", 100);
+        Err(_) <- active.seal("terlan_session", "foo", 100);
+        Err(_) <- active.write(Response(), "cart", "", 0);
+        Ok(response) <- active.write(Response(), "cart", "private value", 60);
+        [header] <- response.header_values("Set-Cookie");
+        Some({pair, flags}) <- header.split_once(";")
+    } else { _ -> false };
+    let incoming = Request(headers = [{"cookie", pair}]);
+    flags.contains("Secure") and flags.contains("HttpOnly") and flags.contains("SameSite=Lax")
+        and flags.contains("Path=/") and flags.contains("Max-Age=60")
+        and not pair.contains("private") and retired.read(incoming, "cart") == Some("private value")
+        and old.read(incoming, "cart") == None.
+
+assert(check());
+println("Encrypted cookies, name binding, tampering, expiry, key rotation and cookie attributes passed").

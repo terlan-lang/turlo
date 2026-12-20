@@ -1,0 +1,22 @@
+#!/usr/bin/env -S terlc run
+/** Generate the PostgreSQL queue schema with separate indexes for claims and inspection. */
+import std.io.Console.println.
+import std.system.Arguments.
+import std.core.Option.Some.
+
+let base = "CREATE TABLE public.turlo_jobs (\n"
+    + "    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, queue text NOT NULL, kind text NOT NULL,\n"
+    + "    version bigint NOT NULL CHECK (version > 0), payload jsonb NOT NULL,\n"
+    + "    attempts bigint NOT NULL DEFAULT 0, available_at timestamptz NOT NULL, failed_at timestamptz\n"
+    + ");\n"
+    + "CREATE INDEX turlo_jobs_ready ON public.turlo_jobs(queue, available_at, id) WHERE failed_at IS NULL;\n"
+    + "CREATE INDEX turlo_jobs_failed ON public.turlo_jobs(queue, id) WHERE failed_at IS NOT NULL;\n";
+let groups = "CREATE TABLE public.turlo_job_groups (\n"
+    + "    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, queue text NOT NULL, chained boolean NOT NULL,\n"
+    + "    total bigint NOT NULL CHECK (total > 0), cancelled boolean NOT NULL DEFAULT false\n"
+    + ");\n"
+    + "ALTER TABLE public.turlo_jobs ADD COLUMN group_id bigint REFERENCES public.turlo_job_groups(id),\n"
+    + "    ADD COLUMN predecessor bigint UNIQUE REFERENCES public.turlo_jobs(id) ON DELETE SET NULL;\n"
+    + "CREATE INDEX turlo_jobs_group ON public.turlo_jobs(group_id);";
+let schema = case Arguments.get(0) { Some("--groups-only") -> groups; _ -> base + groups };
+println("-- +terlan Up\n" + schema).

@@ -1,0 +1,101 @@
+#!/usr/bin/env -S terlc run
+/** Check draft-field matching independently of catalog upsert targets. */
+import inventory.{Product, Warehouse, Delivery, Profile}.
+import inventory.Product.{NewProduct, ProductMatch, ProductMatchChanged, ProductMissingMatch, ProductMatchConflict,
+    ProductChange, ProductRecord, ProductProtectedEdit, ProductCreation, ProductUpdate}.
+import inventory.Warehouse.NewWarehouse.
+import inventory.Delivery.{DeliveryMatch, NewDelivery}.
+import inventory.Profile.{ProfileMatch, NewProfile}.
+import postgres.Driver.connect.
+import std.core.{Error, Result}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Timestamps.
+import turlo.database.PostgresSessions.{Session, PooledSession, Creating, Updating}.
+
+type Redirect.
+
+impl Creating[String, NewProduct] for Redirect {
+    (_rule: Redirect) creating(connection: Connection, scope: String, draft: NewProduct): Result[NewProduct, Error] ->
+        when { Ok(_) <- Warehouse.bind(connection, scope).create(NewWarehouse("side", "Rollback")) }
+        else { Err(reason) -> Err(reason) };
+        Ok(draft.with_description(Some("redirected"))).
+}.
+
+impl Updating[ProductRecord, ProductChange] for Redirect {
+    (_rule: Redirect) updating(_connection: Connection, _record: ProductRecord, edit: ProductChange): Result[ProductChange, Error] ->
+        Ok(edit.set_description(Some("redirected"))).
+}.
+
+/** Select the lowest key, preserve the match and never copy a candidate primary key onto a hit. */
+products(pool: Pool): Bool ->
+    let db = PooledSession(pool);
+    let scope = "matches";
+    let sites = Warehouse.bind(pool, scope);
+    let items = Product.bind(pool, scope);
+    let matchers = ProductMatch().warehouse().description().warehouse();
+    let draft = NewProduct("candidate", "main").with_quantity(12);
+    let supplied = draft.with_description(None);
+    let prepare = ProductCreation().prepare(Redirect);
+    when {
+        Err(Error {code: ProductMissingMatch, message: _}) <- ProductMatch().find_or_create(Session(None), scope, draft);
+        Err(Error {code: ProductMissingMatch, message: _}) <- matchers.update_or_create(Session(None), scope, draft);
+        Ok(_) <- sites.create(NewWarehouse("main", "Site"));
+        Ok(_) <- Warehouse.bind(pool, "matches-other").create(NewWarehouse("main", "Other"));
+        Ok(_) <- items.create(NewProduct("z", "main").with_description(None));
+        Ok(earliest) <- items.create(NewProduct("a", "main").with_description(None));
+        Ok(found) <- matchers.find_or_create(db, scope, supplied, prepare);
+        true <- not found.created and found.record == earliest;
+        Err(Error {code: ProductProtectedEdit, message: _}) <- matchers.update_or_create(db, scope, supplied,
+            prepare, ProductUpdate().prepare(Redirect));
+        Ok(edited) <- matchers.update_or_create(db, scope, supplied);
+        true <- not edited.created and edited.record.key.code == "a" and edited.record.value.quantity == 12;
+        true <- edited.record.revision == earliest.revision + 1 and edited.record.value.description == None;
+        Ok(same) <- matchers.update_or_create(db, scope, supplied);
+        true <- same.record == edited.record;
+        Ok(other) <- matchers.find_or_create(db, "matches-other", supplied);
+        true <- other.created and other.record.key.code == "candidate";
+        Err(Error {code: ProductMatchChanged, message: _}) <- matchers.find_or_create(db, scope, draft.with_description(Some("new")), prepare);
+        Ok(None) <- sites.find("side");
+        Err(Error {code: ProductMatchConflict, message: _}) <- matchers.find_or_create(db, scope,
+            NewProduct("a", "main").with_description(Some("different")));
+        Ok(2) <- items.query().count()
+    } else { _ -> false };
+    true.
+
+/** Match a mapped timestamp on an identity table and compare JSON documents by value. */
+documents(pool: Pool): Bool ->
+    let db = PooledSession(pool);
+    let times = DeliveryMatch().sent_at();
+    let docs = ProfileMatch().settings().notes();
+    when {
+        Some(a) <- Timestamps.parse("2024-03-01T01:00:00+02:00");
+        Some(b) <- Timestamps.parse("2024-02-29T23:00:00Z");
+        Ok(sent) <- times.find_or_create(db, "matches", NewDelivery(a));
+        Ok(received) <- times.update_or_create(db, "matches", NewDelivery(b).with_received_at(Some(a)));
+        true <- sent.created and not received.created and sent.record.key == received.record.key;
+        true <- received.record.value.received_at != None;
+        Ok(profile) <- docs.find_or_create(db, "matches", NewProfile("first", Json.int(1)).with_notes(Some(Json.encode({x: 1, y: 2}))));
+        Ok(same) <- docs.find_or_create(db, "matches", NewProfile("second", Json.int(1)).with_notes(Some(Json.encode({y: 2, x: 1}))));
+        true <- profile.created and not same.created and same.record.key == profile.record.key;
+        true <- same.record.key.slug == "first" and same.record.revision == 1;
+        Some(notes) <- same.record.value.notes;
+        Ok(x) <- notes.get("x");
+        Ok(y) <- notes.get("y");
+        true <- x.as_int() == Ok(1) and y.as_int() == Ok(2);
+        Ok(1) <- Profile.bind(pool, "matches").query().count()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) } else { _ -> false };
+    assert(products(pool));
+    assert(documents(pool));
+    true.
+
+assert(run());
+println("Scoped draft matches, first key, protected edits, nulls, identities, timestamps and JSON passed").

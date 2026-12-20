@@ -1,0 +1,47 @@
+module tasks.Configuration.
+
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.{Option, Result, String}.
+import std.collections.Map.
+import turlo.auth.Auth.{BearerCredential, credential}.
+
+/** Configuration errors identify the setting without retaining its value. */
+pub struct ConfigurationError {
+    name: String,
+    problem: String,
+}.
+
+pub struct AccessSettings {
+    project: String,
+    credential: BearerCredential,
+}.
+
+pub struct Settings {
+    access: Result[AccessSettings, ConfigurationError],
+    database_url: Option[String],
+    work_timeout: Option[String],
+}.
+
+pub parse(digest: Option[String], project: Option[String], database_url: Option[String], work_timeout: Option[String] = None): Settings ->
+    Settings(access = access_settings(digest, project), database_url = database_url, work_timeout = work_timeout).
+
+access_settings(digest: Option[String], project: Option[String]): Result[AccessSettings, ConfigurationError] ->
+    when {
+        Some(project_value) <- project
+    } else { _ -> Err(ConfigurationError(name = "TURLO_TASK_PROJECT", problem = "missing")) };
+    if {
+        project_value.trim().is_empty() -> Err(ConfigurationError(name = "TURLO_TASK_PROJECT", problem = "invalid"));
+        _ -> when {
+            Some(digest_value) <- digest
+        } else { _ -> Err(ConfigurationError(name = "TURLO_TASK_TOKEN_SHA256", problem = "missing")) };
+        case credential(digest_value) {
+            Ok(value) -> Ok(AccessSettings(project = project_value, credential = value));
+            Err(_) -> Err(ConfigurationError(name = "TURLO_TASK_TOKEN_SHA256", problem = "invalid"))
+        }
+    }.
+
+/** Immutable environment supplied once by server admission. */
+pub from_environment(environment: Map[String, String]): Settings ->
+    parse(environment.get("TURLO_TASK_TOKEN_SHA256"),
+        environment.get("TURLO_TASK_PROJECT"), environment.get("TERLAN_DATABASE_URL"), environment.get("TURLO_WORK_TIMEOUT_MS")).

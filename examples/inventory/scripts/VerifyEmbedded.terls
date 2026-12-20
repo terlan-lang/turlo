@@ -1,0 +1,72 @@
+#!/usr/bin/env -S terlc run
+/** Verify typed multi-column values through the generated scoped model API. */
+import inventory.{Product, Warehouse, Delivery}.
+import inventory.Product.{NewProduct, ProductDetails, ProductChange}.
+import inventory.Warehouse.NewWarehouse.
+import inventory.Delivery.{DeliveryTransitInput, DeliveryChange}.
+import postgres.Driver.connect.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.PooledSession.
+import turlo.orm.Records.RevisionConflict.
+import turlo.orm.Timestamps.
+
+/** Default omission, explicit null and a partial override must remain distinct. */
+details(pool: Pool): Bool ->
+    let scope = "embedded";
+    let storage = PooledSession(pool);
+    let sites = Warehouse.bind(pool, scope);
+    let items = Product.bind(pool, scope);
+    let original = ProductDetails(None, 7);
+    let revised = ProductDetails(Some("blue mug"), 9);
+    let proposed = NewProduct("mug", "home").with_quantity(1).with_details(original);
+    let edit = ProductChange().set_details(revised);
+    when {
+        Ok(site) <- sites.create(NewWarehouse("home", "Shelf"));
+        Ok(1) <- sites.query([Warehouse.by_audit(site.value.audit())]).count();
+        Ok(a) <- items.create(proposed);
+        Ok(b) <- items.create(original.draft("plate", "home").with_quantity(5));
+        Ok(c) <- items.create(NewProduct("cup", "home").with_quantity(7));
+        true <- a.value.details() == original and b.value.details() == ProductDetails(None, 5);
+        true <- c.value.details() == ProductDetails(Some("Unclassified"), 7);
+        Ok(1) <- items.query([Product.by_details(original)]).count();
+        Ok(changed) <- Product.update_in(storage, a.key, a.revision, edit);
+        true <- changed.value.details() == revised and changed.revision == a.revision + 1;
+        Err(RevisionConflict) <- Product.update_in(storage, a.key, a.revision, ProductChange().set_details(original));
+        Err(_) <- Product.update_in(storage, a.key, changed.revision, ProductChange().set_details(ProductDetails(None, -1)));
+        Ok(Some(saved)) <- items.find("mug");
+        true <- saved.value.details() == revised and saved.revision == changed.revision;
+        Ok(0) <- items.query([Product.by_details(original)]).count();
+        Ok(1) <- items.query([Product.by_details(revised)]).count();
+        Ok(0) <- Product.bind(pool, "other").query([Product.by_details(revised)]).count()
+    } else { _ -> false };
+    true.
+
+/** Checked write inputs and normalized read fields can differ in type. */
+transit(pool: Pool): Bool ->
+    let rows = Delivery.bind(pool, "embedded");
+    when {
+        Some(start) <- Timestamps.parse("2024-03-01T01:00:00+02:00");
+        Some(finish) <- Timestamps.parse("2024-03-01T01:30:00+02:00");
+        Ok(row) <- rows.create(DeliveryTransitInput(start, Some(finish)).draft());
+        true <- row.value.transit().sent_at == "2024-02-29T23:00:00.000000Z";
+        true <- row.value.transit().received_at == Some("2024-02-29T23:30:00.000000Z");
+        Ok(1) <- rows.query([Delivery.by_transit(row.value.transit())]).count();
+        Ok(updated) <- Delivery.update_in(PooledSession(pool), row.key, row.revision,
+            DeliveryChange().set_transit(DeliveryTransitInput(finish, None)));
+        true <- updated.value.transit().received_at == None;
+        Ok(0) <- rows.query([Delivery.by_transit(row.value.transit())]).count();
+        Ok(1) <- rows.query([Delivery.by_transit(updated.value.transit())]).count()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    details(pool) and transit(pool).
+
+assert(run());
+println("Embedded scoped values, read-only fields, nullable filters, checked timestamps and atomic changes passed").

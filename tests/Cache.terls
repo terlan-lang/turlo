@@ -1,0 +1,301 @@
+#!/usr/bin/env -S terlc run
+/** Run two independent workers against a generated application's database. */
+import orders.Database.
+import std.collections.{List, Map}.
+import turlo.cache.FeatureFlags.{FeatureKey, InvalidFeature, UnknownFeature}.
+import turlo.foundation.Extensions.{Drivers, Package, Packages, Extension}.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Pool, Row, transaction}.
+import turlo.orm.Locks.{RowLock, ForUpdate}.
+import turlo.orm.ReadModels.{Relation, ScopedUpdates}.
+import std.io.Console.println.
+import std.io.File.
+import std.system.{Arguments, Environment}.
+import std.time.Clock.
+import turlo.cache.PostgresCache.{SharedCache, FeatureScope, InvalidSharedCacheInput, InvalidCacheValue}.
+
+type LoaderFailed.
+struct Account { tenant: String, id: Int }.
+type Guest.
+
+impl FeatureScope for Account {
+    (account: Account) feature_scope(): String -> account.tenant + "/accounts/" + account.id.to_string().
+}.
+
+impl FeatureScope for Guest {
+    (guest: Guest) feature_scope(): String -> "".
+}.
+
+unexpected(): Result[Json, Error] -> Err(Error(LoaderFailed, "unexpected load")).
+enabled(): Result[Bool, Error] -> Ok(true).
+disabled(): Result[Bool, Error] -> Ok(false).
+
+basic(store: SharedCache, pool: Pool): Bool ->
+    when {
+        Err(Error {code: InvalidSharedCacheInput, message: _}) <- SharedCache(pool, " ");
+        Err(_) <- store.put("", 1, 1000);
+        Err(_) <- store.remember("x", 0, unexpected);
+        Err(_) <- store.lock("x", -1);
+        Ok(other) <- SharedCache(pool, "secondary");
+        Ok(_) <- store.put("key", {code: "A"}, 60000);
+        Ok(None) <- other.get("key");
+        Ok(value) <- store.remember("key", 5000, unexpected);
+        Ok(code) <- value.get("code");
+        Ok("A") <- code.as_string();
+        Err(_) <- store.increment("key", 1, 1000);
+        Ok(true) <- store.forget("key");
+        Ok(false) <- store.forget("key");
+        Err(Error {code: LoaderFailed, message: _}) <- store.remember("key", 60000, unexpected);
+        Ok(None) <- store.get("key");
+        Ok(_) <- store.put("key", Json.null(), 60000);
+        Ok(hit) <- store.remember("key", 60000, unexpected);
+        true <- hit.is_null();
+        Ok(4) <- store.increment("balance", 4, 60000);
+        Ok(1) <- store.increment("balance", -3, 1);
+        Ok(9223372036854775807) <- store.increment("max", 9223372036854775807, 60000);
+        Err(_) <- store.increment("max", 1, 60000);
+        Ok(9223372036854775806) <- store.increment("max", -1, 60000);
+        Ok(Some(balance)) <- store.get("balance");
+        Ok(1) <- balance.as_int()
+    } else { _ -> false };
+    true.
+
+type CacheRow.
+
+/** Force deterministic expirations and let a second connection own the oldest row. */
+pruning(pool: Pool, url: String): Bool ->
+    let rows = Relation[CacheRow]("turlo_cache");
+    let key = rows.text("key");
+    let deadline = rows.timestamp("expires_at");
+    let tests = rows.scoped(rows.text("store").equal_to("pruning")).filter(rows.text("scope").equal_to(""));
+    let held = tests.filter(key.equal_to("held"));
+    let fields = rows.fields(["key"]);
+    when {
+        Ok(store) <- SharedCache(pool, "pruning");
+        Ok(owner) <- Database.connect_default(url);
+        Ok(_) <- store.put("held", "old", 60000);
+        Ok(_) <- store.put("free", "other", 60000);
+        Ok(_) <- store.put("expired", "not a counter", 60000);
+        Ok(3) <- tests.update(pool, [deadline.schedule_after_ms(-100)]);
+        Ok(1) <- held.update(pool, [deadline.schedule_after_ms(-5000)]);
+        Ok(5) <- store.increment("expired", 5, 60000);
+        Ok(_) <- transaction[Unit](owner, (connection) ->
+            when {
+                Ok(Some("held")) <- fields.first_locked(RowLock(connection, ForUpdate), held, (row: Row) -> row.string("key"));
+                Ok(1) <- store.prune(1);
+                Ok(0) <- store.prune(1)
+            } else { Err(reason) -> Err(reason); _ -> Err(Error(LoaderFailed, "Expected pruning to skip locked rows")) };
+            Ok(Unit));
+        Ok(1) <- store.prune(1);
+        Ok(0) <- store.prune(1);
+        Ok(Some(saved)) <- store.get("expired");
+        Ok(5) <- saved.as_int()
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+type Beta.
+type Layout.
+type PreviewPlugin.
+
+impl FeatureKey for Beta {
+    (key: Beta) feature_name(): String -> "beta".
+}.
+
+impl FeatureKey for Layout {
+    (key: Layout) feature_name(): String -> "layout".
+}.
+
+north(subject: String): Result[Bool, Error] -> Ok(subject == "north/accounts/7").
+
+impl Extension for PreviewPlugin {
+    (plugin: PreviewPlugin) contribute(): Package ->
+        Package("preview").feature(Beta, north).setting("PREVIEW", "off").
+}.
+
+plugin_features(store: SharedCache, pool: Pool): Bool ->
+    let packages = Packages().add(PreviewPlugin);
+    let env = Map[String, String]();
+    when {
+        Err(Error {code: InvalidFeature}) <- packages.feature(Beta, north).resolve(env);
+        Ok(registry) <- packages.feature(Layout, north).resolve(env);
+        Ok(empty) <- Packages().resolve(env);
+        ["beta", "layout"] <- registry.features.names();
+        Ok(first) <- store.features(Account(tenant = "north", id = 7));
+        Ok(other) <- store.features(Account(tenant = "south", id = 7));
+        Ok(true) <- first.enabled(Beta, registry.features);
+        Ok(false) <- other.enabled(Beta, registry.features);
+        Ok(_) <- first.override_value("beta", false);
+        Err(Error {code: UnknownFeature}) <- first.enabled(Beta, empty.features);
+        Ok(_) <- first.override_value("layout", true);
+        Ok(_) <- store.put("retired", "ordinary", 60000);
+        Ok(_) <- first.override_value("retired", true);
+        Ok(true) <- other.active("retired", enabled);
+        Ok(second) <- SharedCache(pool, "elsewhere");
+        Ok(separate) <- second.features(Account(tenant = "north", id = 7));
+        Ok(_) <- separate.override_value("retired", true);
+        Err(Error {code: InvalidSharedCacheInput}) <- store.purge_undefined(registry.features, 0);
+        Ok(1) <- store.purge_undefined(registry.features, 1);
+        Ok(1) <- store.purge_undefined(registry.features, 10);
+        Ok(0) <- store.purge_undefined(registry.features, 10);
+        Ok(false) <- first.enabled(Beta, registry.features);
+        Ok(true) <- first.clear_override("beta");
+        Ok(true) <- first.active("beta", disabled);
+        Ok(false) <- other.active("beta", enabled);
+        Ok(true) <- first.clear_override("layout");
+        Ok(false) <- first.clear_override("retired");
+        Ok(false) <- other.reset("retired");
+        Ok(true) <- separate.clear_override("retired");
+        Ok(Some(value)) <- store.get("retired");
+        Ok("ordinary") <- value.as_string()
+    } else { _ -> false };
+    true.
+
+features(store: SharedCache): Bool ->
+    when {
+        Err(_) <- store.features(Guest);
+        Ok(first) <- store.features(Account(tenant = "north", id = 7));
+        Ok(other) <- store.features(Account(tenant = "south", id = 7));
+        Ok(true) <- first.active("beta", enabled);
+        Ok(true) <- first.active("beta", disabled);
+        Ok(false) <- other.active("beta", disabled);
+        Ok(_) <- first.override_value("beta", false);
+        Ok(false) <- first.active("beta", enabled);
+        Ok(true) <- first.clear_override("beta");
+        Ok(true) <- first.active("beta", disabled);
+        Ok(_) <- first.override_value("layout", "wide");
+        Ok(variant) <- first.value("layout", unexpected);
+        Ok("wide") <- variant.as_string();
+        Err(Error {code: InvalidCacheValue, message: _}) <- first.active("layout", enabled);
+        Ok(true) <- first.clear_override("layout");
+        Ok(_) <- first.override_value("layout", Json.null());
+        Ok(blank) <- first.value("layout", unexpected);
+        true <- blank.is_null();
+        Ok(true) <- first.clear_override("layout");
+        Ok(saved) <- first.value("layout", () -> Ok(Json.encode("compact")));
+        Ok("compact") <- saved.as_string();
+        Ok(true) <- first.reset("layout");
+        Err(_) <- first.value("layout", unexpected);
+        Ok(None) <- store.get("beta")
+    } else { _ -> false };
+    true.
+
+wait_for(path: String, remaining: Int): Bool ->
+    if {
+        File.exists(path) -> true;
+        remaining <= 0 -> false;
+        _ -> let _wait = Clock.sleep_ms(20); wait_for(path, remaining - 1)
+    }.
+
+load_once(root: String): Result[Json, Error] ->
+    when { Ok(_) <- File.append_text(root + "/loads", "1") } else { _ -> Err(Error(LoaderFailed, "marker")) };
+    let _wait = Clock.sleep_ms(250);
+    Ok(Json.int(42)).
+
+count(store: SharedCache, left: Int): Bool ->
+    if {
+        left == 0 -> true;
+        _ -> when { Ok(_) <- store.increment("hits", 1, 60000) } else { _ -> false };
+            count(store, left - 1)
+    }.
+
+race(store: SharedCache, root: String, own: String, peer: String): Bool ->
+    when {
+        Ok(_) <- File.append_text(root + "/" + own, "ready");
+        true <- wait_for(root + "/" + peer, 750);
+        Ok(value) <- store.remember("shared", 60000, () -> load_once(root));
+        Ok(42) <- value.as_int();
+        true <- count(store, 25)
+    } else { _ -> false };
+    true.
+
+owner(store: SharedCache, root: String): Bool ->
+    when {
+        true <- race(store, root, "east", "west");
+        true <- wait_for(root + "/watching", 750);
+        Ok(Some(original)) <- store.lock("lease", 2500);
+        Ok(Some(_)) <- store.lock("obsolete", 1800);
+        Ok(_) <- store.put("short", "cached", 1800);
+        Ok(9) <- store.increment("window", 9, 1800);
+        Ok(flags) <- store.features(Account(tenant = "north", id = 7));
+        Ok(true) <- flags.active("beta", disabled);
+        Ok(_) <- flags.override_value("beta", false);
+        Ok(_) <- File.append_text(root + "/locked", "1");
+        true <- wait_for(root + "/replaced", 750);
+        Ok(false) <- original.release();
+        Ok(None) <- store.lock("lease", 30000);
+        Ok(_) <- File.append_text(root + "/checked", "1")
+    } else { _ -> false };
+    true.
+
+contender(store: SharedCache, root: String): Bool ->
+    when {
+        true <- race(store, root, "west", "east");
+        Ok(_) <- File.append_text(root + "/watching", "1");
+        true <- wait_for(root + "/locked", 750);
+        Ok(None) <- store.lock("lease", 30000);
+        Ok(Some(value)) <- store.get("short");
+        Ok("cached") <- value.as_string();
+        Ok(flags) <- store.features(Account(tenant = "north", id = 7));
+        Ok(false) <- flags.active("beta", enabled);
+        Ok(true) <- flags.clear_override("beta");
+        Ok(true) <- flags.active("beta", disabled)
+    } else { _ -> false };
+    let _wait = Clock.sleep_ms(2700);
+    when {
+        Ok(None) <- store.get("short");
+        Ok(2) <- store.increment("window", 2, 30000);
+        Ok(Some(next)) <- store.lock("lease", 30000);
+        Ok(_) <- File.append_text(root + "/replaced", "1");
+        true <- wait_for(root + "/checked", 750);
+        Ok(true) <- next.release();
+        Ok(false) <- next.release();
+        Ok(2) <- store.prune(10);
+        Ok(0) <- store.prune(10);
+        Ok(true) <- flags.active("beta", disabled);
+        Ok(Some(total)) <- store.get("hits");
+        Ok(50) <- total.as_int();
+        Ok("1") <- File.read_text(root + "/loads")
+    } else { _ -> false };
+    true.
+
+type Orders.
+type OpenCache = (Pool) -> Result[SharedCache, Error].
+
+stores(plugin: PreviewPlugin): List[{Orders, OpenCache}] ->
+    [{Orders, (pool: Pool) -> SharedCache(pool, "orders")}].
+
+setup(store: SharedCache, pool: Pool, url: String): Bool ->
+    assert(basic(store, pool));
+    assert(pruning(pool, url));
+    assert(plugin_features(store, pool));
+    features(store).
+
+check(): Bool ->
+    let env = Map[String, String]();
+    let drivers = Drivers[Orders, OpenCache]().add(PreviewPlugin, stores);
+    when {
+        Ok(selected) <- drivers.select(Orders);
+        Ok(plan) <- selected.bootstrap(env);
+        Ok(app) <- plan.boot(env)
+    } else { _ -> false };
+    let open_store = app.services.value;
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Some(root) <- Environment.get("TURLO_CACHE_ROOT");
+        Ok(pool) <- Database.connect_default(url);
+        Ok(store) <- open_store(pool)
+    } else { _ -> false };
+    let passed = case Arguments.get(0) {
+        Some("setup") -> setup(store, pool, url);
+        Some("owner") -> owner(store, root);
+        Some("contender") -> contender(store, root);
+        _ -> false
+    };
+    app.shutdown() == Ok(Unit) and passed.
+
+assert(check());
+println("Cache and feature stage passed").

@@ -1,0 +1,59 @@
+#!/usr/bin/env -S terlc run
+/** Check immutable sort replacement, scoped pages, ties and ordering by UTC instant. */
+import inventory.{Delivery, Product}.
+import inventory.Delivery.NewDelivery.
+import inventory.Product.ProductDescending.
+import postgres.Driver.connect.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.Timestamps.
+
+reset(pool: Pool): Bool ->
+    let original = Product.bind(pool, "gamma").query().filter(Product.by_quantity(5))
+        .order_by_warehouse(true).order_by_description().order_by(ProductDescending);
+    let ascending = original.reorder();
+    when {
+        Ok(page) <- Pagination().page();
+        Ok(second) <- Pagination(default_size = 1).page(2);
+        Ok(all) <- ascending.fetch(page);
+        [a,b,c] <- all.body().data;
+        true <- all.body().total == 3 and a.key.code == "a" and b.key.code == "b" and c.key.code == "c";
+        Ok(slice) <- ascending.simple(second);
+        [middle] <- slice.data;
+        true <- middle.key.code == "b" and slice.has_more;
+        Ok(Some(last)) <- original.reorder(ProductDescending).first();
+        true <- last.key.code == "c";
+        Ok(Some(main)) <- ascending.order_by_warehouse().first();
+        true <- main.key.code == "b";
+        Ok(unchanged) <- original.fetch(page);
+        [west, later, earlier] <- unchanged.body().data
+    } else { _ -> false };
+    west.key.code == "a" and later.key.code == "c" and earlier.key.code == "b".
+
+chronology(pool: Pool): Bool ->
+    let deliveries = Delivery.bind(pool, "chronology");
+    when {
+        Some(early) <- Timestamps.parse("2025-01-02T00:00:00+02:00");
+        Some(late) <- Timestamps.parse("2025-01-01T22:00:00.000001Z");
+        Ok(one) <- deliveries.create(NewDelivery(late));
+        Ok(two) <- deliveries.create(NewDelivery(early));
+        Ok(three) <- deliveries.create(NewDelivery(late));
+        Ok(page) <- Pagination().page();
+        Ok(newest) <- deliveries.query().order_by_sent_at(descending = true).fetch(page);
+        [first, tied, last] <- newest.body().data;
+        true <- first.key.id == one.key.id and tied.key.id == three.key.id and last.key.id == two.key.id;
+        Ok(Some(oldest)) <- deliveries.query().order_by_sent_at().first()
+    } else { _ -> false };
+    oldest.key.id == two.key.id.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    reset(pool) and chronology(pool).
+
+assert(run());
+println("Sort replacement, scoped pages, stable ties and UTC timestamp ordering passed").

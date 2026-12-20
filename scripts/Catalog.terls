@@ -1,0 +1,46 @@
+#!/usr/bin/env -S terlc run
+/** Export only the explicitly public columns of scaffolded resources. */
+import std.core.{Option, String}.
+import std.core.Option.{Some, None}.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.io.Console.eprintln.
+import std.io.File.
+import std.regex.Regex.
+import std.system.Arguments.
+
+/** Keep persistence options, write fields and scope keys out of public assets. */
+resource(model: String): Option[Json] ->
+    let path = "db/resources/" + model + ".model";
+    when {
+        Ok(source) <- File.read_text(path);
+        [mapping] <- [line.trim() | line <- source.split("\n"), line.trim() != "" and not line.trim().starts_with("#")];
+        Ok(word) <- Regex.compile("[^[:space:]]+");
+        [owner | [table | [scope | [key | [columns | options]]]]] <- word.find_all(mapping);
+        [_, model_name] <- owner.split(".");
+        true <- model_name == model;
+        Ok(identifier) <- Regex.compile("^[a-z][a-z0-9_]*$");
+        [_] <- identifier.find_all(table);
+        [_, public] <- (" " + String.join(options, " ") + " ").split(" --public ");
+        [names | _] <- public.split(" ");
+        Ok(pattern) <- Regex.compile("^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$");
+        [_] <- pattern.find_all(names);
+        fields <- names.split(",");
+        selected <- ("," + key + "," + columns + ",revision,");
+        [] <- [field | field <- fields, field == scope
+            or not selected.contains("," + field + ",") or [name | name <- fields, name == field].length() != 1]
+    } else { _ -> let _error = eprintln(path + " requires distinct public fields selected by the model without the scope key"); None };
+    Some(Json.encode({model: model, table: table, fields: fields})).
+
+generate(): Bool ->
+    when {
+        Some(output) <- Arguments.get(0);
+        Some(input) <- Arguments.get(1);
+        models <- [name | name <- input.split(","), name != ""];
+        rows <- [row | model <- models, Some(row) <- [resource(model)]];
+        true <- rows.length() == models.length();
+        Ok(_) <- File.write_text(output, Json.encode(rows).to_string())
+    } else { _ -> false };
+    true.
+
+assert(generate()).

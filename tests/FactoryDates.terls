@@ -1,0 +1,55 @@
+#!/usr/bin/env -S terlc run
+/** Validate seeded calendar and timestamp inputs without consulting a database clock. */
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.time.Date.Date.
+import std.time.Date.new.
+import std.io.Console.println.
+import turlo.orm.Factories.{Fake, InvalidRange, InvalidSeed}.
+import turlo.orm.Temporal.ReferenceTime.
+import turlo.orm.Timestamps.{Dates, Times, Timestamp}.
+
+replays(times: Times): Bool ->
+    case times.sample(17).drafts(3) {
+        Ok([a, b, c]) -> times.sample(17).drafts(2, 2) == Ok([b, c]);
+        _ -> false
+    }.
+
+single(times: Times, expected: String): Bool ->
+    times.sample(0).map((fake: Fake, stamp: Timestamp) -> stamp.text()).drafts() == Ok([expected]).
+
+let epoch = ReferenceTime(0);
+assert(ReferenceTime(-1).unix_seconds() == -1);
+assert(single(epoch.past(1), "1969-12-31T23:59:59Z"));
+assert(single(epoch.future(1), "1970-01-01T00:00:01Z"));
+assert(single(epoch.past(0), "1970-01-01T00:00:00Z"));
+assert(single(epoch.future(0), "1970-01-01T00:00:00Z"));
+assert(single(Times(-62135596800, -62135596800), "0001-01-01T00:00:00Z"));
+assert(single(Times(253402300799, 253402300799), "9999-12-31T23:59:59Z"));
+assert(single(Times(951782400, 951782400), "2000-02-29T00:00:00Z"));
+assert(replays(ReferenceTime(-1000000000).through(ReferenceTime(5000000000))));
+assert(ReferenceTime(1000).through(epoch).sample(0).drafts() == Err(InvalidRange));
+assert(epoch.future(-1).sample(1).drafts() == Err(InvalidRange));
+assert(epoch.past(9223372036854775807).sample(1).drafts() == Err(InvalidRange));
+assert(Times(0, 253402300800).dates().sample(1).drafts() == Err(InvalidRange));
+assert(Times(1, 0).dates().sample(0).drafts() == Err(InvalidRange));
+let leap = Date(year = 2024, month = 2, day = 29);
+let first = Date(year = 2024, month = 2, day = 28);
+let last = Date(year = 2024, month = 3, day = 1);
+assert(Dates(leap, leap).sample(8).drafts() == Ok([leap]));
+assert(Dates(last, first).sample(8).drafts() == Err(InvalidRange));
+assert(Dates(first, last).sample(-1).drafts() == Err(InvalidSeed));
+assert(Dates(Date(year = 1900, month = 2, day = 29), last).sample(8).drafts() == Err(InvalidRange));
+assert(case Dates(first, last).sample(8).drafts(50) {
+    Ok(days) -> [d | d <- days, d != first and d != leap and d != last] == [] and [d | d <- days, d == leap] != [];
+    _ -> false
+});
+assert(epoch.past(1).dates().sample(0).drafts() == Ok([Date(year = 1969, month = 12, day = 31)]));
+assert(epoch.future(1).dates().sample(0).drafts() == Ok([Date(year = 1970, month = 1, day = 1)]));
+let earliest = Date(year = 1, month = 1, day = 1);
+let latest = Date(year = 9999, month = 12, day = 31);
+assert(case Dates(earliest, latest).sample(71).drafts(1000) {
+    Ok(days) -> [d | d <- days, new(d.year, d.month, d.day) != Some(d)] == [];
+    _ -> false
+});
+println("Fixture timestamps, UTC dates, leap years, bounds and seeded replay passed").

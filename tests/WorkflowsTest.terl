@@ -1,0 +1,65 @@
+module tests.WorkflowsTest.
+
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import turlo.workflows.Workflows.
+import turlo.workflows.Workflows.{Cancel, WorkflowCancelled, WorkflowCompleted, ConcurrentAdvance, Definition, InvalidCheckpoint, Journal,
+    Run, RunEnded, Signal, SleepingUntil, StaleSignal, State, StillWaiting, UnexpectedEvent, UnsupportedVersion,
+    WaitingFor, Wake}.
+
+type Approval.
+struct Memory { accepts: Bool }.
+
+impl Definition for Approval {
+    (program: Approval) version(): Int -> 1.
+    (program: Approval) resume(run: Run, now_ms: Int): Result[State, Error] ->
+        case run.state {
+            WaitingFor(_) -> Ok(SleepingUntil(now_ms + 10));
+            _ -> Ok(WorkflowCompleted)
+        }.
+}.
+
+impl Journal for Memory {
+    (store: Memory) append_run(run: Run): Result[Bool, Error] -> Ok(store.accepts).
+}.
+
+@test
+pub signal_then_wake(): Bool ->
+    let store = Memory(accepts = true);
+    when {
+        Ok(started) <- Workflows.start(8, WaitingFor("approve"), Approval, store);
+        Ok(waiting) <- started.advance(Signal(1, 1, "approve"), 100, Approval, store);
+        SleepingUntil(110) <- waiting.state;
+        Err(early) <- waiting.advance(Wake, 109, Approval, store);
+        Ok(done) <- waiting.advance(Wake, 110, Approval, store);
+        WorkflowCompleted <- done.state;
+        Err(ended) <- done.advance(Cancel, 111, Approval, store)
+    } else { _ -> false };
+    done.revision == 3 and done.id == 8 and early.code == StillWaiting and ended.code == RunEnded.
+
+@test
+pub rejects_wrong_version_signal_and_revision(): Bool ->
+    let store = Memory(accepts = true);
+    let future = Run(id = 3, version = 2, revision = 1, state = WaitingFor("approve"));
+    when {
+        Ok(run) <- Workflows.start(3, WaitingFor("approve"), Approval, store);
+        Err(version) <- run.advance(Signal(2, 1, "approve"), 10, Approval, store);
+        Err(stale) <- run.advance(Signal(1, 2, "approve"), 10, Approval, store);
+        Err(other) <- run.advance(Signal(1, 1, "deny"), 10, Approval, store);
+        Err(newer) <- future.advance(Cancel, 10, Approval, store)
+    } else { _ -> false };
+    version.code == UnsupportedVersion and stale.code == StaleSignal
+        and other.code == UnexpectedEvent and newer.code == UnsupportedVersion.
+
+@test
+pub cancellation_is_terminal_and_conflict_is_explicit(): Bool ->
+    let store = Memory(accepts = true);
+    when {
+        Err(bad) <- Workflows.start(0, WaitingFor("approve"), Approval, store);
+        Ok(run) <- Workflows.start(4, WaitingFor("approve"), Approval, store);
+        Err(conflict) <- run.advance(Cancel, 0, Approval, Memory(accepts = false));
+        Ok(stopped) <- run.advance(Cancel, 0, Approval, store);
+        WorkflowCancelled <- stopped.state;
+        Err(ended) <- stopped.advance(Signal(1, 2, "approve"), 0, Approval, store)
+    } else { _ -> false };
+    bad.code == InvalidCheckpoint and conflict.code == ConcurrentAdvance and ended.code == RunEnded.

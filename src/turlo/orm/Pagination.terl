@@ -1,0 +1,512 @@
+/** Bounded offset and integer cursor requests for explicit persistence operations. */
+module turlo.orm.Pagination.
+
+import std.core.{Error, Option, Result, String}.
+import std.net.Uri.
+import std.data.Json.
+import turlo.http.UrlEncoding.component.
+import std.core.Int.{checked_mul}.
+import turlo.http.Parameters.QueryParameter.
+import turlo.http.Parameters.
+import turlo.http.Parameters.{IntegerParameter, ParameterCodec}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.collections.List.
+import std.http.{Request, Response}.
+
+/** Restrict generated query keys to safe ASCII identifiers. */
+valid_name(points: List[Int]): Bool ->
+    case points {
+        [] -> true;
+        [c | rest] -> (c == 45 or c == 95 or (c >= 48 and c <= 57) or (c >= 65 and c <= 90)
+            or (c >= 97 and c <= 122)) and valid_name(rest)
+    }.
+
+/** Immutable settings shared by numbered and authenticated pagination. */
+pub struct PageLinks { name: String, #path: Option[String], #keep: Bool, #pairs: List[{String, String}] }.
+
+/** Configure the parameter that will carry a page number or token. */
+pub constructor PageLinks {
+    /** Use query-relative URLs and omit unrelated request parameters by default. */
+    (name: String): PageLinks -> PageLinks { name: name, #path: None, #keep: false, #pairs: [] }
+}.
+
+/** Retain unrelated request parameters in their original order. */
+pub (links: PageLinks) with_query_string(): PageLinks ->
+    PageLinks { name: links.name, #path: links.#path, #keep: true, #pairs: links.#pairs }.
+
+/** Choose a local absolute path without a query string or fragment. */
+pub (links: PageLinks) with_path(path: String): PageLinks ->
+    PageLinks { name: links.name, #path: Some(path), #keep: links.#keep, #pairs: links.#pairs }.
+
+/** Append a parameter. Repeated calls with the same name produce repeated values. */
+pub (links: PageLinks) append(name: String, value: String): PageLinks ->
+    PageLinks { name: links.name, #path: links.#path, #keep: links.#keep, #pairs: links.#pairs.concat([{name, value}]) }.
+
+/** Reject relative components and bytes that would require rewriting. */
+local_segments(parts: List[String]): Bool ->
+    case parts {
+        [] -> true;
+        [part | rest] -> part != "." and part != ".." and component(part) == part and local_segments(rest)
+    }.
+
+/** Accept unreserved ASCII path segments so browser normalization cannot change the token destination. */
+local_path(path: String): Bool ->
+    path.starts_with("/") and not path.contains("//") and
+        local_segments(path.split("/")).
+
+/** Reject the legacy offset selector in cursor links. */
+pub (links: PageLinks) valid_cursor(): Bool ->
+    links.valid() and links.name != "page" and [key | {key, _} <- links.#pairs, key == "page"].is_empty().
+
+/** Reject reserved parameters and ambiguous or nonlocal paths before reading a page. */
+pub (links: PageLinks) valid(): Bool ->
+    links.name != "" and links.name.byte_size() <= 64 and links.name != "per_page"
+        and valid_name(links.name.codepoints())
+        and [key | {key, _} <- links.#pairs, key == "" or key == links.name or key == "per_page"].is_empty()
+        and (case links.#path { None -> true; Some(path) -> local_path(path) }).
+
+/** Resolve the response path, falling back to the current request path. */
+pub (links: PageLinks) destination(current: String): String ->
+    case links.#path { None -> current; Some(path) -> path }.
+
+/** Compare decoded parameter names while retaining the original encoded pair. */
+retain(pair: String, links: PageLinks): Bool ->
+    case Uri.query_pairs(pair) {
+        [{key, _}] -> key != links.name and key != "per_page" and not pair.contains("#")
+            and not pair.contains("\r") and not pair.contains("\n")
+            and [name | {name, _} <- links.#pairs, key == name].is_empty();
+        _ -> false
+    }.
+
+/** Preserve the order and multiplicity of unrelated request parameters. */
+retained(pairs: List[String], links: PageLinks): List[String] ->
+    case pairs {
+        [] -> [];
+        [head | tail] -> if {
+            retain(head, links) -> [head | retained(tail, links)];
+            _ -> retained(tail, links)
+        }
+    }.
+
+/** Build a URL up to the final page number or unpadded base64url token. */
+pub (links: PageLinks) prefix(query: String, size: Int): String ->
+    let other = if { links.#keep -> retained(query.split("&"), links); _ -> [] };
+    let extras = [component(key) + "=" + component(value) | {key, value} <- links.#pairs];
+    links.destination("") + "?" + String.join(other.concat(extras).concat(["per_page=" + size.to_string(), links.name + "="]), "&").
+
+/** Limits for offset pages and integer cursors. Both sizes must be positive and the default
+ * must fit the maximum.
+ */
+pub struct Pagination { default_size: Int, max_size: Int, #links: PageLinks }.
+/** Configure the page size used when per_page is absent and the largest accepted request
+ * size.
+ */
+pub constructor Pagination {
+    /** Default to 20 items per request and a maximum of 100. Configuration is checked when
+     * reading a request.
+     */
+    (default_size: Int = 20, max_size: Int = 100, name: String = "page"): Pagination ->
+        Pagination { default_size: default_size, max_size: max_size, #links: PageLinks(name) }
+}.
+
+/** Preserve unrelated request parameters in offset navigation. */
+pub (policy: Pagination) with_query_string(): Pagination ->
+    Pagination { default_size: policy.default_size, max_size: policy.max_size, #links: policy.#links.with_query_string() }.
+
+/** Set an application-local destination for page links. */
+pub (policy: Pagination) with_path(path: String): Pagination ->
+    Pagination { default_size: policy.default_size, max_size: policy.max_size, #links: policy.#links.with_path(path) }.
+
+/** Supply a query parameter for all page links, replacing any request values. */
+pub (policy: Pagination) append(name: String, value: String): Pagination ->
+    Pagination { default_size: policy.default_size, max_size: policy.max_size, #links: policy.#links.append(name, value) }.
+/** A client supplied an invalid query parameter. The field names the parameter to correct. */
+pub struct InvalidPage { field: String }.
+/** The default or maximum size is nonpositive, or the default exceeds the maximum. */
+pub type InvalidPaginationConfiguration.
+/** Distinguish invalid client parameters from a server configuration error. */
+pub type PaginationError = InvalidPage | InvalidPaginationConfiguration.
+
+/** A validated one-based page number, maximum row count and checked zero-based offset.
+ * Obtain it from Pagination.read or Pagination.page.
+ */
+pub struct Page { #number: Int, #size: Int, #offset: Int, #path: String, #prefix: String, #name: String }.
+
+/** Return the one-based page requested by the client, even when it lies beyond the last
+ * page.
+ */
+pub (page: Page) number(): Int -> page.#number.
+/** Return the maximum number of rows to fetch for this page. */
+pub (page: Page) limit(): Int -> page.#size.
+/** Return the number of matching rows to skip before reading the page. */
+pub (page: Page) offset(): Int -> page.#offset.
+
+/** Provider rows disagree with the count, window size, key order or cursor boundary. */
+pub type InvalidPageResult.
+/** Rows checked against the requested page and total matching count. Use body to expose the
+ * metadata.
+ */
+pub struct PageResult[T] { #page: Page, #items: List[T], #total: Int, #last_page: Int }.
+/** A JSON-ready counted page. The total counts the full filtered result and has_more
+ * indicates a later page.
+ */
+pub type PageBody[T] = {data: List[T], page: Int, per_page: Int, total: Int, last_page: Int, has_more: Bool}.
+
+/** Serialize a projected collection with its original pagination metadata. */
+pub page_response(body: PageBody[Json]): Response -> Response().json(body).
+
+/** Require a nonnegative total and exactly the rows expected at the requested offset. An
+ * empty dataset has last_page 1. Inconsistent results return InvalidPageResult.
+ */
+pub (page: Page) result[T](items: List[T], total: Int): Result[PageResult[T], InvalidPageResult] ->
+    if {
+        total < 0 -> Err(InvalidPageResult);
+        _ ->
+            let remaining = if { total > page.#offset -> total - page.#offset; _ -> 0 };
+            let expected = if { remaining < page.#size -> remaining; _ -> page.#size };
+            if {
+                items.length() != expected -> Err(InvalidPageResult);
+                _ -> Ok(PageResult { #page: page, #items: items, #total: total,
+                    #last_page: if { total == 0 -> 1; _ -> (total - 1) div page.#size + 1 } })
+            }
+    }.
+
+/** Return the rows and computed page metadata, preserving the requested page number and
+ * size.
+ */
+pub (result: PageResult[T]) body(): PageBody[T] ->
+    {data: result.#items, page: result.#page.number(), per_page: result.#page.limit(),
+        total: result.#total, last_page: result.#last_page,
+        has_more: result.#page.number() < result.#last_page}.
+
+/** Parse a positive integer or use the fallback when the parameter is absent. Preserve the
+ * field name on failure.
+ */
+positive(request: Request, field: String, fallback: Int): Result[Int, PaginationError] ->
+    case QueryParameter(field).optional(request, IntegerParameter(minimum = 1)) {
+        Ok(None) -> Ok(fallback);
+        Ok(Some(number)) -> Ok(number);
+        Err(_) -> Err(InvalidPage(field = field))
+    }.
+
+/** Select a fixed-size page from application code. The default is the first
+ * page. Validate the configured size and offset just as for an HTTP request.
+ */
+pub (pagination: Pagination) page(number: Int = 1): Result[Page, PaginationError] ->
+    if {
+        not pagination.#links.valid() or pagination.default_size <= 0 or pagination.default_size > pagination.max_size -> Err(InvalidPaginationConfiguration);
+        _ -> checked_page(number, pagination.default_size, pagination.#links, "/", "")
+    }.
+
+/** Check the one-based page number and reject overflow before computing its offset. */
+checked_page(number: Int, size: Int, links: PageLinks, path: String, query: String): Result[Page, PaginationError] ->
+    when { true <- number > 0; Some(offset) <- (number - 1).checked_mul(size) }
+    else { _ -> Err(InvalidPage(field = links.name)) };
+    Ok(Page { #number: number, #size: size, #offset: offset, #path: links.destination(path),
+        #prefix: links.prefix(query, size), #name: links.name }).
+
+/** Read page and per_page with the request's last-value rule. Default to page one. Reject
+ * invalid configuration, excessive sizes and offset overflow without clamping.
+ */
+pub (pagination: Pagination) read(request: Request): Result[Page, PaginationError] ->
+    if {
+        not pagination.#links.valid() or pagination.default_size <= 0 or pagination.max_size <= 0
+            or pagination.default_size > pagination.max_size -> Err(InvalidPaginationConfiguration);
+        _ -> when {
+            Ok(number) <- positive(request, pagination.#links.name, 1);
+            Ok(size) <- positive(request, "per_page", pagination.default_size)
+        } else {
+            Err(error) -> Err(error)
+        };
+        if {
+            size > pagination.max_size -> Err(InvalidPage(field = "per_page"));
+            _ -> checked_page(number, size, pagination.#links, request.path(), request.query_string())
+        }
+    }.
+
+/** A cursor is an exclusive boundary on a unique positive integer key. */
+pub struct Cursor { #boundary: Option[Int], #size: Int }.
+/** Return the exclusive key boundary or None for the first window. */
+pub (cursor: Cursor) boundary(): Option[Int] -> cursor.#boundary.
+/** Return the maximum number of items to expose in the result. */
+pub (cursor: Cursor) limit(): Int -> cursor.#size.
+/** Fetch this many rows to detect continuation. The additional row is for lookahead only. */
+pub (cursor: Cursor) fetch_limit(): Int -> cursor.#size + 1.
+
+/** Read cursor and per_page, rejecting page. An absent cursor or start selects the first
+ * window. Otherwise require a canonical positive decimal key and room for one extra row.
+ */
+pub (pagination: Pagination) cursor(request: Request): Result[Cursor, PaginationError] ->
+    when { None <- request.query(pagination.#links.name) } else { _ -> Err(InvalidPage(field = pagination.#links.name)) };
+    when { Ok(page) <- pagination.read(request) } else { Err(error) -> Err(error) };
+    let size = page.limit();
+    if {
+        size == 9223372036854775807 -> Err(InvalidPage(field = "per_page"));
+        _ -> case request.query("cursor") {
+            None -> Ok(Cursor { #boundary: None, #size: size });
+            Some("start") -> Ok(Cursor { #boundary: None, #size: size });
+            Some(text) -> when { Ok(id) <- IntegerParameter(minimum = 1).parse_parameter(text) }
+                else { Err(_) -> Err(InvalidPage(field = "cursor")) };
+                if {
+                    id.to_string() == text -> Ok(Cursor { #boundary: Some(id), #size: size });
+                    _ -> Err(InvalidPage(field = "cursor"))
+                }
+        }
+    }.
+
+/** A page of items with a continuation key only when the provider supplied a lookahead row. */
+pub type CursorResult[T] = {data: List[T], per_page: Int, next_cursor: Option[Int]}.
+
+/** Check positive keys in strict ascending or descending order starting beyond the previous
+ * key.
+ */
+ordered(keys: List[Int], previous: Option[Int], descending: Bool): Bool ->
+    case keys {
+        [] -> true;
+        [id | rest] -> id > 0 and (case previous {
+            None -> true;
+            Some(bound) -> if { descending -> id < bound; _ -> id > bound }
+        }) and ordered(rest, Some(id), descending)
+    }.
+
+/** Keep the first requested number of rows without reordering them. */
+prefix[T](items: List[T], remaining: Int): List[T] ->
+    case items {
+        [] -> [];
+        [item | rest] -> if { remaining == 0 -> []; _ -> [item | prefix(rest, remaining - 1)] }
+    }.
+
+/** An offset page without a total count. The provider reads one extra row to
+ * determine has_more. The extra row never appears in data.
+ */
+pub type SimplePage[T] = {data: List[T], page: Int, per_page: Int, has_more: Bool}.
+
+/** Return the requested size plus one, or None if a lookahead would overflow. */
+pub (page: Page) fetch_limit(): Option[Int] -> page.#size.checked_add(1).
+
+/** Trim a simple page to the visible rows. Reject an overflowing page size
+ * or a provider response containing more than one extra row.
+ */
+pub (page: Page) simple[T](items: List[T]): Result[SimplePage[T], InvalidPageResult] ->
+    when { Some(limit) <- page.fetch_limit() } else { _ -> Err(InvalidPageResult) };
+    let count = items.length();
+    if {
+        count > limit -> Err(InvalidPageResult);
+        _ -> let visible = if { count == limit -> prefix(items, page.#size); _ -> items };
+            Ok({data: visible, page: page.#number, per_page: page.#size, has_more: count == limit})
+    }.
+
+/** Validate every key against the boundary and requested direction, including the lookahead
+ * row. Reject oversized or unordered windows. When more data exists, use the last visible
+ * key as the next cursor.
+ */
+pub (cursor: Cursor) window[T](items: List[T], key: (T) -> Int, descending: Bool): Result[CursorResult[T], InvalidPageResult] ->
+    let size = cursor.limit();
+    let count = items.length();
+    if {
+        count > cursor.fetch_limit() -> Err(InvalidPageResult);
+        _ -> let keys = [key(item) | item <- items];
+            if {
+                not ordered(keys, cursor.boundary(), descending) -> Err(InvalidPageResult);
+                count <= size -> Ok({data: items, per_page: size, next_cursor: None});
+                _ -> Ok({data: prefix(items, size), per_page: size, next_cursor: Some(keys[size - 1])})
+            }
+    }.
+
+/** Return 422 naming the invalid parameter or 500 for an invalid server configuration. */
+pub error_response(error: PaginationError): Response ->
+    case error {
+        InvalidPage { field: field } -> Response().with_status(422).json({error: "invalid_pagination", field: field});
+        InvalidPaginationConfiguration -> Response().with_status(500).json({error: "pagination_unavailable"})
+    }.
+
+/** A consumer of nonempty, ordered batches. */
+pub trait ChunkConsumer[Consumer, Item] {
+    /** Return Ok(true) to continue, Ok(false) to stop after this batch, or Err to abort. */
+    (consumer: Consumer) consume(items: List[Item]): Result[Bool, Error].
+}.
+
+/** Load one nonempty batch in input order and visit it only after validating
+ * its length. Empty input continues without callbacks. Propagate either error
+ * unchanged and return the visitor's decision to the traversal. */
+pub visit_loaded[T, U](items: List[T], loader: (List[T]) -> Result[List[U], Error],
+    visit: (List[U]) -> Result[Bool, Error]): Result[Bool, Error] ->
+    when { false <- items.is_empty() } else { _ -> Ok(true) };
+    when { Ok(loaded) <- load_items[T, U](items, loader) } else { Err(reason) -> Err(reason) };
+    visit(loaded).
+
+/** The requested chunk size is nonpositive or cannot accommodate one lookahead row. */
+pub type InvalidChunkSize.
+
+/** Read successive offset windows from a stable ordered selection. Consumers see
+ * nonempty batches only. Return the number of records delivered, including the
+ * final batch on early stop. Propagate the first read or consumer error.
+ * Concurrent inserts or deletes can shift offsets between reads.
+ */
+pub chunks[T](size: Int, read: (Page) -> Result[SimplePage[T], Error],
+    visit: (List[T]) -> Result[Bool, Error]): Result[Int, Error] ->
+    when { true <- size > 0; Some(_) <- size.checked_add(1) }
+    else { _ -> Err(Error(InvalidChunkSize, "Chunk size must be positive with room for lookahead")) };
+    walk[T](Page { #number: 1, #size: size, #offset: 0, #name: "page", #path: "/", #prefix: PageLinks("page").prefix("", size) }, read, visit).
+
+/** Validate the window before calling application code or advancing the offset. */
+walk[T](page: Page, read: (Page) -> Result[SimplePage[T], Error],
+    visit: (List[T]) -> Result[Bool, Error]): Result[Int, Error] ->
+    when { Ok(window) <- read(page) } else { Err(reason) -> Err(reason) };
+    let count = window.data.length();
+    when {
+        true <- window.page == page.#number and window.per_page == page.#size;
+        true <- count <= page.#size and (not window.has_more or count == page.#size);
+        Some(total) <- page.#offset.checked_add(count)
+    } else { _ -> Err(Error(InvalidPageResult, "Invalid chunk window")) };
+    when { true <- count > 0 } else { _ -> Ok(total) };
+    when { Ok(more) <- visit(window.data) } else { Err(reason) -> Err(reason) };
+    when { true <- more and window.has_more } else { _ -> Ok(total) };
+    when { Some(number) <- page.#number.checked_add(1) }
+    else { _ -> Err(Error(InvalidPageResult, "Chunk number overflow")) };
+    walk[T](Page { #number: number, #size: page.#size, #offset: total, #name: page.#name, #path: page.#path, #prefix: page.#prefix }, read, visit).
+
+/** One-based page numbers for infinite scroll. Missing neighbors end the scroll. */
+pub type OffsetScroll = {page_name: String, current_page: Int, previous_page: Option[Int], next_page: Option[Int]}.
+
+/** Load one batch in input order. Skip empty pages, propagate loader errors
+ * and reject any change in cardinality before reusing navigation metadata. */
+pub load_items[T, U](items: List[T], loader: (List[T]) -> Result[List[U], Error]): Result[List[U], Error] ->
+    when { false <- items.is_empty() } else { _ -> Ok([]) };
+    when { Ok(loaded) <- loader(items) } else { Err(reason) -> Err(reason) };
+    if {
+        loaded.length() == items.length() -> Ok(loaded);
+        _ -> Err(Error(InvalidPageResult, "Expected one result per visible page item"))
+    }.
+
+/** Load all visible rows together, preserving the original count and links.
+ * Return one output per input in order. Empty results skip the loader. */
+pub (result: PageResult[T]) load[U](loader: (List[T]) -> Result[List[U], Error]): Result[PageResult[U], Error] ->
+    when { Ok(items) <- load_items[T, U](result.#items, loader) } else { Err(reason) -> Err(reason) };
+    Ok(PageResult { #page: result.#page, #items: items, #total: result.#total, #last_page: result.#last_page }).
+
+/** Transform visible items while retaining the validated count and navigation. */
+pub (result: PageResult[T]) map[U](transform: (T) -> U): PageResult[U] ->
+    PageResult { #page: result.#page, #items: [transform(item) | item <- result.#items],
+        #total: result.#total, #last_page: result.#last_page }.
+
+/** Return a URL for a positive page number with a representable offset. */
+pub (page: Page) url(number: Int): Option[String] ->
+    when { true <- number > 0; Some(_) <- (number - 1).checked_mul(page.#size) }
+    else { _ -> None };
+    Some(page.#prefix + number.to_string()).
+
+/** Only advertise a next page when its offset fits the provider's integer range. */
+scroll_for(page: Page, more: Bool, last: Int): OffsetScroll ->
+    let previous = if { page.#number <= 1 -> None; page.#number > last -> Some(last); _ -> Some(page.#number - 1) };
+    let following = if { more and page.#offset.checked_add(page.#size) != None -> page.#number.checked_add(1); _ -> None };
+    {page_name: page.#name, current_page: page.#number, previous_page: previous, next_page: following}.
+
+/** When the request is past the end, point back to the last existing page. */
+pub (result: PageResult[T]) scroll(): OffsetScroll ->
+    scroll_for(result.#page, result.#page.number() < result.#last_page, result.#last_page).
+
+/** Bind a count-free window to the request used to fetch it. */
+pub struct SimpleResult[T] { #page: Page, #items: List[T], #more: Bool }.
+
+/** Reject windows from another offset or size before building their links. */
+pub (page: Page) navigation[T](window: SimplePage[T]): Result[SimpleResult[T], InvalidPageResult] ->
+    let count = window.data.length();
+    if {
+        page.#number != window.page or page.#size != window.per_page or count > page.#size
+            or (window.has_more and count != page.#size) -> Err(InvalidPageResult);
+        _ -> Ok(SimpleResult { #page: page, #items: window.data, #more: window.has_more })
+    }.
+
+/** Load visible rows in one batch after removing the lookahead row.
+ * Preserve order and length. Empty windows skip the loader. */
+pub (result: SimpleResult[T]) load[U](loader: (List[T]) -> Result[List[U], Error]): Result[SimpleResult[U], Error] ->
+    when { Ok(items) <- load_items[T, U](result.#items, loader) } else { Err(reason) -> Err(reason) };
+    Ok(SimpleResult { #page: result.#page, #items: items, #more: result.#more }).
+
+/** Map a count-free result without changing its lookahead decision. */
+pub (result: SimpleResult[T]) map[U](transform: (T) -> U): SimpleResult[U] ->
+    SimpleResult { #page: result.#page, #items: [transform(item) | item <- result.#items], #more: result.#more }.
+
+/** Return count-free navigation using the provider's lookahead. */
+pub (result: SimpleResult[T]) scroll(): OffsetScroll ->
+    scroll_for(result.#page, result.#more, result.#page.number()).
+
+/** Typed link for a numbered page, a gap or a previous or next control. */
+pub struct PageLink {number: Option[Int], url: Option[String], label: String, active: Bool}.
+
+/** Resolve an optional page without inventing a URL for disabled controls. */
+link(page: Page, number: Option[Int], label: String, active: Bool): PageLink ->
+    let url = case number { None -> None; Some(n) -> page.url(n) };
+    PageLink { number: number, url: url, label: label, active: active}.
+
+/** Build an inclusive bounded window without incrementing past the largest integer. */
+numbers(page: Page, start: Int, end: Int): List[PageLink] ->
+    let item = link(page, Some(start), start.to_string(), start == page.number());
+    if { start == end -> [item]; _ -> [item | numbers(page, start + 1, end)] }.
+
+/** Show both edges and the current neighborhood. Bound the radius to 0 through 50. */
+window_links(page: Page, last: Int, radius: Int): List[PageLink] ->
+    let side = if { radius < 0 -> 0; radius > 50 -> 50; _ -> radius };
+    let edge = side + 4;
+    let current = page.number();
+    let gap = [link(page, None, "…", false)];
+    if {
+        last < side * 2 + 8 -> numbers(page, 1, last);
+        current <= edge -> numbers(page, 1, edge + side).concat(gap).concat(numbers(page, last - 1, last));
+        current > last - edge -> numbers(page, 1, 2).concat(gap).concat(numbers(page, last - edge - side + 1, last));
+        _ -> numbers(page, 1, 2).concat(gap).concat(numbers(page, current - side, current + side))
+            .concat(gap).concat(numbers(page, last - 1, last))
+    }.
+
+/** Return previous, numbered and next links with at most two gaps. */
+pub (result: PageResult[T]) links(side: Int = 3): List[PageLink] ->
+    let page = result.#page;
+    let scroll = result.scroll();
+    [link(page, scroll.previous_page, "« Previous", false)].concat(window_links(page, result.#last_page, side))
+        .concat([link(page, scroll.next_page, "Next »", false)]).
+
+/** Encode an absent neighbor as JSON null. */
+neighbor(page: Page, number: Option[Int]): Json ->
+    case number { None -> Json.null(); Some(n) -> Json.string(page.#prefix + n.to_string()) }.
+
+/** Empty windows have no item range. */
+item_number(page: Page, count: Int, index: Int): Json ->
+    if { count == 0 -> Json.null(); _ -> case page.offset().checked_add(index) { Some(n) -> Json.int(n); None -> Json.null() } }.
+
+/** A count-free HTTP representation with explicit nulls for absent limits and links. */
+pub type SimpleBody[T] = {data: List[T], current_page: Int, current_page_url: String, path: String, per_page: Int,
+    first_page_url: String, prev_page_url: Json, next_page_url: Json, from: Json, to: Json}.
+
+/** Prepare a count-free response for Response.json. */
+pub (result: SimpleResult[T]) body(): SimpleBody[T] ->
+    let page = result.#page;
+    let scroll = result.scroll();
+    let count = result.#items.length();
+    {data: result.#items, current_page: page.number(), current_page_url: page.#prefix + page.number().to_string(),
+        path: page.#path, per_page: page.limit(), first_page_url: page.#prefix + "1",
+        prev_page_url: neighbor(page, scroll.previous_page), next_page_url: neighbor(page, scroll.next_page),
+        from: item_number(page, count, 1), to: item_number(page, count, count)}.
+
+/** Convert a typed navigation control into a nullable JSON link. */
+encoded_link(item: PageLink): Json ->
+    let url = case item.url { Some(text) -> Json.string(text); None -> Json.null() };
+    let number = case item.number { Some(n) -> Json.int(n); None -> Json.null() };
+    Json.encode({url: url, label: item.label, page: number, active: item.active}).
+
+/** Counted HTTP representation with an ordered navigation window. */
+pub type LinkedBody[T] = {data: List[T], current_page: Int, path: String, per_page: Int, total: Int, last_page: Int,
+    first_page_url: String, last_page_url: String, prev_page_url: Json, next_page_url: Json, from: Json, to: Json, links: List[Json]}.
+
+/** Opt into linked responses while keeping the compact body format available. */
+pub (result: PageResult[T]) linked_body(side: Int = 3): LinkedBody[T] ->
+    let page = result.#page;
+    let scroll = result.scroll();
+    let count = result.#items.length();
+    {data: result.#items, current_page: page.number(), path: page.#path, per_page: page.limit(),
+        total: result.#total, last_page: result.#last_page, first_page_url: page.#prefix + "1",
+        last_page_url: page.#prefix + result.#last_page.to_string(),
+        prev_page_url: neighbor(page, scroll.previous_page), next_page_url: neighbor(page, scroll.next_page),
+        from: item_number(page, count, 1), to: item_number(page, count, count),
+        links: [encoded_link(item) | item <- result.links(side)]}.

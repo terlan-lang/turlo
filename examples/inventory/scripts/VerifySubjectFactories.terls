@@ -1,0 +1,129 @@
+#!/usr/bin/env -S terlc run
+/** Share parent identities across branches while preserving their tagged types. */
+import inventory.{Warehouse, Product, Annotation, Tag, Tagging}.
+import inventory.Warehouse.NewWarehouse.
+import inventory.Product.NewProduct.
+import inventory.Annotation.{AnnotationCreation, AnnotationForSubject, AnnotationRecord, AnnotationSubjectKey,
+    ProductSubjectKey, WarehouseSubjectKey, ProductSubject, WarehouseSubject}.
+import inventory.Tag.{TagCreation, NewTag, TagRecord}.
+import inventory.Tagging.{TaggingSubjectKey, ItemSubjectKey, LocationSubjectKey, TaggingScopeMismatch}.
+import postgres.Driver.connect.
+import std.core.{Error, Unit, Result}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{Session, PooledSession}.
+import turlo.orm.Factories.{Factory, Fake, Parents}.
+import turlo.orm.PostgresRelationships.InvalidParentScope.
+
+type RejectNote.
+
+/** Reuse the selected subject branch to label a stored annotation. */
+label_subject(key: AnnotationSubjectKey): (Session, AnnotationRecord) -> Result[Unit, Error] ->
+    (storage: Session, row: AnnotationRecord) -> store_label(storage, row, key).
+
+store_label(storage: Session, row: AnnotationRecord, key: AnnotationSubjectKey): Result[Unit, Error] ->
+    let label = case key { ProductSubjectKey(_) -> "Item"; WarehouseSubjectKey(_) -> "Site" };
+    case Tag.create_in(storage, row.key.project, NewTag(row.key.code, label)) {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Reject the second branch after the entire mixed batch was inserted. */
+reject_product(storage: Session, row: AnnotationRecord): Result[Unit, Error] ->
+    case row.value.subject_key() {
+        Some(ProductSubjectKey(_)) -> Err(Error(RejectNote, "Product notes disabled"));
+        _ -> Ok(Unit)
+    }.
+
+tags(pool: Pool, item: TaggingSubjectKey, place: TaggingSubjectKey,
+    outside: TaggingSubjectKey, missing: TaggingSubjectKey): Bool ->
+    let storage = PooledSession(pool);
+    let labels = Factory((fake: Fake) -> NewTag(fake.numbered("t"), "Shared"));
+    let graph = TagCreation().after_creating(Tagging.attach_subjects([item, place, item]));
+    let links = Tagging.bind(pool, "subjects");
+    when {
+        Ok([a, b]) <- graph.seed(storage, "subjects", labels, 2);
+        Ok([2, 2]) <- links.count_for_tag([a.key, b.key]);
+        Ok([2, 2]) <- links.count_for_subjects([item, place]);
+        Err(Error {code: TaggingScopeMismatch, message: _}) <- TagCreation()
+            .after_creating(Tagging.attach_subjects([item, outside])).seed(storage, "subjects", labels, 1, 3);
+        Err(_) <- TagCreation().after_creating(Tagging.attach_subjects([place, missing]))
+            .seed(storage, "subjects", labels, 1, 4);
+        Ok(5) <- Tag.bind(pool, "subjects").query().count();
+        Ok(4) <- links.query().count()
+    } else { _ -> false };
+    true.
+
+/** Use the stored tag to derive both a warehouse and its products. */
+sites(tag: TagRecord): Factory[NewWarehouse] ->
+    Factory((fake: Fake) -> NewWarehouse(tag.key.code, fake.numbered("Site"))).
+
+goods(tag: TagRecord): Factory[NewProduct] ->
+    Factory((fake: Fake) -> NewProduct(fake.numbered(tag.key.code + "-"), tag.key.code)).
+
+/** Both branch callbacks share the owner's transaction. */
+created_subjects(pool: Pool): Bool ->
+    let scope = "seed-branches";
+    let storage = PooledSession(pool);
+    let labels = Factory((fake: Fake) -> NewTag(fake.numbered("label"), "Shared"));
+    let graph = TagCreation().after_creating(Tagging.seed_location(sites)).after_creating(Tagging.seed_item(goods, 2));
+    let links = Tagging.bind(pool, scope);
+    when {
+        Ok([a, b]) <- graph.seed(storage, scope, labels, 2);
+        Ok([3, 3]) <- links.count_for_tag([a.key, b.key]);
+        Ok([[site, first, last]]) <- links.for_tag([b.key]);
+        true <- site.value.location == Some("label2") and first.value.item == Some("label2-1") and last.value.item == Some("label2-2");
+        Err(_) <- graph.after_creating(Tagging.seed_item(goods)).seed(storage, scope, labels, 1, 3);
+        Ok(None) <- Tag.bind(pool, scope).find("label3");
+        Ok(2) <- Warehouse.bind(pool, scope).query().count();
+        Ok(4) <- Product.bind(pool, scope).query().count();
+        Ok(6) <- links.query().count()
+    } else { _ -> false };
+    true.
+
+verify(pool: Pool): Bool ->
+    let scope = "subjects";
+    let storage = PooledSession(pool);
+    let notes = Annotation.bind(pool, scope);
+    let drafts = Factory((fake: Fake) -> AnnotationForSubject(fake.numbered("n"), fake.numbered("Note ")));
+    when {
+        Ok(site) <- Warehouse.bind(pool, scope).create(NewWarehouse("same", "Central"));
+        Ok(part) <- Product.bind(pool, scope).create(NewProduct("same", "same"))
+    } else { _ -> false };
+    let product = ProductSubjectKey(part.key);
+    let warehouse = WarehouseSubjectKey(site.key);
+    let parents = Parents[AnnotationSubjectKey](product, warehouse);
+    let foreign = WarehouseSubjectKey({tenant: "foreign", depot: "same"});
+    let hooks = AnnotationCreation();
+    when {
+        Err(Error {code: InvalidParentScope, message: _}) <- hooks.reuse_subjects(Session(None), scope,
+            Parents[AnnotationSubjectKey](product, foreign), drafts, 1);
+        Ok([]) <- hooks.reuse_subjects(Session(None), scope, parents, drafts, 0);
+        Ok([a, b, c]) <- hooks.reuse_subjects(storage, scope, parents, drafts, 3, 2, branches = [label_subject]);
+        Ok(Some(site_label)) <- Tag.bind(pool, scope).find("n2");
+        Ok(Some(item_label)) <- Tag.bind(pool, scope).find("n3");
+        true <- site_label.value.label == "Site" and item_label.value.label == "Item";
+        true <- a.value.subject_key() == Some(warehouse) and b.value.subject_key() == Some(product);
+        true <- c.value.subject_key() == Some(warehouse) and c.value.message == "Note 4";
+        Ok([Some(WarehouseSubject(first)), Some(ProductSubject(second)), Some(WarehouseSubject(last))]) <-
+            notes.load_subject([a, b, c]);
+        true <- first == site and last == site and second == part;
+        Err(Error {code: RejectNote, message: _}) <- hooks.after_creating(reject_product)
+            .reuse_subjects(storage, scope, parents, drafts, 2, 6, branches = [label_subject]);
+        Ok(None) <- Tag.bind(pool, scope).find("n6");
+        Ok([2, 1]) <- notes.count_for_subjects([warehouse, product]);
+        true <- tags(pool, ItemSubjectKey(part.key), LocationSubjectKey(site.key),
+            LocationSubjectKey({tenant: "other", depot: "same"}), ItemSubjectKey({project: scope, code: "missing"}))
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    verify(pool) and created_subjects(pool).
+
+assert(run());
+println("Mixed subject factories, scoped references, tagged links and rollback passed").

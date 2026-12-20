@@ -1,0 +1,264 @@
+module tests.ServicesTest.
+
+import turlo.runtime.Work.Budget.
+import std.collections.List.
+import std.core.Result.{Err, Ok}.
+import std.io.Directory.
+import std.vm.{Bytes, Message, Process, Supervisor}.
+import std.vm.Process.{ActorMessage, Process}.
+import std.vm.Supervisor.{ChildSpec, OneForOne, Permanent, Recovery, Supervisor}.
+import turlo.foundation.Services.
+import turlo.foundation.Services.{Service, Job, Expired}.
+import turlo.runtime.Work.
+import turlo.runtime.Work.InvalidTimeout.
+import std.service.Context.Deadline.
+import turlo.events.Rooms.
+import turlo.events.Rooms.{Room, RoomFull, InvalidCapacity}.
+
+pub spawn_801(): Unit ->
+    let recipient = Message.unwrap[Process[Int]](Process.receive[Process[Int]]());
+    _ <- Process.send[Int](recipient, Message.wrap[Int](42));
+    Process.fail(Process.exit_reason(7)).
+
+@test
+pub service_follows_replacement_and_stops(): Bool ->
+    let owner = Supervisor(801, OneForOne, 3, 100);
+    let child = ChildSpec(1, Process.entry[Process[Int]](801), Permanent, 0, 0, 0, 0);
+    let other = ChildSpec(2, Process.entry[Process[Int]](801), Permanent, 1, 0, 0, 0);
+    let recipient = Process.current[Int]();
+    when {
+        Ok(service) <- Services.start(owner, child);
+        Ok(sibling) <- Services.start(owner, other);
+        Ok([]) <- service.restart_history();
+        Ok(original) <- service.current();
+        Ok(_) <- service.send(recipient);
+        42 <- Message.unwrap[Int](Process.receive[Int]());
+        Ok(replacement) <- service.current();
+        Ok(_) <- sibling.send(recipient);
+        42 <- Message.unwrap[Int](Process.receive[Int]());
+        Ok(_) <- service.send(recipient);
+        42 <- Message.unwrap[Int](Process.receive[Int]());
+        Ok(snapshot) <- Supervisor.snapshot(owner);
+        [_, _, _] <- snapshot.restart_history;
+        Ok([first, second]) <- service.restart_history();
+        Ok([separate]) <- sibling.restart_history();
+        Ok(_) <- sibling.stop();
+        Ok(_) <- service.stop();
+        Err(_) <- service.send(recipient)
+    } else { _ -> false };
+    separate.child_id == 2 and first.child_id == 1 and second.child_id == 1
+        and original != replacement and first.new_process_id == second.old_process_id
+        and first.outcome == "Restarted" and second.restart_count == 2.
+
+type Join = {Atom["join"], peer: Process[Int]}.
+type Leave = {Atom["leave"], peer: Process[Int]}.
+type Publish = {Atom["publish"], value: Int}.
+type RoomCommand = Join | Leave | Publish.
+
+room_loop(room: Room[Int]): Unit ->
+    let command = Message.unwrap[RoomCommand](Process.receive[RoomCommand]());
+    case command {
+        Join(peer) -> case room.subscribe(peer) {
+            Ok(next) -> room_loop(next);
+            Err(RoomFull) -> room_loop(room)
+        };
+        Leave(peer) -> room_loop(room.unsubscribe(peer));
+        Publish(value) -> _ <- room.publish(value);
+            room_loop(room)
+    }.
+
+pub spawn_802(): Unit ->
+    case Rooms.open[Int](2) {
+        Ok(room) -> room_loop(room);
+        Err(_) -> Process.fail(Process.exit_reason(8))
+    }.
+
+@test
+pub room_serializes_subscriptions_and_publications(): Bool ->
+    let owner = Supervisor(802, OneForOne, 3, 100);
+    let child = ChildSpec(1, Process.entry[RoomCommand](802), Permanent, 0, 0, 0, 0);
+    let peer = Process.current[Int]();
+    when {
+        Ok(service) <- Services.start(owner, child);
+        Ok(_) <- service.send(Join(peer));
+        Ok(_) <- service.send(Join(peer));
+        Ok(_) <- service.send(Publish(10));
+        Ok(_) <- service.send(Leave(peer));
+        Ok(_) <- service.send(Publish(20));
+        Ok(_) <- service.send(Join(peer));
+        Ok(_) <- service.send(Publish(30));
+        10 <- Message.unwrap[Int](Process.receive[Int]());
+        30 <- Message.unwrap[Int](Process.receive[Int]());
+        Ok(_) <- service.stop()
+    } else { _ -> false };
+    true.
+
+pub spawn_803(): Unit ->
+    _ <- Process.receive[Int]();
+    Unit.
+
+@test
+pub room_admission_releases_capacity(): Bool ->
+    let first = Process.current[Int]();
+    let second = Process.spawn[Int](Process.entry[Int](803));
+    when {
+        Err(InvalidCapacity) <- Rooms.open[Int](0);
+        Ok(empty) <- Rooms.open[Int](1);
+        Ok(full) <- empty.subscribe(first);
+        Ok(same) <- full.subscribe(first);
+        Err(RoomFull) <- full.subscribe(second);
+        Ok(next) <- same.unsubscribe(first).subscribe(second)
+    } else { _ -> false };
+    _ <- next.publish(3);
+    empty.size() == 0 and full.size() == 1 and next.size() == 1.
+
+pub spawn_804(): Unit ->
+    Process.fail(Process.exit_reason(9)).
+
+@test
+pub pending_service_rejects_work_and_shutdown_cancels_restart(): Bool ->
+    let owner = Supervisor(804, OneForOne, 3, 100);
+    let child = ChildSpec(1, Process.entry[Int](804), Permanent, 0, 5, 10, 0);
+    when {
+        Ok(service) <- Services.start(owner, child);
+        Err(_) <- service.send(1);
+        Ok(before) <- Supervisor.snapshot(owner);
+        [pending] <- before.children;
+        Ok(_) <- service.stop()
+    } else { _ -> false };
+    _ <- Process.sleep(Process.timer(6));
+    when {
+        Ok(observed) <- Supervisor.snapshot(owner);
+        [stopped] <- observed.children
+    } else { _ -> false };
+    pending.pending_restart and not stopped.running and not stopped.pending_restart
+        and observed.restart_history.is_empty().
+
+pub spawn_805(): Unit ->
+    let peer = Message.unwrap[Process[Int]](Process.receive[Process[Int]]());
+    when {
+        Ok(_) <- Supervisor.checkpoint(1, Bytes.from_list([12]));
+        Ok(_) <- Supervisor.append_event(2, Bytes.from_list([5]))
+    } else { _ -> Process.fail(Process.exit_reason(10)) };
+    _ <- Process.send[Int](peer, Message.wrap[Int](12));
+    Process.fail(Process.exit_reason(11)).
+
+pub spawn_806(): Unit ->
+    let peer = Message.unwrap[Process[Int]](Process.receive[Process[Int]]());
+    let total = (when {
+        Ok(state) <- Supervisor.restore();
+        [base] <- state.state.to_list();
+        [event] <- state.events;
+        [delta] <- event.payload.to_list()
+    } else { _ -> 0 };
+    base + delta);
+    _ <- Process.send[Int](peer, Message.wrap[Int](total));
+    _ <- Process.receive[Process[Int]]();
+    Unit.
+
+recovered_worker(path: String): Bool ->
+    let owner = Supervisor(805, OneForOne, 2, 100);
+    let child = ChildSpec(1, Process.entry[Process[Int]](805), Permanent, 0, 0, 0, 0);
+    let recovery = Recovery(path, "TaskCount", 1, Process.entry[Process[Int]](806));
+    let peer = Process.current[Int]();
+    when {
+        Ok(service) <- Services.start_persistent(owner, child, recovery);
+        Ok(_) <- service.send(peer);
+        12 <- Message.unwrap[Int](Process.receive[Int]());
+        Ok(_) <- service.send(peer);
+        17 <- Message.unwrap[Int](Process.receive[Int]());
+        Ok(_) <- service.stop()
+    } else { _ -> false };
+    true.
+
+@test
+pub persistent_service_replays_events_after_a_crash(): Bool ->
+    when { Ok(dir) <- Directory.create_temporary("turlo-worker-") } else { _ -> false };
+    let passed = recovered_worker(dir + "/count.log");
+    _ <- Directory.remove_all(dir);
+    passed.
+
+pub spawn_807(): Unit ->
+    let recipient = Message.unwrap[Process[Int]](Process.receive[Process[Int]]());
+    _ <- Process.send[Int](recipient, Message.wrap[Int](7));
+    Unit.
+
+pub spawn_808(): Unit ->
+    let recipient = Message.unwrap[Process[Int]](Process.receive[Process[Int]]());
+    _ <- Process.send[Int](recipient, Message.wrap[Int](8));
+    Unit.
+
+@test
+pub room_fans_out_to_distinct_mailboxes(): Bool ->
+    let first = Process.spawn[Process[Int]](Process.entry[Process[Int]](807));
+    let second = Process.spawn[Process[Int]](Process.entry[Process[Int]](808));
+    when {
+        Ok(empty) <- Rooms.open[Process[Int]](2);
+        Ok(one) <- empty.subscribe(first);
+        Ok(both) <- one.subscribe(second)
+    } else { _ -> false };
+    _ <- both.publish(Process.current[Int]());
+    let left = Message.unwrap[Int](Process.receive[Int]());
+    let right = Message.unwrap[Int](Process.receive[Int]());
+    left + right == 15 and both.size() == 2.
+
+@test
+pub blocked_worker_stops_by_shutdown_deadline(): Bool ->
+    let owner = Supervisor(809, OneForOne, 2, 100);
+    let child = ChildSpec(1, Process.entry[Int](803), Permanent, 0, 0, 0, 2);
+    when {
+        Ok(service) <- Services.start(owner, child);
+        Ok(before) <- Supervisor.snapshot(owner);
+        [active] <- before.children;
+        Ok(_) <- service.stop();
+        Err(_) <- service.current()
+    } else { _ -> false };
+    _ <- Process.sleep(Process.timer(3));
+    when {
+        Ok(observed) <- Supervisor.snapshot(owner);
+        [stopped] <- observed.children;
+        Err(_) <- service.current()
+    } else { _ -> false };
+    active.running and active.shutdown_timeout == 2
+        and active.process_id == stopped.process_id
+        and not stopped.running and not stopped.pending_restart
+        and observed.restart_history.is_empty().
+
+type Probe = {reply: Process[Int], number: Int}.
+
+pub spawn_810(): Unit ->
+    let job = Message.unwrap[Job[Probe]](Process.receive[Job[Probe]]());
+    case job.take() {
+        Ok(probe) -> Process.send[Int](probe.reply, Message.wrap[Int](probe.number));
+        Err(Expired) -> Unit
+    }.
+
+@test
+pub service_rejects_expired_jobs_and_carries_live_work(): Bool ->
+    let owner = Supervisor(810, OneForOne, 2, 100);
+    let child = ChildSpec(1, Process.entry[Job[Probe]](810), Permanent, 0, 0, 0, 0);
+    let peer = Process.current[Int]();
+    let expired = Budget(Deadline(monotonic_ns = 0));
+    when {
+        Ok(service) <- Services.start(owner, child);
+        Err(Expired) <- service.submit({reply: peer, number: 1}, expired);
+        Ok(budget) <- Work.within_ms(5000);
+        Ok(_) <- service.submit({reply: peer, number: 2}, budget);
+        2 <- Message.unwrap[Int](Process.receive[Int]());
+        Ok(_) <- service.stop()
+    } else { _ -> false };
+    true.
+
+@test
+pub budgets_validate_durations_and_do_not_renew_on_retry(): Bool ->
+    let expired = Budget(Deadline(monotonic_ns = 0));
+    when {
+        Err(InvalidTimeout) <- Work.within_ms(0);
+        Err(InvalidTimeout) <- Work.within_ms(-1);
+        Err(InvalidTimeout) <- Work.within_ms(9223372036854775807);
+        Ok(budget) <- Work.within_ms(5000)
+    } else { _ -> false };
+    not expired.active() and expired.remaining_ms() == 0 and not expired.allows_delay(0)
+        and budget.active() and budget.allows_delay(1) and not budget.allows_delay(-1)
+        and not budget.allows_delay(5000)
+        and Budget(budget.deadline()).deadline().monotonic_ns == budget.deadline().monotonic_ns.

@@ -1,0 +1,85 @@
+/** Share named policy decisions between domain operations, HTTP routes and client actions. */
+module turlo.auth.Abilities.
+
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.http.Response.
+import turlo.auth.Auth.Policy.
+
+/** One model-bound policy. Evaluate it only when the caller requests a decision. */
+struct Ability[Actor] { name: String, check: (Actor) -> Result[Bool, Error] }.
+
+/** A request-local collection of policies for an authenticated actor and the current
+ * resource. Build a new gate for each resource. Never cache a gate across requests.
+ */
+pub struct Gate[Actor] { #actor: Actor, #entries: List[Ability[Actor]], #valid: Bool }.
+
+/** A blank, padded or duplicate ability name invalidates this registration. */
+pub type InvalidAbility.
+
+/** Begin with no permissions. Supply a user from the selected authentication guard. */
+pub constructor Gate[Actor] {
+    /** Bind an actor before adding policies. */
+    (actor: Actor): Gate[Actor] ->
+        Gate { #actor: actor, #entries: List[Ability[Actor]](), #valid: true }
+}.
+
+/** Reject duplicate names before any policy runs. */
+registered[Actor](entries: List[Ability[Actor]], name: String): Bool ->
+    case entries {
+        [] -> false;
+        [entry | rest] -> entry.name == name or registered(rest, name)
+    }.
+
+/** Register a typed policy under an exact name on a new gate. An invalid registration
+ * makes every subsequent check return an error, including checks of earlier entries.
+ */
+pub (gate: Gate[Actor]) define[Rule](name: String, policy: Policy[Rule, Actor]): Gate[Actor] ->
+    let valid = gate.#valid and not name.is_empty() and name.trim() == name and not registered(gate.#entries, name);
+    let entry = Ability[Actor](name = name, check = (actor: Actor) -> policy.allows(actor));
+    Gate { #actor: gate.#actor, #entries: gate.#entries.concat([entry]), #valid: valid }.
+
+/** Evaluate only the selected policy. Unregistered names deny access. */
+decide[Actor](entries: List[Ability[Actor]], actor: Actor, name: String): Result[Bool, Error] ->
+    case entries {
+        [] -> Ok(false);
+        [entry | rest] -> if {
+            entry.name == name -> let check = entry.check; check(actor);
+            _ -> decide(rest, actor, name)
+        }
+    }.
+
+/** Check a domain action. Preserve a policy error separately from a denial. */
+pub (gate: Gate[Actor]) can(name: String): Result[Bool, Error] ->
+    if {
+        gate.#valid -> decide(gate.#entries, gate.#actor, name);
+        _ -> Err(Error(InvalidAbility, "Invalid ability registration"))
+    }.
+
+/** Check a route action. Return 403 for a refusal or 503 for a failed decision. */
+pub (gate: Gate[Actor]) authorize(name: String): Result[Unit, Response] ->
+    case gate.can(name) {
+        Ok(true) -> Ok(Unit);
+        Ok(false) -> Err(Response().with_status(403).json({error: "forbidden"}));
+        Err(_) -> Err(Response().with_status(503).json({error: "auth_unavailable"}))
+    }.
+
+/** Preserve registration order and never return partial permissions on failure. */
+collect[Actor](entries: List[Ability[Actor]], actor: Actor, result: List[String]): Result[List[String], Error] ->
+    case entries {
+        [] -> Ok(result);
+        [entry | rest] -> let check = entry.check;
+            case check(actor) {
+                Err(reason) -> Err(reason);
+                Ok(false) -> collect(rest, actor, result);
+                Ok(true) -> collect(rest, actor, result.concat([entry.name]))
+            }
+    }.
+
+/** Return permitted names for a client projection. Recheck each action when it runs. */
+pub (gate: Gate[Actor]) actions(): Result[List[String], Error] ->
+    if {
+        gate.#valid -> collect(gate.#entries, gate.#actor, []);
+        _ -> Err(Error(InvalidAbility, "Invalid ability registration"))
+    }.

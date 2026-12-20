@@ -1,0 +1,10 @@
+#!/usr/bin/env -S terlc run
+/** Generate per-topic commit counters, retained frames and per-instance relay offsets. */
+import std.io.Console.println.
+
+println("-- +terlan Up\n"
+    + "CREATE TABLE public.turlo_topics (topic text PRIMARY KEY, revision bigint NOT NULL CHECK (revision>0));\n"
+    + "CREATE TABLE public.turlo_frames (topic text REFERENCES public.turlo_topics(topic), revision bigint,\n"
+    + "    frame text NOT NULL, PRIMARY KEY(topic, revision));\n"
+    + "CREATE TABLE public.turlo_relays (topic text, instance text, revision bigint NOT NULL DEFAULT 0,\n"
+    + "    PRIMARY KEY(topic,instance));").

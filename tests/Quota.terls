@@ -1,0 +1,83 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.{Int, Option}.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Process}.
+import std.system.Process.{BatchCompletion, Command}.
+
+request(base: String, path: String): Command ->
+    Process.command("curl").with_arguments([
+        "--disable", "--silent", "--show-error", "--include", "--noproxy", "*",
+        "--max-time", "15", "--header", "Content-Type: application/json", "--data", "{\"title\":\"Test\"}",
+        "--write-out", "\nHTTP %{http_code}", base + path
+    ]).with_timeout_ms(20_000).
+
+retry(lines: List[String]): Option[Int] ->
+    case lines {
+        [] -> None;
+        [line | rest] -> case line.split_once(":") {
+            Some({name, value}) -> if {
+                name.lowercase() == "retry-after" -> Int.from_string(value.trim());
+                _ -> retry(rest)
+            };
+            None -> retry(rest)
+        }
+    }.
+
+count(results: List[BatchCompletion], admitted: Int, rejected: Int): Bool ->
+    case results {
+        [] -> admitted == 2 and rejected == 4;
+        [item | rest] ->
+            when {
+                Some(output) <- item.output;
+                0 <- output.status;
+                Some({headers, payload}) <- output.stdout.split_once("\r\n\r\n");
+                Some({body, status}) <- payload.split_once("\nHTTP ")
+            } else { _ -> false };
+            if {
+                status == "200" and body == "{\"title\":\"Test\"}" -> count(rest, admitted + 1, rejected);
+                status == "429" and body == "{\"error\":\"rate_limited\"}" ->
+                    when { Some(seconds) <- retry(headers.split("\r\n")) } else { _ -> false };
+                    seconds > 0 and seconds <= 60 and headers.lowercase().contains("cache-control: no-store")
+                        and count(rest, admitted, rejected + 1);
+                _ -> let _printed = eprintln("Unexpected preview result " + payload); false
+            }
+    }.
+
+sql(container: String, statement: String, expected: String): Bool ->
+    when { Ok(output) <- Process.command("docker").with_arguments([
+        "exec", container, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "tasks", "-c", statement
+    ]).with_timeout_ms(15_000).run() } else { _ -> false };
+    output.status == 0 and output.stdout.trim() == expected.
+
+verify(first: String, second: String, container: String): Bool ->
+    let a = request(first, "/tasks/preview");
+    let b = request(second, "/tasks/preview");
+    when {
+        Ok(batch) <- Process.run_many(Process.batch([a, b, a, b, a, b], 6));
+        true <- count(batch.completions, 0, 0);
+        true <- sql(container, "SELECT bucket,hits FROM request_quotas", "tasks.preview|6");
+        true <- sql(container, "UPDATE request_quotas SET resets_at=now() + interval '30 seconds'", "");
+        Ok(blocked) <- b.run();
+        true <- blocked.stdout.contains("HTTP 429");
+        Some(delay) <- retry(blocked.stdout.split("\r\n"));
+        true <- delay > 0 and delay <= 30;
+        true <- sql(container, "SELECT hits,resets_at <= now() + interval '30 seconds' FROM request_quotas", "7|t");
+        Ok(project) <- request(first, "/projects/alpha/tasks/draft").run();
+        true <- project.stdout.contains("HTTP 401");
+        true <- sql(container, "UPDATE request_quotas SET resets_at=now() - interval '1 second'", "");
+        Ok(renewed) <- b.run();
+        true <- renewed.stdout.contains("HTTP 200");
+        true <- sql(container, "SELECT hits,resets_at > now() AND resets_at <= now() + interval '60 seconds' FROM request_quotas", "1|t");
+        true <- sql(container, "ALTER TABLE request_quotas RENAME TO unavailable_quotas", "");
+        Ok(unavailable) <- a.run()
+    } else { _ -> false };
+    unavailable.stdout.contains("{\"error\":\"rate_limit_unavailable\"}\nHTTP 503").
+
+assert(case {Arguments.get(0), Arguments.get(1), Arguments.get(2)} {
+    {Some(a), Some(b), Some(db)} -> verify(a, b, db);
+    _ -> false
+});
+println("Shared quota across two servers, Retry-After, route isolation, expiry and storage failure passed").

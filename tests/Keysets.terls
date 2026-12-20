@@ -1,0 +1,81 @@
+#!/usr/bin/env -S terlc run
+/** Check exclusive cursor boundaries and bounded traversal without a database. */
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import turlo.orm.Keysets.{Window, chunks, each, window, fetch_limit}.
+
+type UnexpectedWindow.
+type ConsumerFailure.
+
+position(item: Int): String -> item.to_string().
+
+read(cursor: Option[String]): Result[Window[Int, String], Error] ->
+    case cursor {
+        None -> window[Int, String](2, [1, 2, 3], position);
+        Some("2") -> window[Int, String](2, [3, 4], position);
+        _ -> Err(Error(UnexpectedWindow, "wrong boundary"))
+    }.
+
+malformed(cursor: Option[String]): Result[Window[Int, String], Error] ->
+    Ok({data: [], previous: None, next: Some("1")}).
+
+empty(cursor: Option[String]): Result[Window[Int, String], Error] ->
+    Ok({data: [], previous: None, next: None}).
+
+reject(items: List[Int]): Result[Bool, Error] -> Err(Error(ConsumerFailure, "refused")).
+
+accept(items: List[Int]): Result[Bool, Error] -> Ok(true).
+
+stop(items: List[Int]): Result[Bool, Error] -> Ok(false).
+
+/** A premature extra read or a callback after cancellation fails the test. */
+only_first(cursor: Option[String]): Result[Window[Int, String], Error] ->
+    when { None <- cursor } else { _ -> Err(Error(UnexpectedWindow, "read after stop")) };
+    read(cursor).
+
+first_only(item: Int): Result[Bool, Error] ->
+    when { true <- item == 1 } else { _ -> Err(Error(ConsumerFailure, "visited after stop")) };
+    Ok(false).
+
+run(): Bool ->
+    when {
+        Err(_) <- fetch_limit(0);
+        Err(_) <- fetch_limit(-1);
+        Err(_) <- fetch_limit(9223372036854775807);
+        Err(_) <- window[Int, String](1, [1, 2, 3], position);
+        Ok(first) <- read(None);
+        [1, 2] <- first.data;
+        Some("2") <- first.next;
+        Ok(last) <- read(first.next);
+        [3, 4] <- last.data;
+        None <- last.next;
+        None <- first.previous;
+        Ok(back) <- window[Int, String](2, [4, 3, 2], position, true, true);
+        [3, 4] <- back.data;
+        Some("3") <- back.previous;
+        Some("4") <- back.next;
+        Ok(start) <- window[Int, String](2, [2, 1], position, true, true);
+        None <- start.previous;
+        Some("2") <- start.next;
+        Ok(4) <- chunks[Int, String](2, read, accept);
+        Ok(2) <- chunks[Int, String](2, read, stop);
+        Ok(0) <- chunks[Int, String](2, empty, reject);
+        Ok(4) <- each[Int, String](2, read, (_item: Int) -> Ok(true));
+        Ok(1) <- each[Int, String](2, only_first, first_only);
+        Ok(3) <- each[Int, String](2, read, (item: Int) -> Ok(item != 3));
+        Ok(0) <- each[Int, String](2, empty, first_only);
+        Err(Error {code: ConsumerFailure, message: _}) <- each[Int, String](2, only_first,
+            (_item: Int) -> Err(Error(ConsumerFailure, "stop")));
+        Err(Error {code: UnexpectedWindow, message: _}) <- each[Int, String](2, only_first, (_item: Int) -> Ok(true));
+        Err(_) <- each[Int, String](2, malformed, first_only);
+        Err(_) <- each[Int, String](0, empty, first_only);
+        Err(reason) <- chunks[Int, String](2, read, reject);
+        Err(bad) <- chunks[Int, String](2, malformed, reject)
+    } else { _ -> false };
+    reason.message == "refused" and bad.message == "Invalid keyset window".
+
+assert(run());
+println("Keyset lookahead, exact end, malformed windows, overflow, early stop and errors passed").

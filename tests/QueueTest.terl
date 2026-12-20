@@ -1,0 +1,117 @@
+module tests.QueueTest.
+
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import turlo.queue.Queue.
+import turlo.queue.Queue.{WorkerExpired, Quarantined, RetryAfter, Idle, InvalidPolicy, Outcome, Processed, WorkSource}.
+import turlo.runtime.Work.
+import turlo.runtime.Work.Budget.
+import std.service.Context.Deadline.
+import std.time.Clock.
+
+type Transient.
+struct Probe { succeed_on: Int }.
+
+impl WorkSource for Probe {
+    (probe: Probe) poll(budget: Budget, attempt: Int): Result[Outcome, Error] ->
+        if {
+            probe.succeed_on == 0 and attempt == 1 -> Ok(Idle);
+            attempt == probe.succeed_on -> Ok(Processed);
+            _ -> Err(Error(Transient, attempt.to_string()))
+        }.
+}.
+
+@test
+pub rejects_invalid_policy(): Bool ->
+    when {
+        Err(InvalidPolicy) <- Queue.worker(0, 0);
+        Err(InvalidPolicy) <- Queue.worker(1, -1)
+    } else { _ -> false };
+    true.
+
+@test
+pub stops_on_idle_or_success(): Bool ->
+    when {
+        Ok(budget) <- Work.within_ms(5000);
+        Ok(worker) <- Queue.worker(3, 0);
+        Ok(Idle) <- worker.once(Probe(succeed_on = 0), budget);
+        Ok(Processed) <- worker.once(Probe(succeed_on = 2), budget);
+        Ok(Processed) <- worker.once(Probe(succeed_on = 3), budget)
+    } else { _ -> false };
+    true.
+
+@test
+pub preserves_last_error(): Bool ->
+    when {
+        Ok(budget) <- Work.within_ms(5000);
+        Ok(worker) <- Queue.worker(3, 1);
+        Err(reason) <- worker.once(Probe(succeed_on = 4), budget)
+    } else { _ -> false };
+    reason.code == Transient and reason.message == "3".
+
+@test
+pub rejects_expired_work_and_excessive_backoff(): Bool ->
+    let expired = Budget(Deadline(monotonic_ns = 0));
+    when {
+        Ok(budget) <- Work.within_ms(5000);
+        Ok(worker) <- Queue.worker(2, 6000);
+        Err(first) <- worker.once(Probe(succeed_on = 1), expired);
+        Err(second) <- worker.once(Probe(succeed_on = 2), budget)
+    } else { _ -> false };
+    first.code == WorkerExpired and second.code == WorkerExpired.
+
+@test
+pub durable_attempts_use_job_history(): Bool ->
+    when {
+        Err(InvalidPolicy) <- Queue.retry_policy(0, 100);
+        Err(InvalidPolicy) <- Queue.retry_policy(5, -1);
+        Ok(policy) <- Queue.retry_policy(5, 100);
+        RetryAfter(100) <- policy.after_failure(4);
+        Quarantined <- policy.after_failure(5);
+        Quarantined <- policy.after_failure(6)
+    } else { _ -> false };
+    true.
+
+@test
+pub retry_decision_uses_exact_remaining_time(): Bool ->
+    let reason = Error(Transient, "last poll");
+    when {
+        Ok(worker) <- Queue.worker(3, 60_000);
+        Err(invalid) <- worker.retry_after(0, 60_001, reason);
+        Ok(RetryAfter(60_000)) <- worker.retry_after(1, 60_001, reason);
+        Err(exact) <- worker.retry_after(2, 60_000, reason);
+        Err(short) <- worker.retry_after(2, 59_999, reason);
+        Err(last) <- worker.retry_after(3, 1, reason);
+        Err(cancelled) <- worker.retry_after(3, 0, reason);
+        Ok(immediate) <- Queue.worker(2, 0);
+        Ok(RetryAfter(0)) <- immediate.retry_after(1, 1, reason);
+        Err(expired) <- immediate.retry_after(1, 0, reason)
+    } else { _ -> false };
+    invalid.code == InvalidPolicy and exact.code == WorkerExpired and short.code == WorkerExpired
+        and last.code == Transient and last.message == "last poll"
+        and cancelled.code == WorkerExpired and expired.code == WorkerExpired.
+
+@test
+pub backoff_waits_for_elapsed_time(): Bool ->
+    when {
+        Ok(budget) <- Work.within_ms(5000);
+        Ok(worker) <- Queue.worker(2, 20)
+    } else { _ -> false };
+    let before = Clock.monotonic_time_ns();
+    when { Ok(Processed) <- worker.once(Probe(succeed_on = 2), budget) } else { _ -> false };
+    Clock.monotonic_time_ns() - before >= 20_000_000.
+
+@test
+pub worker_loop_respects_stop_retry_idle_and_deadline(): Bool ->
+    when {
+        Ok(worker) <- Queue.worker(2, 0);
+        Ok(budget) <- Work.within_ms(5000);
+        Err(invalid) <- worker.work(Probe(succeed_on = 1), budget, 0, (stats) -> false);
+        Ok(stopped) <- worker.work(Probe(succeed_on = 3), budget, 1, (stats) -> true);
+        Ok(done) <- worker.work(Probe(succeed_on = 2), budget, 1, (stats) -> stats.processed == 1000);
+        Ok(waited) <- worker.work(Probe(succeed_on = 0), budget, 1, (stats) -> stats.idle == 2);
+        Err(expired) <- worker.work(Probe(succeed_on = 0), budget, 10000, (stats) -> false);
+        Err(failure) <- worker.work(Probe(succeed_on = 3), budget, 1, (stats) -> false)
+    } else { _ -> false };
+    invalid.code == InvalidPolicy and stopped.processed == 0 and done.processed == 1000
+        and waited.idle == 2 and expired.code == WorkerExpired and failure.code == Transient.

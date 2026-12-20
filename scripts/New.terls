@@ -1,0 +1,81 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.io.{Directory, File}.
+import std.io.Console.eprintln.
+import std.system.Arguments.
+
+/** Source root, application identifiers and immutable driver selection for one project. */
+struct Template {
+    framework: String,
+    name: String,
+    namespace_name: String,
+    database: String,
+    revision: String,
+}.
+
+/** Substitute application and driver settings into one template. Report file errors on stderr. */
+render(project: Template, source: String, destination: String): Bool ->
+    case File.read_text(project.framework + "/templates/api/" + source + ".in") {
+        Err(error) -> let _printed = eprintln(error.message); false;
+        Ok(contents) ->
+            let verifier = if {
+                project.database == "postgres" -> "sql_verifier = \"terlan-postgres\"\n";
+                _ -> ""
+            };
+            let installation = if {
+                project.database == "postgres" -> "registry.install(configured, (_services: Services) -> Session(url), Database.connect_default)";
+                _ -> "registry.install(configured)"
+            };
+            let text = contents.replace("__NAME__", project.name)
+                .replace("__APP__", project.namespace_name)
+                .replace("__SQL_VERIFIER__", verifier)
+                .replace("__PLUGIN_INSTALL__", installation)
+                .replace("__DB__", project.database)
+                .replace("__REV__", project.revision);
+            case File.write_text(destination, text) {
+                Ok(_) -> true;
+                Err(error) -> let _printed = eprintln(error.message); false
+            }
+    }.
+
+/** Create source and script directories, then render the project. Stop at the first failed write. */
+generate(root: String, project: Template): Bool ->
+    let src = root + "/src/" + project.namespace_name;
+    when {
+        Ok(_) <- Directory.create_all(src);
+        Ok(_) <- Directory.create_all(root + "/ui");
+        Ok(_) <- Directory.create_all(root + "/scripts");
+        Ok(_) <- File.write_text(root + "/.gitignore", "_build/\n.terlan/\n")
+    } else {
+        Err(error) -> let _printed = eprintln(error.message); false
+    };
+    render(project, "terlan.toml", root + "/terlan.toml")
+        and render(project, "web.toml", root + "/web.toml")
+        and render(project, "index.html", root + "/ui/index.html")
+        and render(project, "Workspace.terl", root + "/ui/Workspace.terl")
+        and render(project, "Plugins.terl", src + "/Plugins.terl")
+        and render(project, "Http.terl", src + "/Http.terl")
+        and render(project, "Mounted.terl", src + "/Mounted.terl")
+        and render(project, "Database.terl", src + "/Database.terl")
+        and render(project, "FeatureTest.terls", root + "/scripts/FeatureTest.terls")
+        and (project.database != "postgres" or render(project, "Main.terl", src + "/Main.terl"))
+        and render(project, if { project.database == "postgres" -> "NativeConsole.terls"; _ -> "LegacyConsole.terls" }, root + "/scripts/Console.terls")
+        and (project.database != "postgres"
+            or render(project, "Migrate.terls", root + "/scripts/Migrate.terls")).
+
+/** Read the CLI's validated arguments and convert package hyphens to namespace underscores. */
+run(): Bool ->
+    when {
+        Some(framework) <- Arguments.get(0);
+        Some(root) <- Arguments.get(1);
+        Some(name) <- Arguments.get(2);
+        Some(database) <- Arguments.get(3);
+        Some(revision) <- Arguments.get(4)
+    } else { _ -> false };
+    generate(root, Template(framework = framework, name = name, namespace_name = name.replace("-", "_"),
+        database = database, revision = revision)).
+
+assert(run());
+Unit.

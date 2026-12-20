@@ -1,0 +1,12 @@
+module middleware.Greetings.
+
+/** A narrow application service; it has no HTTP or environment dependency. */
+pub trait GreetingSource[Source] {
+    (source: Source) greet(name: String): String.
+}.
+
+pub struct PrefixGreeting { prefix: String }.
+
+pub impl GreetingSource for PrefixGreeting {
+    (source: PrefixGreeting) greet(name: String): String -> source.prefix + ", " + name.
+}.

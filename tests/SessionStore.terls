@@ -1,0 +1,96 @@
+#!/usr/bin/env -S terlc run
+/** A single-session test double in a disposable generated project. */
+import std.collections.{List, Map}.
+import std.core.{Option, Unit}.
+import turlo.foundation.Extensions.{Drivers, Extension, Package}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.http.{Request, Response}.
+import std.io.File.
+import std.io.Console.println.
+import turlo.http.Failures.FailurePolicy.
+import turlo.auth.Browser.
+import turlo.auth.Browser.SessionStore.
+import turlo.testing.TestClient.TestClient.
+
+type DiskFixture.
+
+impl SessionStore[String] for DiskFixture {
+    (store: DiskFixture) resume(request: Request, create: Bool): Option[String] ->
+        case {request.cookie("fixture"), File.read_text("current")} {
+            {Some(id), Ok(live)} -> if { live == id -> Some(id); _ -> None };
+            _ -> if {
+                create -> assert(File.write_text("current", "first") == Ok(Unit)); Some("first");
+                _ -> None
+            }
+        }.
+    (store: DiskFixture) read_value(handle: String, key: String): Option[String] ->
+        case File.read_text(handle + "-" + key) { Ok(value) -> Some(value); Err(_) -> None }.
+    (store: DiskFixture) save_value(handle: String, key: String, value: String): Unit ->
+        assert(File.write_text(handle + "-" + key, value) == Ok(Unit)); Unit.
+    (store: DiskFixture) pull_value(handle: String, key: String): Option[String] ->
+        let value = store.read_value(handle, key);
+        _ <- File.delete(handle + "-" + key);
+        value.
+    (store: DiskFixture) renew(handle: String): String ->
+        assert(File.write_text("current", "second") == Ok(Unit)); "second".
+    (store: DiskFixture) destroy(handle: String, response: Response): Response ->
+        assert(File.delete("current") == Ok(Unit)); response.with_header("X-Expired", handle).
+    (store: DiskFixture) commit(handle: String, response: Response): Response ->
+        response.with_header("X-Session", handle).
+}.
+
+request(id: String, csrf: String): Request ->
+    Request(method = "POST", path = "/save", headers = [{"cookie", "fixture=" + id}, {"x-xsrf-token", csrf}]).
+
+type Local.
+type SessionPlugin.
+
+impl Extension for SessionPlugin {
+    (plugin: SessionPlugin) contribute(): Package -> Package("sessions").
+}.
+
+stores(plugin: SessionPlugin): List[{Local, DiskFixture}] -> [{Local, DiskFixture}].
+
+check(): Bool ->
+    let env = Map[String, String]();
+    let drivers = Drivers[Local, DiskFixture]().add(SessionPlugin, stores);
+    when {
+        Ok(selected) <- drivers.select(Local);
+        Ok(plan) <- selected.bootstrap(env);
+        Ok(app) <- plan.boot(env)
+    } else { _ -> false };
+    let web = Browser.sessions(app.services.value);
+    let client = TestClient(web.router().post("/save", (_request: Request) -> Response.text("ok")));
+    when {
+        403 <- client.send(request("first", "")).status_code();
+        false <- File.exists("current");
+        ["first"] <- web.challenge(Request()).header_values("X-Session");
+        Ok(csrf) <- File.read_text("first-turlo.csrf");
+        Ok(verified) <- web.verify(request("first", csrf));
+        ["second"] <- verified.login_bound("member", "stamp").header_values("X-Session");
+        Ok(next) <- File.read_text("second-turlo.csrf");
+        true <- csrf != next;
+        403 <- client.send(request("first", csrf)).status_code();
+        403 <- client.send(request("second", csrf)).status_code();
+        200 <- client.send(request("second", next)).status_code();
+        Some({"member", "stamp"}) <- web.bound_identity(request("second", next));
+        Ok(current) <- web.verify(request("second", next))
+    } else { _ -> false };
+    let plugin = FailurePolicy[Int]().without_input("card");
+    let policy = plugin.then(FailurePolicy[Int]().without_input("password"));
+    _ <- current.flash_input(policy, [{"title", "public"}, {"card.number", "private"}, {"card[cvc]", "private"}, {"password", "private"}]);
+    _ <- current.flash("notice", "saved");
+    assert(client.send(request("second", next)).status_code() == 200);
+    web.take_flash(request("second", next), "title") == Some("public")
+        and web.take_flash(request("second", next), "card.number") == None
+        and web.take_flash(request("second", next), "card[cvc]") == None
+        and web.take_flash(request("second", next), "password") == None
+        and web.take_flash(request("second", next), "notice") == Some("saved")
+        and web.take_flash(request("second", next), "notice") == None
+        and current.logout().header_values("X-Expired") == ["second"]
+        and client.send(request("second", next)).status_code() == 403
+        and app.shutdown() == Ok(Unit).
+
+assert(check());
+println("Alternate file-backed session fixture, CSRF router, renewal, flash and logout passed").

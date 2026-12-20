@@ -1,0 +1,82 @@
+/** Collect field-level rule violations without losing their order or changing the input. */
+module turlo.validation.Validation.
+
+import std.collections.List.
+import std.core.String.
+import std.core.{Result, String}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import turlo.http.OpenApi.
+
+/** Rules operate on decoded values and return stable, application-owned codes. */
+pub trait ValueRule[Rule, Value] {
+    /** Return an empty list on success or one stable error code per failed check, in reporting
+     * order.
+     */
+    (rule: Rule) violations(value: Value): List[String].
+}.
+
+/** One violation. The field identifies the input and the code identifies the rule failure. */
+pub struct FieldError { field: String, code: String, message: String }.
+/** Add display text without changing the stable code or exposing rejected values. */
+pub constructor FieldError {
+    /** Omit message from the response by default. */
+    (field: String, code: String, message: String = ""): FieldError ->
+        FieldError { field: field, code: code, message: message }
+}.
+
+/** An immutable collection, preserving field and rule declaration order. */
+pub struct Validation { errors: List[FieldError] }.
+/** Start with an empty report or carry forward errors from an earlier validation step. */
+pub constructor Validation {
+    /** Preserve the supplied errors, including multiple errors for the same field. */
+    (errors: List[FieldError] = []): Validation -> Validation {errors: errors}
+}.
+
+/** Apply the rule to an already decoded value and return a new report with every violation
+ * appended. The original report remains usable.
+ */
+pub (validation: Validation) check[Rule, Value](
+    field: String, value: Value, rule: ValueRule[Rule, Value],
+): Validation ->
+    let codes = rule.violations(value);
+    let errors = [FieldError(field = field, code = code) | code <- codes];
+    Validation(errors = validation.errors.concat(errors)).
+
+/** Return the supplied value on success. On failure return this report with all accumulated
+ * errors.
+ */
+pub (validation: Validation) finish[Value](value: Value): Result[Value, Validation] ->
+    if { validation.errors.is_empty() -> Ok(value); _ -> Err(validation) }.
+
+/** Preserve the field and code pair when no display message was supplied. */
+entry(error: FieldError): Json ->
+    let pair = Json.encode({field: error.field, code: error.code});
+    if { error.message == "" -> pair; _ -> pair.put("message", error.message) }.
+
+/** Encode the invalid_fields response with ordered errors and optional display messages. */
+pub (validation: Validation) error_body(): Json ->
+    let errors = [entry(error) | error <- validation.errors];
+    Json.encode({error: "invalid_fields", errors: errors}).
+
+/** Describes the shared error envelope without constraining application rule codes. */
+pub error_schema(): Json ->
+    let field_error = OpenApi.object_schema(
+        Json.encode({field: OpenApi.typed("string"), code: OpenApi.typed("string"), message: OpenApi.typed("string")}),
+        ["field", "code"],
+    );
+    OpenApi.object_schema(Json.encode({
+        error: OpenApi.typed("string").put("const", "invalid_fields"),
+        errors: OpenApi.typed("array").put("items", field_error),
+    }), ["error", "errors"]).
+
+/** A string rule that rejects empty input and strings containing only whitespace. */
+pub type Nonblank.
+/** Apply the nonblank rule to decoded strings. */
+pub impl ValueRule[String] for Nonblank {
+    /** Return the code blank if trimming leaves an empty string. The original string is
+     * unchanged.
+     */
+    (rule: Nonblank) violations(value: String): List[String] ->
+        if { value.trim().is_empty() -> ["blank"]; _ -> [] }.
+}.

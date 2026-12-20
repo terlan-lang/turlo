@@ -1,0 +1,70 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.core.String.
+import std.data.Json.
+import std.http.Request.
+import std.io.Console.println.
+import std.service.Context.
+import std.service.Context.{RequestContext, Source}.
+import middleware.Http.
+import middleware.Http.Application.
+import middleware.Configuration.
+import middleware.Greetings.GreetingSource.
+import turlo.testing.TestClient.TestClient.
+
+verify(condition: Bool, label: String): Bool ->
+    if { condition -> true; _ -> println(label); false }.
+
+true_field(value: Json, name: String): Bool ->
+    case value.get(name) { Ok(field) -> field.as_bool() == Ok(true); Err(_) -> false }.
+
+struct FixedGreeting { message: String }.
+impl GreetingSource for FixedGreeting {
+    (source: FixedGreeting) greet(name: String): String -> source.message.
+}.
+
+let client = TestClient(Http.router());
+let public = client.send(Request(path = "/public"));
+assert(verify(public.status_code() == 200, "public status"));
+assert(verify(public.body_text() == Some(Json.encode({accepted: true}).to_string()), "public body"));
+assert(verify(public.header_values("x-filter-order") == ["outer"], "public response filter"));
+assert(verify(client.send(Request(path = "/guarded")).status_code() == 401, "first request filter"));
+assert(verify(client.send(Request(path = "/guarded", headers = [{"x-first", "first"}])).status_code() == 403, "second request filter"));
+let accepted = client.send(Request(path = "/guarded", headers = [{"x-first", "first"}, {"x-second", "second"}]));
+assert(verify(accepted.status_code() == 200, "accepted status"));
+assert(verify(accepted.header_values("x-filter-order") == ["inner", "outer"], "group response order"));
+let item = client.send(Request(path = "/verbs/items/Ada%20Lovelace", params = [{"item", "wrong"}]));
+assert(verify(item.body_text() == Some(Json.encode({method: "GET", item: "Ada Lovelace"}).to_string()), "decoded route capture"));
+let head = client.send(Request(method = "HEAD", path = "/verbs/items/Ada"));
+assert(verify(head.status_code() == 200, "HEAD status"));
+assert(verify(head.body_text() == Some(""), "HEAD body"));
+assert(verify(head.header_values("x-method") == ["HEAD"], "HEAD request method"));
+assert(verify(client.send(Request(path = "/missing")).status_code() == 404, "unmatched status"));
+assert(verify(client.send(Request(method = "HEAD", path = "/missing")).body_text() == Some(""), "unmatched HEAD body"));
+let invalid = client.send(Request(method = "POST", path = "/verbs/submissions", body = "{\"title\":\"system\",\"text\":\" \"}"));
+assert(verify(invalid.status_code() == 422, "validation status"));
+assert(verify(invalid.body_text() == Some(Json.encode({error: "invalid_fields", errors: [
+    {field: "title", code: "reserved"}, {field: "text", code: "blank"}
+]}).to_string()), "validation body"));
+let identity = RequestContext(request_id = "client-fixture", connection_id = "fixture",
+    route_id = "/verbs/context", handler_id = "fixture", release_id = "test", actor_id = None,
+    source = Source(module_name = "fixture", function_name = "handler", file = "fixture.terl", line = 1), trace = None);
+let context = client.send(Request(path = "/verbs/context").with_context(identity));
+assert(verify(context.status_code() == 200, "context status"));
+assert(verify(context.header_values("x-request-id") == ["client-fixture"], "context identity"));
+assert(verify(case context.body_text() {
+    Some(body) -> case Json.parse(body) {
+        Ok(value) -> true_field(value, "ambient_matches") and true_field(value, "ambient_preserved");
+        Err(_) -> false
+    };
+    None -> false
+}, "ambient context preservation"));
+assert(verify(Context.current() == None, "caller context restoration"));
+let application = Application(settings = Configuration.defaults());
+let first = TestClient(application.router(FixedGreeting(message = "first fake")));
+let second = TestClient(application.router(FixedGreeting(message = "second fake")));
+assert(verify(first.send(Request(path = "/greet/Ada")).body_text() == Some(Json.encode({application: "middleware", message: "first fake"}).to_string()), "first fake"));
+assert(verify(second.send(Request(path = "/greet/Ada")).body_text() == Some(Json.encode({application: "middleware", message: "second fake"}).to_string()), "second fake"));
+assert(verify(first.send(Request(path = "/greet/Grace")).body_text() == Some(Json.encode({application: "middleware", message: "first fake"}).to_string()), "retained first fake"));
+println("In-process application routing, trait filters, validation, HEAD, and context passed").

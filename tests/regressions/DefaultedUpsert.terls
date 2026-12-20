@@ -1,0 +1,17 @@
+#!/usr/bin/env -S terlc run
+/** Keep a generic default and a scoped trait call in one native function. No database is needed. */
+import std.core.{Error, Result}.
+import std.db.Postgres.Connection.
+import turlo.orm.ReadModels.{Relation, Upsert, ScopedUpdates}.
+
+struct Stock { quantity: Int }.
+remove(connection: Connection): Result[Int, Error] ->
+    let products = Relation[Stock]("products");
+    let quantity = products.integer("quantity");
+    let increment = Upsert(products, [products.text("code").set("a")], [quantity.set(1)], [quantity.increment_by(2)]);
+    let guarded = increment.when_matched(quantity.equal_to(8));
+    let unordered = products.scoped(quantity.equal_to(4));
+    unordered.delete_batch_in(connection, 1).
+
+accept(worker: (Connection) -> Result[Int, Error]): Bool -> true.
+assert(accept(remove)).

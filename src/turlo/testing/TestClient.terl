@@ -1,0 +1,26 @@
+/** In-process application requests from Terlan test scripts. */
+module turlo.testing.TestClient.
+
+import std.core.Option.{Some, None}.
+import std.http.{Request, Response, Router, Testing}.
+
+/** A test client bound to a specific router for direct application dispatch without network
+ * I/O.
+ */
+pub struct TestClient { #router: Router }.
+
+/** Capture an independently configured router for each test client. */
+pub constructor TestClient {
+    /** Keep the supplied router and its injected dependencies for subsequent requests. */
+    (router: Router): TestClient -> TestClient { #router: router }
+}.
+
+/** Run request filters, routing, handlers and response filters in process. Unmatched
+ * requests return 404 with an empty body for HEAD. Supply query text and headers on the
+ * request.
+ */
+pub (client: TestClient) send(request: Request): Response ->
+    case Testing.dispatch(client.#router, request) {
+        Some(response) -> response;
+        None -> Response.text(if { request.method() == "HEAD" -> ""; _ -> "Not Found" }, 404)
+    }.

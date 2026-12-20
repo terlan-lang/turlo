@@ -1,0 +1,86 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Environment, Process}.
+import std.vm.Process.{exit_reason, fail}.
+import postgres.Driver.connect.
+import tasks.Approvals.{Approval, Approvals}.
+import turlo.workflows.Workflows.{Signal, Wake, WorkflowCompleted}.
+
+/** This database has no transaction or connection in common with the journal.
+ * Record every delivery, then deduplicate the durable effect by logical step.
+ */
+attempt(store: Approvals, external: Pool, crash: Bool): Bool ->
+    when {
+        Ok(history) <- store.history(45);
+        Ok(document) <- Json.parse(history);
+        Ok(2) <- document.length();
+        Ok(last) <- document.at(1);
+        Ok(label) <- last.get("state");
+        Ok("sleeping") <- label.as_string();
+        Ok(_) <- external.execute("WITH sent AS (INSERT INTO deliveries (step) VALUES ($1) RETURNING step) "
+            + "INSERT INTO receipts (step) SELECT step FROM sent ON CONFLICT (step) DO NOTHING",
+            [Json.encode("approval:45:2:notify")])
+    } else { _ -> false };
+    if {
+        crash -> let _printed = eprintln("Stopping after independent commit");
+            let _failed = fail(exit_reason(73));
+            false;
+        _ -> when { Ok(done) <- store.send(45, Wake); WorkflowCompleted <- done.state }
+            else { _ -> false };
+            true
+    }.
+
+counts(external: Pool, attempts: Int): Bool ->
+    when {
+        Ok(Some(row)) <- external.query_one("SELECT (SELECT count(*) FROM deliveries) AS deliveries, "
+            + "(SELECT count(*) FROM receipts) AS receipts", []);
+        Ok(sent) <- row.int("deliveries");
+        Ok(1) <- row.int("receipts")
+    } else { _ -> false };
+    sent == attempts.
+
+verify(store: Approvals, external: Pool): Bool ->
+    when {
+        Some(compiler) <- Environment.get("TERLC");
+        Ok(_) <- external.batch_execute("CREATE TABLE deliveries(step text NOT NULL); CREATE TABLE receipts(step text PRIMARY KEY)");
+        Ok(started) <- store.start(45);
+        Ok(_) <- started.advance(Signal(1, 1, "approve"), 0, Approval, store);
+        Ok(stopped) <- Process.command(compiler).with_arguments(["run", "scripts/VerifyCrash.terls", "--", "crash"])
+            .with_timeout_ms(240_000).run();
+        true <- stopped.status != 0 and stopped.stderr.contains("Stopping after independent commit");
+        true <- counts(external, 1);
+        Ok(Some(before)) <- store.pool.query_one("SELECT max(revision) AS revision FROM approval_journal WHERE run_id=45", []);
+        Ok(2) <- before.int("revision");
+        Ok(resumed) <- Process.command(compiler).with_arguments(["run", "scripts/VerifyCrash.terls", "--", "resume"])
+            .with_timeout_ms(240_000).run();
+        0 <- resumed.status;
+        true <- counts(external, 2);
+        Ok(Some(finished)) <- store.pool.query_one("SELECT count(*) AS completed FROM approval_journal "
+            + "WHERE run_id=45 AND state='completed' AND revision=3", []);
+        Ok(1) <- finished.int("completed")
+    } else { _ -> false };
+    let _printed = println("Worker crash and replay produced two deliveries, one independent receipt and one completion");
+    true.
+
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Some(other) <- Environment.get("TURLO_EFFECTS_URL");
+        Ok(pool) <- connect(url);
+        Ok(external) <- connect(other)
+    } else { _ -> false };
+    let store = Approvals(pool = pool);
+    case Arguments.get(0) {
+        Some("crash") -> attempt(store, external, true);
+        Some("resume") -> attempt(store, external, false);
+        None -> verify(store, external);
+        _ -> false
+    }.
+
+assert(run());
+Unit.

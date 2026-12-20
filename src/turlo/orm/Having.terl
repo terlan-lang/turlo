@@ -1,0 +1,97 @@
+/** Typed comparisons for aggregate and grouped column expressions. */
+module turlo.orm.Having.
+
+import std.core.Option.
+import std.core.Option.{None, Some}.
+
+/** The condition references a column absent from the grouping projection. */
+pub type InvalidGroupKey.
+
+/** Connect a model's calculated integer fields to its grouped query types.
+ * The generated implementation keeps both metrics and predicates model-specific. */
+pub trait CalculatedMeasures[Field, Total, Mean, Condition] {
+    /** Select or order by the exact total of non-null inputs. */
+    (field: Field) total(): Total.
+    /** Select or order by the mean of non-null inputs. */
+    (field: Field) mean(): Mean.
+    /** Compare the exact sum with an integer threshold. */
+    (field: Field) sum(): Measure[Condition, Int].
+    /** Compare the mean with a floating-point threshold. */
+    (field: Field) average(): Measure[Condition, Float].
+}.
+
+/** Keep the source value type in grouped extrema and their thresholds. */
+pub trait CalculatedExtrema[Field, Value, Metric, Condition] {
+    /** Select or order by the smallest non-null input. */
+    (field: Field) lowest(): Metric.
+    /** Select or order by the largest non-null input. */
+    (field: Field) highest(): Metric.
+    /** Compare the minimum with a threshold of the same type. */
+    (field: Field) minimum(): Measure[Condition, Value].
+    /** Compare the maximum with a threshold of the same type. */
+    (field: Field) maximum(): Measure[Condition, Value].
+}.
+
+/** Count non-null calculated values within a model's groups. */
+pub trait CalculatedCounts[Field, Metric, Condition] {
+    /** Select or order by the number of non-null results. */
+    (field: Field) non_null_count(): Metric.
+    /** Select or order by the number of distinct non-null results. */
+    (field: Field) distinct_count(): Metric.
+    /** Compare the number of non-null results with an integer threshold. */
+    (field: Field) count(): Measure[Condition, Int].
+    /** Compare the number of distinct non-null results with an integer threshold. */
+    (field: Field) count_distinct(): Measure[Condition, Int].
+}.
+
+/** A model supplies the condition constructor. V fixes the comparison operand type. */
+pub struct Measure[Condition, V] {
+    #build: (String, Option[V]) -> Condition,
+}.
+
+/** Bind a model's closed condition type to the supported comparison operators. */
+pub constructor Measure[Condition, V] {
+    /** Supply a renderer fixed to a generated column or aggregate. */
+    (build: (String, Option[V]) -> Condition): Measure[Condition, V] ->
+        Measure { #build: build }
+}.
+
+/** Keep groups where the expression is equal to the bound value. */
+pub (measure: Measure[Condition, V]) equal_to(value: V): Condition ->
+    let build = measure.#build;
+    build(" =", Some(value)).
+
+/** Keep groups where the expression is unequal to the bound value. */
+pub (measure: Measure[Condition, V]) not_equal_to(value: V): Condition ->
+    let build = measure.#build;
+    build(" <>", Some(value)).
+
+/** Keep groups where the expression is below the bound value. */
+pub (measure: Measure[Condition, V]) less_than(value: V): Condition ->
+    let build = measure.#build;
+    build(" <", Some(value)).
+
+/** Keep groups where the expression is at most the bound value. */
+pub (measure: Measure[Condition, V]) at_most(value: V): Condition ->
+    let build = measure.#build;
+    build(" <=", Some(value)).
+
+/** Keep groups where the expression is above the bound value. */
+pub (measure: Measure[Condition, V]) greater_than(value: V): Condition ->
+    let build = measure.#build;
+    build(" >", Some(value)).
+
+/** Keep groups where the expression is at least the bound value. */
+pub (measure: Measure[Condition, V]) at_least(value: V): Condition ->
+    let build = measure.#build;
+    build(" >=", Some(value)).
+
+/** Keep groups where the expression IS NULL. */
+pub (measure: Measure[Condition, V]) is_null(): Condition ->
+    let build = measure.#build;
+    build(" IS NULL", None).
+
+/** Keep groups where the expression IS NOT NULL. */
+pub (measure: Measure[Condition, V]) is_not_null(): Condition ->
+    let build = measure.#build;
+    build(" IS NOT NULL", None).

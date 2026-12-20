@@ -1,0 +1,47 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Process}.
+import std.time.Clock.
+import std.service.Context.Deadline.
+
+check(base: String, path: String, extra: List[String], status: String, body: String): Bool ->
+    let start = Clock.monotonic_time_ns();
+    when { Ok(output) <- Process.command("curl").with_arguments([
+        "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "4",
+        "--write-out", "\n%{http_code}", base + path
+    ].concat(extra)).with_timeout_ms(5000).run() }
+    else { Err(error) -> let _printed = eprintln(error.message); false };
+    let elapsed = Clock.monotonic_time_ns() - start;
+    if {
+        output.status == 0 and output.stdout.ends_with("\n" + status)
+            and output.stdout.contains(body) and elapsed >= 0 and elapsed < 1_500_000_000 -> true;
+        _ -> let _printed = eprintln(output.stdout + "\n" + output.stderr); false
+    }.
+
+assert(Deadline(monotonic_ns = 0).expired());
+assert(Deadline(monotonic_ns = 0).remaining_ns() == 0);
+let future = Deadline(monotonic_ns = Clock.monotonic_time_ns() + 1_000_000_000);
+assert(future.remaining_ns() > 0 and future.remaining_ns() <= 1_000_000_000);
+
+assert(case Arguments.get(0) {
+    Some(base) ->
+        check(base, "/calculate/fast", [], "200", "{\"answer\":42}")
+            and check(base, "/calculate/sampled", ["--header", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"], "200", "{\"answer\":42}")
+            and check(base, "/calculate/unsampled", ["--header", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"], "200", "{\"answer\":42}")
+            and check(base, "/calculate/short", [], "504", "{\"error\":\"expired\"}")
+            and check(base, "/calculate/slow", [], "504", "Request execution deadline exceeded")
+            and check(base, "/calculate/fast", [], "200", "{\"answer\":42}")
+            and check(base, "/verbs/slow", [], "504", "Request execution deadline exceeded")
+            and check(base, "/verbs/compute", [], "504", "Request execution deadline exceeded")
+            and check(base, "/public", [], "200", "{\"accepted\":true}")
+            and check(base, "/public", ["--request", "GET", "--header", "Content-Length: 3", "--data-binary", "a"],
+                "408", "Request body deadline exceeded")
+            and check(base, "/verbs/slow", [], "504", "Request execution deadline exceeded")
+            and check(base, "/public", [], "200", "{\"accepted\":true}");
+    None -> false
+});
+println("Configured request deadline interrupts bodies, suspended handlers and native computation; later requests recover").

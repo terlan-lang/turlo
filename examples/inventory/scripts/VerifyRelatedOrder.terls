@@ -1,0 +1,127 @@
+#!/usr/bin/env -S terlc run
+/** Check independent inner and outer ordering, stable ties and retained SQL NULLs. */
+import inventory.{Delivery, Product, Profile, Warehouse}.
+import inventory.Profile.NewProfile.
+import inventory.Delivery.NewDelivery.
+import inventory.Product.NewProduct.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.data.Json.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.Timestamps.
+
+/** The highest quantity determines which code to select. A tie picks the smaller code. */
+products(pool: Pool): Bool ->
+    let stores = Warehouse.bind(pool, "gamma").query();
+    let depot = Warehouse.field_depot();
+    let warehouse = Product.field_warehouse();
+    let code = Product.field_code();
+    let quantity = Product.field_quantity();
+    let picked = code.first_per(warehouse, quantity, descending = true);
+    let sorted = stores.order_by_related(depot, picked);
+    when {
+        Ok(page) <- Pagination().page();
+        Ok(first) <- sorted.keyset(1);
+        [main] <- first.data;
+        Some(_) <- first.next;
+        true <- main.key.depot == "main";
+        Ok(last) <- sorted.keyset(1, first.next);
+        [west] <- last.data;
+        true <- west.key.depot == "west";
+        Ok(back) <- sorted.keyset_before(1, last.previous);
+        [again] <- back.data;
+        true <- again.key == main.key;
+        Ok(reversed) <- stores.order_by_related(depot, picked, descending = true).simple(page);
+        [high, low] <- reversed.data;
+        true <- high.key == west.key and low.key == main.key;
+        Ok(lowest) <- stores.order_by_related(depot, code.first_per(warehouse, quantity)).fetch(page);
+        [early, late] <- lowest.body().data;
+        true <- early.key == west.key and late.key == main.key;
+        Err(_) <- stores.order_by_related(depot, code.first_per(warehouse, quantity)).keyset(1, first.next)
+    } else { _ -> false };
+    true.
+
+/** Selecting the latest timestamp must not select the largest id.
+ * Self-correlation, microsecond precision, timestamp ties and NULL keys share one scope.
+ */
+latest(pool: Pool): Bool ->
+    let deliveries = Delivery.bind(pool, "related-dates");
+    let received = Delivery.field_received_at();
+    let newest = Delivery.field_id().first_per(received, Delivery.field_sent_at(), descending = true);
+    let sorted = deliveries.query().order_by_related(received, newest);
+    when {
+        Some(early) <- Timestamps.parse("2025-01-01T10:00:00Z");
+        Some(late) <- Timestamps.parse("2025-01-01T10:00:00.000001Z");
+        Some(a) <- Timestamps.parse("2025-01-02T10:00:00Z");
+        Some(b) <- Timestamps.parse("2025-01-03T10:00:00Z");
+        Ok(one) <- deliveries.create(NewDelivery(late).with_received_at(Some(a)));
+        Ok(two) <- deliveries.create(NewDelivery(late).with_received_at(Some(b)));
+        Ok(three) <- deliveries.create(NewDelivery(early).with_received_at(Some(a)));
+        Ok(four) <- deliveries.create(NewDelivery(late).with_received_at(Some(a)));
+        Ok(five) <- deliveries.create(NewDelivery(early));
+        Ok(before) <- sorted.keyset(3);
+        [x,y,z] <- before.data;
+        true <- x.key == one.key and y.key == three.key and z.key == four.key;
+        Some(_) <- before.next;
+        Ok(tail) <- sorted.keyset(2, before.next);
+        [p,q] <- tail.data;
+        true <- p.key == two.key and q.key == five.key;
+        None <- tail.next
+    } else { _ -> false };
+    true.
+
+/** A missing match, a selected NULL, and a filtered-out row must stay distinct. */
+scoped(pool: Pool): Bool ->
+    let stores = Warehouse.bind(pool, "related-scope");
+    let items = Product.bind(pool, "related-scope");
+    let quantity = Product.field_quantity();
+    let pick = Product.field_description().first_per(Product.field_warehouse(), quantity,
+        descending = true, matching = [quantity.less_than(10)]);
+    let sorted = stores.query().filter(Warehouse.contains_label("shop")).order_by_related(Warehouse.field_depot(), pick);
+    when {
+        Ok(_) <- stores.create(NewWarehouse("a", "shop one"));
+        Ok(_) <- stores.create(NewWarehouse("b", "shop two"));
+        Ok(_) <- stores.create(NewWarehouse("c", "shop three"));
+        Ok(_) <- stores.create(NewWarehouse("d", "excluded"));
+        Ok(_) <- Warehouse.bind(pool, "related-other").create(NewWarehouse("a", "shop four"));
+        Ok(_) <- Product.bind(pool, "related-other").create(NewProduct("x", "a").with_description(Some("apple")));
+        Ok(_) <- items.create(NewProduct("u", "b").with_quantity(9).with_description(None));
+        Ok(_) <- items.create(NewProduct("v", "b").with_quantity(1).with_description(Some("apple")));
+        Ok(_) <- items.create(NewProduct("w", "a").with_quantity(10).with_description(Some("apple")));
+        Ok(_) <- items.create(NewProduct("z", "c").with_quantity(3).with_description(Some("zebra")));
+        Ok(result) <- sorted.keyset(3);
+        [valid, missing, empty] <- result.data;
+        None <- result.next
+    } else { _ -> false };
+    valid.key.depot == "c" and missing.key.depot == "a" and empty.key.depot == "b".
+
+/** JSON null is a value and must survive the boundary before SQL NULL. */
+documents(pool: Pool): Bool ->
+    let profiles = Profile.bind(pool, "related-json");
+    let slug = Profile.field_slug();
+    let picked = Profile.field_notes().first_per(slug, Profile.field_revision());
+    let sorted = profiles.query().order_by_related(slug, picked);
+    when {
+        Ok(_) <- profiles.create(NewProfile("a", Json.object()).with_notes(None));
+        Ok(_) <- profiles.create(NewProfile("b", Json.object()).with_notes(Some(Json.null())));
+        Ok(_) <- profiles.create(NewProfile("c", Json.object()).with_notes(Some(Json.int(4))));
+        Ok(first) <- sorted.keyset(1);
+        [json_null] <- first.data;
+        Some(_) <- first.next;
+        Ok(rest) <- sorted.keyset(2, first.next);
+        [number, sql_null] <- rest.data
+    } else { _ -> false };
+    json_null.key.slug == "b" and number.key.slug == "c" and sql_null.key.slug == "a".
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    products(pool) and latest(pool) and scoped(pool) and documents(pool).
+
+assert(run());
+println("Typed related ordering, independent directions, timestamp ties, self-correlation and keysets passed").

@@ -1,0 +1,163 @@
+#!/usr/bin/env -S terlc run
+/** Verify the lifetime and delivery order of PostgreSQL server cursors. */
+import inventory.{Product, Warehouse}.
+import inventory.Warehouse.NewWarehouse.
+import inventory.Product.{ProductRecord, ProductDescending, IncompatibleProductStream}.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Result, Unit, String}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, execute, query_one}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{Session, transaction, TransactionSession, PooledSession}.
+import turlo.database.PostgresStreams.{StreamConsumer, InvalidFetchSize, stream}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+type Refused.
+type InvalidStream.
+
+/** Check real model decoding over more rows than the worker's handle limit. */
+struct CheckStock { project: String, path: String, stop: Int }.
+
+/** Interleave every fetch with the first and last item of its batch. */
+impl QueryListener for CheckStock {
+    (check: CheckStock) executed(event: ExecutedQuery): Unit ->
+        let tag = if {
+            event.sql.starts_with("DECLARE ") and event.parameter_count == 1 -> "D";
+            event.sql.starts_with("FETCH FORWARD 1 FROM ") -> "F";
+            event.sql.starts_with("CLOSE ") -> "C";
+            _ -> "?"
+        };
+        assert(File.append_text(check.path, tag) == Ok(Unit));
+        Unit.
+}.
+
+impl StreamConsumer[ProductRecord] for CheckStock {
+    (check: CheckStock) visit(item: ProductRecord): Result[Bool, Error] ->
+        let value = item.value;
+        if {
+            value.quantity rem 64 == 1 or value.quantity rem 64 == 0 ->
+                assert(File.append_text(check.path, item.key.code) == Ok(Unit));
+            _ -> Unit
+        };
+        when { true <- item.key.project == check.project and item.key.code == value.quantity.to_string()
+            and value.description == Some("streamed") and value.backup == None }
+        else { _ -> Err(Error(InvalidStream, "Unexpected streamed record")) };
+        Ok(value.quantity != check.stop).
+}.
+
+/** Verify all 256 complete batches and the final one-row batch in lexical key order. */
+timeline(parts: List[String], start: Int): Bool ->
+    case parts {
+        [last] -> start == 1016385 and last == "1016385C";
+        [pair | rest] -> pair == start.to_string() + (start + 63).to_string() and timeline(rest, start + 64);
+        _ -> false
+    }.
+
+large(pool: Pool, path: String): Bool ->
+    let project = "stream-volume";
+    let check = CheckStock(project = project, path = path, stop = 0);
+    let stop = CheckStock(project = project, path = path + "-stop", stop = 1000065);
+    when {
+        Ok(_) <- Warehouse.bind(pool, project).create(NewWarehouse("main", "Volume"));
+        Ok(16385) <- execute(pool, "INSERT INTO products (project, code, warehouse, product_description, quantity)"
+            + " SELECT $1, n::text, 'main', 'streamed', n FROM generate_series(1000001, 1016385) AS n", [Json.string(project)]);
+        Ok(16385) <- Product.stream_in(PooledSession(pool).listen(check), project, check, size = 64);
+        Ok(log) <- File.read_text(path);
+        ["D" | batches] <- log.split("F");
+        Ok(65) <- Product.stream_in(PooledSession(pool).listen(stop), project, stop, size = 64);
+        Ok("DF10000011000064F1000065C") <- File.read_text(stop.path)
+    } else { _ -> false };
+    timeline(batches, 1000001).
+
+/** Record statement types and deliveries in a single timeline. */
+struct Audit { path: String, more: Bool, fail: Bool }.
+
+impl QueryListener for Audit {
+    (audit: Audit) executed(event: ExecutedQuery): Unit ->
+        let tag = if {
+            event.sql.starts_with("DECLARE ") and event.sql.contains(" NO SCROLL CURSOR FOR SELECT ")
+                and not event.sql.contains("gamma") and event.parameter_count == 2 -> "D";
+            event.sql.starts_with("FETCH FORWARD 1 FROM ") -> "F";
+            event.sql.starts_with("CLOSE ") -> "C";
+            _ -> "?"
+        };
+        let output = File.append_text(audit.path, tag);
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+impl StreamConsumer[ProductRecord] for Audit {
+    (audit: Audit) visit(item: ProductRecord): Result[Bool, Error] ->
+        let output = File.append_text(audit.path, item.key.code);
+        assert(output == Ok(Unit));
+        if { audit.fail -> Err(Error(Refused, "visitor refused")); _ -> Ok(audit.more) }.
+}.
+
+/** Verify fetches across many server batches, including the exact final boundary. */
+positive(row: Json): Result[Bool, Error] ->
+    when { Ok(value) <- row.get("number"); Ok(number) <- value.as_int() } else { _ -> Err(Error(InvalidStream, "Missing number")) };
+    Ok(number > 0).
+
+/** Ensure an early stop or visitor error closes the cursor before a subsequent read. */
+closed(connection: Connection): Bool ->
+    when {
+        Ok(Some(row)) <- query_one(connection, "SELECT count(*) AS remaining FROM pg_cursors WHERE name LIKE 'turlo_stream_%'", []);
+        Ok(0) <- row.int("remaining")
+    } else { _ -> false };
+    true.
+
+borrowed(connection: Connection, pool: Pool, path: String): Result[Unit, Error] ->
+    let stop = Audit(path = path, more = false, fail = false);
+    let fail = Audit(path = path, more = true, fail = true);
+    let storage = TransactionSession(connection).listen(stop);
+    let selected = Product.bind(connection, "gamma").observing(storage.events).query()
+        .filter(Product.by_quantity(5)).order_by_warehouse();
+    when {
+        Err(wrong) <- Product.bind(pool, "gamma").query().stream(connection, stop);
+        true <- wrong.code == IncompatibleProductStream;
+        Ok(1) <- selected.stream(connection, stop, size = 2);
+        true <- closed(connection);
+        Err(reason) <- Product.stream_in(storage, "gamma", fail, size = 2, predicates = [Product.by_quantity(5)]);
+        true <- reason.code == Refused;
+        true <- closed(connection);
+        Ok(1024) <- stream(connection, QueryEvents(), "SELECT generate_series(1, $1::int) AS number",
+            [Json.int(1024)], "entry.number", 32, positive);
+        true <- closed(connection);
+        Ok("DFbCDFaC") <- File.read_text(path)
+    } else { _ -> Err(Error(InvalidStream, "Unexpected borrowed stream result")) };
+    Ok(Unit).
+
+owned(pool: Pool, path: String): Bool ->
+    let all = Audit(path = path, more = true, fail = false);
+    let refuse = Audit(path = path, more = true, fail = true);
+    let storage = PooledSession(pool).listen(all);
+    when {
+        Err(bad) <- Product.stream_in(Session(url = None), "gamma", all, size = 0);
+        true <- bad.code == InvalidFetchSize;
+        Ok(3) <- Product.stream_in(storage, "gamma", all, size = 2, predicates = [Product.by_quantity(5)], order = ProductDescending);
+        Ok("DFcbFaC") <- File.read_text(path);
+        Err(reason) <- Product.stream_in(storage, "gamma", refuse, size = 2, predicates = [Product.by_quantity(5)]);
+        true <- reason.code == Refused;
+        Ok(0) <- Product.stream_in(storage, "gamma", all, size = 2, predicates = [Product.by_project("beta")]);
+        Ok("DFcbFaCDFaCDFC") <- File.read_text(path)
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-stream")
+    } else { _ -> false };
+    let passed = owned(pool, root + "/owned") and large(pool, root + "/volume");
+    let result = transaction[Unit](pool, (connection) -> borrowed(connection, pool, root + "/borrowed"));
+    let removed = Directory.remove_all(root);
+    passed and result == Ok(Unit) and removed == Ok(Unit).
+
+assert(run());
+println("PostgreSQL streaming, bounded fetches, scoped order, early stop, failure and cursor cleanup passed").

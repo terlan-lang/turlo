@@ -1,0 +1,111 @@
+#!/usr/bin/env -S terlc run
+/** Verify local listener suppression across write pipelines and transaction branches. */
+import inventory.Warehouse.
+import inventory.Warehouse.{WarehouseCreation, WarehouseUpdate, WarehouseChange, WarehouseRecord, NewWarehouse}.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Connection, Pool}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{Session, PooledSession, Creating, Created, Updating, Updated, Deleted}.
+import turlo.orm.Deletion.{Deletion, Deleting}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryListener}.
+import turlo.orm.Records.{Loaded, RevisionConflict, MissingRecord}.
+
+type Refused.
+type Protected.
+struct Policy { path: String }.
+
+impl QueryListener for Policy {
+    (policy: Policy) executed(_event: ExecutedQuery): Unit ->
+        assert(File.append_text(policy.path, "Q") == Ok(Unit));
+        Unit.
+}.
+
+impl Creating[String, NewWarehouse] for Policy {
+    (_policy: Policy) creating(_connection: Connection, _scope: String, draft: NewWarehouse): Result[NewWarehouse, Error] ->
+        Ok(draft.with_label("Prepared")).
+}.
+
+impl Created[WarehouseRecord] for Policy {
+    (_policy: Policy) created(_connection: Connection, _saved: WarehouseRecord): Result[Unit, Error] ->
+        Err(Error(Refused, "Created listener ran")).
+}.
+
+impl Updating[WarehouseRecord, WarehouseChange] for Policy {
+    (_policy: Policy) updating(_connection: Connection, _previous: WarehouseRecord, change: WarehouseChange): Result[WarehouseChange, Error] ->
+        Ok(change.set_label("Edited")).
+}.
+
+impl Updated[WarehouseRecord] for Policy {
+    (_policy: Policy) updated(_connection: Connection, _previous: WarehouseRecord, _saved: WarehouseRecord): Result[Unit, Error] ->
+        Err(Error(Refused, "Updated listener ran")).
+}.
+
+impl Deleting[WarehouseRecord] for Policy {
+    (_policy: Policy) deleting(_connection: Connection, record: WarehouseRecord): Result[Unit, Error] ->
+        if { record.key.depot == "keep" -> Err(Error(Protected, "Guard ran")); _ -> Ok(Unit) }.
+}.
+
+impl Deleted[WarehouseRecord] for Policy {
+    (_policy: Policy) deleted(_connection: Connection, _saved: WarehouseRecord): Result[Unit, Error] ->
+        Err(Error(Refused, "Deleted listener ran")).
+}.
+
+/** A dependent write remains part of the transaction even between two muted listeners. */
+dependent(session: Session, saved: WarehouseRecord): Result[Unit, Error] ->
+    case Warehouse.create_in(session, "listener-child", NewWarehouse(saved.key.depot, saved.value.label)) {
+        Err(reason) -> Err(reason);
+        Ok(_) -> Ok(Unit)
+    }.
+
+verify(pool: Pool, policy: Policy): Bool ->
+    let storage = PooledSession(pool).listen(policy);
+    let scope = "listener-control";
+    let records = Warehouse.bind(pool, scope);
+    let children = Warehouse.bind(pool, "listener-child");
+    let creation = WarehouseCreation().prepare(policy).listen(policy).after_creating(dependent).listen(policy);
+    let quiet = creation.without_listeners();
+    let update = WarehouseUpdate().prepare(policy).listen(policy);
+    let deletion = Deletion[WarehouseRecord]().guard(policy).listen(policy);
+    let muted = deletion.without_listeners();
+    let draft = NewWarehouse("first", "Input");
+    when {
+        Ok(first) <- quiet.create_in(storage, scope, draft);
+        true <- first.value.label == "Prepared" and File.exists(policy.path);
+        Ok(Some(child)) <- children.find("first");
+        true <- child.value.label == "Prepared";
+        Err(Error {code: Refused, message: _}) <- creation.create_in(storage, scope, NewWarehouse("original", "Reject"));
+        Err(Error {code: Refused, message: _}) <- quiet.listen(policy).create_in(storage, scope, NewWarehouse("after", "Reject"));
+        Ok(None) <- children.find("after");
+        Ok(None) <- records.find("original");
+        Ok(created) <- quiet.find_or_create(storage, scope, NewWarehouse("keep", "Keep"));
+        true <- created.created and created.record.value.label == "Prepared";
+        Ok(Some(_)) <- children.find("keep");
+        Err(Error {code: Refused, message: _}) <- update.update_in(storage, first, WarehouseChange().set_label("Attempt"));
+        Ok(changed) <- quiet.update_prepared(storage, scope, draft, update.without_listeners());
+        true <- not changed.created and changed.record.value.label == "Edited";
+        Err(RevisionConflict) <- update.without_listeners().update_in(storage, first, WarehouseChange().set_label("Old"));
+        Err(Error {code: Protected, message: _}) <- Warehouse.destroy_with(storage, scope, ["first", "keep"], muted);
+        Err(Error {code: Refused, message: _}) <- Warehouse.delete_guarded(storage, first.key, changed.record.revision, deletion);
+        Ok(_) <- Warehouse.delete_guarded(storage, first.key, changed.record.revision, muted);
+        Err(MissingRecord) <- Warehouse.delete_guarded(storage, first.key, changed.record.revision, muted);
+        Ok(1) <- records.query().count()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-listener-control")
+    } else { _ -> false };
+    let passed = verify(pool, Policy(path = root + "/queries"));
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Local suppression, preparation, dependent writes, guards, SQL tracing and typed failures passed").

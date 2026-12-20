@@ -1,0 +1,34 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.{println, eprintln}.
+import std.system.Process.
+
+check(arguments: List[String], succeeds: Bool, expected: String): Bool ->
+    case Process.command("../../bin/turlo")
+        .with_arguments(["seed" | arguments])
+        .with_working_directory("examples/tasks")
+        .without_environment(["TERLAN_DATABASE_URL"])
+        .with_timeout_ms(180_000).run() {
+        Err(error) -> let _printed = eprintln(error.message); false;
+        Ok(result) ->
+            let valid = if {
+                succeeds -> result.status == 0 and result.stdout.trim() == expected;
+                _ -> result.status != 0 and result.stderr.contains(expected)
+            };
+            if { valid -> true; _ -> let _printed = eprintln("Unexpected seed result: " + result.stdout + result.stderr); false }
+    }.
+
+assert(check(["seed'project", "0", "5"], true, "seeded 0 task(s)\ntrue"));
+assert(check([], false, "Usage: turlo seed PROJECT COUNT [START]"));
+assert(check(["alpha", "-1"], false, "COUNT must be between 0 and 1000"));
+assert(check(["alpha", "1001"], false, "COUNT must be between 0 and 1000"));
+assert(check(["alpha", "2", "9223372036854775807"], false, "Seed sequence exceeds the integer range"));
+assert(check(["alpha", "1", "0"], false, "START must be positive"));
+assert(check(["alpha", "1"], false, "Task seeding failed; check the database configuration and migrations"));
+assert(check(["alpha", "0", "1", "extra"], false, "Usage: turlo seed PROJECT COUNT [START]"));
+assert(case Process.command("bin/turlo").with_arguments(["seed"]).with_timeout_ms(10_000).run() {
+    Ok(result) -> result.status == 1 and result.stderr.contains("scripts/Seed.terls");
+    Err(_) -> false
+});
+println("Seed CLI dispatch, argument validation, empty batches, missing scripts, and missing storage passed").

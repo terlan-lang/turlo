@@ -1,0 +1,7 @@
+#!/usr/bin/env -S terlc run
+/** Register offline discovery and run the application command registry. */
+import __APP__.Http.
+import turlo.console.Discovery.
+
+Discovery.run(Http.bootstrap(), Http.routes, Http.document,
+    ["TURLO_APP_NAME", "TURLO_PROJECT", "TURLO_TOKEN_SHA256", "TERLAN_DATABASE_URL"]).

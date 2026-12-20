@@ -1,0 +1,26 @@
+/** Application-defined storage labels for private inventory notes. */
+module inventory.Classification.
+
+import std.core.{Result, Error}.
+import std.core.Result.{Ok, Err}.
+
+/** Available to staff. */
+pub type Internal = Atom["inventory.internal"].
+/** Requires additional authorization. */
+pub type Restricted.
+/** The application's allowed classifications. */
+pub type ClassificationValue = Internal | Restricted.
+/** The database contained an unknown classification. */
+pub type UnknownClassification.
+
+/** Persist the stable storage code independently of the application label. */
+pub encode(value: ClassificationValue): String ->
+    case value { Internal -> "I"; Restricted -> "R" }.
+
+/** Reject unknown storage codes without exposing their contents. */
+pub decode(source: String): Result[ClassificationValue, Error] ->
+    case source {
+        "I" -> Ok(Internal);
+        "R" -> Ok(Restricted);
+        _ -> Err(Error(UnknownClassification, "Unknown classification"))
+    }.

@@ -1,0 +1,116 @@
+#!/usr/bin/env -S terlc run
+/** Generate, apply and inspect a catalog upgrade in a disposable PostgreSQL fixture. */
+import std.collections.List.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.io.{Directory, File}.
+import std.io.Console.{eprintln, println}.
+import std.system.{Arguments, Environment, Process}.
+import turlo.database.Schema.
+import turlo.database.Schema.{Table, AlterTable}.
+
+/** Commands run from the consuming app, which provides the pinned database adapter. */
+expect(program: String, args: List[String], status: Int, message: String): Bool ->
+    let command = Process.command(program).with_arguments(args)
+        .with_working_directory("examples/inventory").with_timeout_ms(420_000);
+    case command.run() {
+        Err(error) -> let _printed = eprintln(error.message); false;
+        Ok(output) -> if {
+            output.status == status and (output.stdout + output.stderr).contains(message) -> true;
+            _ -> let _printed = eprintln(output.stdout + output.stderr); false
+        }
+    }.
+
+migrate(args: List[String], expected: String): Bool ->
+    expect("../../bin/turlo", ["migrate" | args], 0, expected).
+
+sql(db: String, database: String, statement: String, status: Int, expected: String): Bool ->
+    expect("docker", ["exec", db, "psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres",
+        "-d", database, "-Atc", statement], status, expected).
+
+/** PostgreSQL must roll back the first reset if a referenced table blocks the second.
+ * A successful migration resets the entire import buffer and runs only once. */
+clear_imports(db: String, directory: String): Bool ->
+    when {
+        true <- sql(db, "tasks", "INSERT INTO import_rows(project) VALUES ('a'), ('b')", 0, "INSERT 0 2");
+        Ok(blocked) <- Schema.render([Table("import_rows", AlterTable).truncate(), Table("categories", AlterTable).truncate()]);
+        true <- sql(db, "tasks", "BEGIN;\n" + blocked + "COMMIT;", 1, "foreign key constraint");
+        true <- sql(db, "tasks", "SELECT count(*), max(id) FROM import_rows", 0, "2|2");
+        true <- sql(db, "tasks", "INSERT INTO import_rows(project) VALUES ('c') RETURNING 'before=' || id", 0, "before=3");
+        true <- migrate(["generate", "clear_imports", "db/schema/ClearImports.terls", directory], "created migration");
+        true <- migrate(["apply", directory], "applied 1 migration");
+        true <- sql(db, "tasks", "SELECT 'remaining=' || count(*) FROM import_rows", 0, "remaining=0");
+        true <- sql(db, "tasks", "INSERT INTO import_rows(project) VALUES ('new') RETURNING 'after=' || id", 0, "after=1");
+        true <- migrate(["apply", directory], "applied 0 migration");
+        true <- sql(db, "tasks", "SELECT project, id FROM import_rows", 0, "new|1");
+        true <- sql(db, "tasks", "SELECT code, description FROM items", 0, "i|Bolt")
+    } else { _ -> false };
+    true.
+
+/** Generate a catalog, preserve existing rows through an upgrade and replay the history. */
+catalog(db: String, url: String, root: String): Bool ->
+    let directory = root + "/catalog history";
+    let create = ["generate", "create_catalog", "db/schema/CreateCatalog.terls", directory];
+    let snapshot = root + "/catalog.json";
+    when {
+        true <- migrate(create, "created migration");
+        Ok([original]) <- File.read_text_directory(directory);
+        true <- expect("../../bin/turlo", ["migrate" | create], 1, "already exists");
+        Ok([preserved]) <- File.read_text_directory(directory);
+        true <- preserved.contents == original.contents;
+        true <- migrate(["apply", directory], "applied 1 migration");
+        true <- sql(db, "tasks", "INSERT INTO categories(project,code,label) VALUES ('a','c','Hardware'); INSERT INTO items(project,code,category,title) VALUES ('a','i','c','Bolt')", 0, "INSERT 0 1");
+        true <- migrate(["generate", "upgrade_catalog", "db/schema/UpgradeCatalog.terls", directory], "created migration");
+        true <- migrate(["apply", directory], "applied 1 migration");
+        true <- sql(db, "tasks", "SELECT description,quantity,active,revision,settings IS NULL,created_at IS NOT NULL FROM items", 0, "Bolt|0|t|1|t|t");
+        true <- sql(db, "tasks", "SELECT count(*) FROM pg_indexes WHERE indexname IN ('active_items','items_by_category')", 0, "2");
+        true <- sql(db, "tasks", "INSERT INTO items(project,code,category,description) VALUES ('b','i','c','Foreign')", 1, "foreign key constraint");
+        true <- migrate(["snapshot", directory, "--output", snapshot], "wrote schema snapshot");
+        Ok(contents) <- File.read_text(snapshot);
+        true <- contents.contains("active_items") and contents.contains("description");
+        true <- migrate(["inspect", "items", "--snapshot", snapshot], "items_by_category");
+        true <- clear_imports(db, directory);
+        true <- expect("docker", ["exec", db, "createdb", "-U", "postgres", "clean"], 0, "");
+        true <- migrate(["apply", directory, "--database-url", url.replace("/tasks", "/clean")], "applied 3 migration");
+        true <- sql(db, "clean", "SELECT count(description) FROM items WHERE active AND quantity >= 0 AND created_at IS NOT NULL", 0, "0")
+    } else { _ -> false };
+    true.
+
+/** A baseline carries only the first migration and its schema. The regular
+ * planner must still apply the second file after the restore. */
+baseline(db: String, url: String, root: String): Bool ->
+    let directory = root + "/history";
+    let dump = root + "/baseline.sql";
+    let first = directory + "/20261213000000_items.sql";
+    let second = directory + "/20261213000001_add_quantity.sql";
+    when {
+        Ok(_) <- Directory.create_all(directory);
+        Ok(_) <- File.write_text(first, "-- +terlan Up\nCREATE TABLE items (name text NOT NULL);\n");
+        true <- migrate(["apply", directory], "applied 1 migration");
+        true <- sql(db, "tasks", "INSERT INTO items VALUES ('private_sample_row')", 0, "INSERT 0 1");
+        true <- migrate(["squash", directory, "--output", dump], "wrote schema baseline");
+        Ok(contents) <- File.read_text(dump);
+        false <- contents.contains("private_sample_row");
+        true <- expect("../../bin/turlo", ["migrate", "apply", directory, "--baseline", dump], 1, "empty public schema");
+        Ok(_) <- File.write_text(second, "-- +terlan Up\nALTER TABLE items ADD quantity bigint NOT NULL DEFAULT 0;\n");
+        true <- expect("../../bin/turlo", ["migrate", "squash", directory, "--output", root + "/pending.sql"], 1, "pending migrations");
+        true <- expect("docker", ["exec", db, "createdb", "-U", "postgres", "clean"], 0, "");
+        true <- migrate(["apply", directory, "--baseline", dump, "--database-url", url.replace("/tasks", "/clean")], "applied 1 migration");
+        true <- sql(db, "clean", "SELECT count(quantity) FROM items", 0, "0");
+        true <- sql(db, "clean", "SELECT count(*) FROM terlan_schema_migrations", 0, "2")
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(db) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        true <- url.ends_with("/tasks");
+        Ok(root) <- Directory.create_temporary("turlo-schema")
+    } else { _ -> false };
+    let passed = if { Arguments.get(0) == Some("--baseline") -> baseline(db, url, root); _ -> catalog(db, url, root) };
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Schema migration checks passed").

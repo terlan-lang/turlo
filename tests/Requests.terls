@@ -1,0 +1,90 @@
+#!/usr/bin/env -S terlc run
+import turlo.http.Requests.{FilePart, JsonBody}.
+import turlo.validation.JsonRules.{IntegerRule, TextRule}.
+import std.collections.List.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.http.{Request, Response, Router}.
+import std.io.Console.println.
+import turlo.http.{Requests, OpenApi}.
+import turlo.validation.JsonRules.
+import turlo.http.Parameters.{IntegerParameter, TextParameter}.
+import turlo.routing.Routes.{RouteSet, Post}.
+import turlo.testing.TestClient.TestClient.
+import turlo.http.Multipart.Upload.
+
+type Keys = {path: Int, query: Int}.
+type Order = {keys: Keys, items: List[String]}.
+keys(a: Int, b: Int): Keys -> {path: a, query: b}.
+order(ids: Keys, items: List[String]): Order -> {keys: ids, items: items}.
+save(input: Order): Response -> Response().json({id: input.keys.path, page: input.keys.query, items: input.items}).
+attachment(label: String, file: Upload): String -> label + file.filename.
+
+document(paths: Json): Bool ->
+    when {
+        Ok(path) <- paths.get("/orders/{id}");
+        Ok(operation) <- path.get("post");
+        Ok(parameters) <- operation.get("parameters");
+        Ok(body) <- operation.get("requestBody");
+        Ok(content) <- body.get("content");
+        Ok(media) <- content.get("application/json");
+        Ok(schema) <- media.get("schema");
+        Ok(responses) <- operation.get("responses");
+        Ok(_) <- responses.get("200");
+        Ok(_) <- responses.get("400");
+        Ok(_) <- responses.get("415");
+        Ok(_) <- responses.get("422");
+        Err(_) <- responses.get("413")
+    } else { _ -> false };
+    parameters.to_string().contains("\"in\":\"path\"") and parameters.to_string().contains("\"in\":\"query\"")
+        and schema.to_string().contains("\"items\"").
+
+let positive = IntegerParameter(minimum = 1);
+let ids = Requests.path("id", positive).message("minimum", "Invalid order")
+    .combine(Requests.query("id", positive), keys);
+let lines = TextRule().message("blank", "Empty item").list().required("items");
+let contract = ids.combine(JsonBody(lines), order);
+let route = contract.route(Post, "/orders/:id", Json.encode({responses: {"200": {description: "Saved"}}}), save);
+let routes = RouteSet().add(route);
+assert(document(OpenApi.paths(Json.object(), routes)));
+let client = TestClient(routes.mount(Router()));
+let headers = [{"Content-Type", "Application/JSON; charset=UTF-8"}];
+let valid = client.send(Request(method = "POST", path = "/orders/3", query_string = "id=5", headers = headers,
+    body = "{\"items\":[\"a\"],\"id\":9}"));
+assert(valid.body_text() == Some(Json.encode({id: 3, page: 5, items: ["a"]}).to_string()));
+let invalid = client.send(Request(method = "POST", path = "/orders/0", query_string = "id=x", headers = headers,
+    body = "{\"items\":[\"a\",\" \",\"\"]}"));
+assert(invalid.status_code() == 422);
+assert(invalid.body_text() == Some(Json.encode({error: "invalid_fields", errors: [
+    Json.encode({field: "path.id", code: "minimum", message: "Invalid order"}),
+    Json.encode({field: "query.id", code: "integer"}),
+    Json.encode({field: "items.1", code: "blank", message: "Empty item"}),
+    Json.encode({field: "items.2", code: "blank", message: "Empty item"})
+]}).to_string()));
+assert(client.send(Request(method = "POST", path = "/orders/3", headers = headers, body = "{")).status_code() == 400);
+assert(client.send(Request(method = "POST", path = "/orders/3", body = "{}")).status_code() == 415);
+let form = Requests.form("id", positive).combine(Requests.form("count", positive), keys);
+assert(case form.read(Request(headers = [{"content-type", "application/x-www-form-urlencoded"}],
+    query_string = "id=6", body = "id=5&id=%37&count=9")) { Ok(value) -> value == keys(7, 9); _ -> false });
+assert(case form.read(Request(headers = [{"content-type", "application/x-www-form-urlencoded"}],
+    query_string = "id=6", body = "count=0")) {
+    Err(error) -> error.body_text() == Some(Json.encode({error: "invalid_fields", errors: [
+        {field: "form.id", code: "required"}, {field: "form.count", code: "minimum"}
+    ]}).to_string());
+    _ -> false
+});
+let form_doc = form.describe(Json.object()).to_string();
+assert(form_doc.contains("application/x-www-form-urlencoded") and form_doc.contains("count") and form_doc.contains("minimum"));
+assert(case Requests.optional_query("q", TextParameter).read(Request()) { Ok(None) -> true; _ -> false });
+assert(case Requests.optional_query("q", TextParameter).read(Request(query_string = "q=")) {
+    Err(error) -> error.status_code() == 422; _ -> false
+});
+let incompatible = Requests.form("id", positive).combine(JsonBody(IntegerRule()), keys);
+assert(case incompatible.read(Request()) { Err(error) -> error.status_code() == 500; _ -> false });
+assert(incompatible.describe(Json.object()).to_string().contains("500"));
+let files = Requests.part("label", TextParameter).combine(FilePart("attachment"), attachment);
+let file_doc = files.describe(Json.object()).to_string();
+assert(file_doc.contains("multipart/form-data") and file_doc.contains("binary") and file_doc.contains("413")
+    and file_doc.contains("503") and file_doc.contains("label"));
+println("Typed request sources, indexed errors, router dispatch and combined OpenAPI passed").

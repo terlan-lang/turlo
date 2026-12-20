@@ -1,0 +1,110 @@
+#!/usr/bin/env -S terlc run
+/** Exercise the typed dispatcher, rollback, independent checkpoints and bounded catch-up. */
+import orders.{Database, Live}.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.io.Console.println.
+import std.system.{Arguments, Environment}.
+import turlo.events.Events.Dispatcher.
+import turlo.events.Broadcast.Topic.
+import turlo.queue.Queue.
+import turlo.runtime.Work.
+import turlo.events.PostgresBroadcast.{ExpectedFrame, Feed, Relay, OversizedPublication, RelayUnavailable, SocketSink}.
+
+type Rejected.
+struct Shipped { code: String, secret: String }.
+
+publish(source: Feed, connection: Connection, code: String, rollback: Bool): Result[Unit, Error] ->
+    let queue = source.events[Shipped](connection, (event: Shipped) -> Json.encode({code: event.code}));
+    let events = Dispatcher[Shipped]().queued(queue);
+    when { Ok(_) <- events.dispatch(Shipped(code = code, secret = "internal")) } else { Err(reason) -> Err(reason) };
+    if { rollback -> Err(Error(Rejected, "rollback")); _ -> Ok(Unit) }.
+
+setup(source: Feed, pool: Pool): Bool ->
+    let large = "1234567890123456789012345678901234567890123456789012345678901234";
+    let block = large + large + large + large;
+    when { Ok(budget) <- Work.within_ms(30000) } else { _ -> false };
+    when {
+        Err(Error {code: Rejected, message: _}) <- transaction[Unit](pool, (connection) -> publish(source, connection, "hidden", true));
+        Err(Error {code: OversizedPublication, message: _}) <- transaction[Unit](pool, (connection) -> publish(source, connection, block + block, false));
+        Ok(None) <- source.next_after(pool, 0);
+        Ok(Some(empty)) <- source.next_after(pool, 9223372036854775807);
+        true <- empty.reset and empty.revision == 0;
+        Ok(0) <- source.head(pool);
+        Ok(_) <- transaction[Unit](pool, (connection) -> publish(source, connection, "one", false));
+        Ok(1) <- source.head(pool);
+        Ok(Some(first)) <- source.next_after(pool, 0);
+        1 <- first.revision;
+        false <- first.reset;
+        Err(Error {code: RelayUnavailable, message: _}) <- source.relay(pool, "fake", ExpectedFrame(frame = "wrong"), budget);
+        Ok(true) <- source.relay(pool, "fake", ExpectedFrame(frame = first.frame), budget);
+        Ok(false) <- source.relay(pool, "fake", ExpectedFrame(frame = first.frame), budget)
+    } else { _ -> false };
+    true.
+
+/** Concurrent writers share a counter. Aborting the first prune restores both retained frames. */
+verify_window(source: Feed, other: Feed, pool: Pool): Bool ->
+    when {
+        Ok(2) <- source.head(pool);
+        Err(Error {code: Rejected, message: _}) <- transaction[Unit](pool, (connection) -> publish(source, connection, "hidden", true));
+        Ok(2) <- source.head(pool);
+        Ok(Some(first)) <- source.next_after(pool, 0);
+        Ok(Some(second)) <- source.next_after(pool, 1);
+        true <- first.revision == 1 and second.revision == 2 and not first.reset and not second.reset;
+        true <- (first.frame.contains("east") and second.frame.contains("west"))
+            or (first.frame.contains("west") and second.frame.contains("east"));
+        Ok(_) <- transaction[Unit](pool, (connection) -> publish(source, connection, "third", false));
+        Ok(Some(gap)) <- source.next_after(pool, 0);
+        true <- gap.reset and gap.revision == 3;
+        Ok(Some(kept)) <- source.next_after(pool, 1);
+        true <- kept.frame == second.frame;
+        Ok(Some(last)) <- source.next_after(pool, 2);
+        true <- last.revision == 3 and last.frame.contains("third");
+        Ok(None) <- source.next_after(pool, 3);
+        Ok(Some(future)) <- source.next_after(pool, 9223372036854775807);
+        true <- future.reset and future.revision == 3;
+        Ok(Some(original)) <- other.next_after(pool, 0);
+        true <- original.revision == 1 and original.frame.contains("one")
+    } else { _ -> false };
+    true.
+
+check(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- Database.connect_default(url);
+        Ok(source) <- Feed(Live.topic(), 2);
+        Ok(parallel) <- Feed(Topic(name = "orders' concurrent", capacity = 5, pending = 2, max_bytes = 512), 2)
+    } else { _ -> false };
+    case Arguments.get(0) {
+        Some("setup") -> setup(source, pool);
+        Some("writer") ->
+            when { Some(code) <- Arguments.get(1);
+                Ok(_) <- transaction[Unit](pool, (connection) -> publish(parallel, connection, code, false)) }
+            else { _ -> false };
+            true;
+        Some("window") -> verify_window(parallel, source, pool);
+        Some("commit") ->
+            when { Some(code) <- Arguments.get(1);
+                Ok(_) <- transaction[Unit](pool, (connection) -> publish(source, connection, code, false)) }
+            else { _ -> false };
+            true;
+        Some("relay") ->
+            when {
+                Some(target) <- Arguments.get(1);
+                Some(instance) <- Arguments.get(2);
+                Some(token) <- Environment.get("TURLO_RELAY_TOKEN");
+                Ok(worker) <- Queue.worker(2, 50);
+                Ok(budget) <- Work.within_ms(12000);
+                Ok(stats) <- worker.work(Relay(source = source, pool = pool, instance = instance, sink = SocketSink(url = target, token = token)),
+                    budget, 100, (stats) -> stats.processed == 1 or stats.idle > 0)
+            } else { _ -> false };
+            stats.processed == 1;
+        _ -> false
+    }.
+
+assert(check());
+println("Broadcast stage passed").

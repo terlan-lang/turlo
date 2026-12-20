@@ -1,0 +1,285 @@
+/** Render typed action results and describe their HTTP representations in OpenAPI. */
+module turlo.http.Responses.
+
+import std.collections.List.
+import std.core.{Int, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import std.regex.Regex.
+import turlo.http.{Accept, Failures}.
+import turlo.http.Failures.FailurePolicy.
+import turlo.auth.Members.
+import turlo.http.OpenApi.
+import turlo.http.Output.JsonObject.
+import turlo.orm.Pagination.{Pagination, PageResult, CursorResult, SimplePage}.
+import turlo.http.Problems.JsonProblem.
+import turlo.http.Requests.Contract.
+import turlo.routing.Routes.{Method, Route}.
+
+/** A typed success representation. Rendering and documentation share the status and media type. */
+pub struct Reply[T] {
+    #render: (T) -> Response,
+    #status: Int,
+    #description: String,
+    #media: String,
+    #schema: Json,
+    #headers: Json,
+    #plain: Option[(T) -> Response],
+}.
+
+/** Store both renderers with their shared status and public schema. */
+alternative[T](reply: Reply[T], plain: (T) -> Response): Reply[T] ->
+    Reply { #render: reply.#render, #status: reply.#status, #description: reply.#description,
+        #media: reply.#media, #schema: reply.#schema, #headers: reply.#headers,
+        #plain: Some(plain) }.
+
+/** Add a plain-text alternative for managed JSON replies. Select only public data.
+ * Files, streams and redirects retain their original representation.
+ */
+pub (reply: Reply[T]) with_text(select: (T) -> String): Reply[T] ->
+    if {
+        reply.#media != "application/json" -> reply;
+        _ -> alternative[T](reply, (value: T) -> Response.text(select(value), reply.#status))
+    }.
+
+/** Render an encoded projection with the declared success status. */
+render_json(status: Int, body: Json): Response -> Response().with_status(status).json(body).
+
+/** Construct a typed reply from a public projection or a custom representation. */
+pub constructor Reply[T] {
+    /** Use the same projection for the documented object and the rendered body. */
+    (shape: JsonObject[T], description: String = "Item", status: Int = 200): Reply[T] ->
+        Reply { #render: (value: T) -> render_json(status, shape.encode(value)), #status: status, #description: description, #media: "application/json",
+            #schema: shape.schema(), #headers: Json.object(), #plain: None };
+    /** Render the supplied JSON representation with its documented success status. */
+    (status: Int, description: String, schema: Json, encode: (T) -> Json): Reply[T] ->
+        Reply { #render: (value: T) -> render_json(status, encode(value)), #status: status, #description: description, #media: "application/json",
+            #schema: schema, #headers: Json.object(), #plain: None };
+    /** Supply a custom body renderer and its corresponding HTTP and OpenAPI metadata. */
+    (status: Int, description: String, media: String, schema: Json, headers: Json, render: (T) -> Response): Reply[T] ->
+        Reply { #render: render, #status: status, #description: description, #media: media,
+            #schema: schema, #headers: headers, #plain: None }
+}.
+
+/** Project every row in provider order, including empty collections. */
+rows[T](shape: JsonObject[T], items: List[T]): List[Json] ->
+    [shape.encode(item) | item <- items].
+
+/** Describe an array whose elements share the public item projection. */
+array_schema[T](shape: JsonObject[T]): Json ->
+    OpenApi.typed("array").put("items", shape.schema()).
+
+/** Render a bare JSON array. Undeclared row properties stay private. */
+pub type CollectionReply[T] = Reply[List[T]].
+
+/** Describe an array and project every row through the supplied shape. */
+pub constructor CollectionReply[T] {
+    /** Project each item in order. */
+    (shape: JsonObject[T], description: String = "Collection"): CollectionReply[T] ->
+        Reply[List[T]](200, description, array_schema(shape), (items: List[T]) -> Json.encode(rows(shape, items)))
+}.
+
+/** Preserve the validated count and page boundaries while projecting the rows. */
+counted_body[T](shape: JsonObject[T], result: PageResult[T]): Json ->
+    let body = result.body();
+    Json.encode({data: rows(shape, body.data), page: body.page, per_page: body.per_page,
+        total: body.total, last_page: body.last_page, has_more: body.has_more}).
+
+/** Return a checked offset page with total count. Pass the policy used to read the page. */
+pub type CountedReply[T] = Reply[PageResult[T]].
+
+/** Include total rows, page count and the validated page boundaries. */
+pub constructor CountedReply[T] {
+    /** Use the same pagination policy as the query. */
+    (shape: JsonObject[T], policy: Pagination, description: String = "Counted page"): CountedReply[T] ->
+        Reply[PageResult[T]](200, description, Members.page_schema(policy, shape.schema()),
+            (result: PageResult[T]) -> counted_body[T](shape, result))
+}.
+
+/** Document a page size bounded by the endpoint's pagination policy. */
+size_schema(policy: Pagination): Json ->
+    Json.encode({"type": "integer", minimum: 1, maximum: policy.max_size}).
+
+/** Return a lookahead page without computing or publishing a total. */
+pub type SimpleReply[T] = Reply[SimplePage[T]].
+
+/** Use the lookahead result to report whether another page exists. */
+pub constructor SimpleReply[T] {
+    /** Project a lookahead page without a count. */
+    (shape: JsonObject[T], policy: Pagination, description: String = "Simple page"): SimpleReply[T] ->
+        let schema = OpenApi.object_schema(Json.encode({data: array_schema(shape), page: {"type": "integer", minimum: 1},
+            per_page: size_schema(policy), has_more: OpenApi.typed("boolean")}), ["data", "page", "per_page", "has_more"]);
+        Reply[SimplePage[T]](200, description, schema, (result: SimplePage[T]) ->
+            Json.encode({data: rows(shape, result.data), page: result.page, per_page: result.per_page, has_more: result.has_more}))
+}.
+
+/** Encode the end of a cursor sequence as an explicit JSON null. */
+cursor_body[T](shape: JsonObject[T], result: CursorResult[T]): Json ->
+    let next = case result.next_cursor { None -> Json.null(); Some(key) -> Json.int(key) };
+    Json.encode({data: rows(shape, result.data), per_page: result.per_page, next_cursor: next}).
+
+/** Return an integer cursor page. The continuation key is present only when more rows exist. */
+pub type CursorReply[T] = Reply[CursorResult[T]].
+
+/** Document a continuation key that becomes null on the final page. */
+pub constructor CursorReply[T] {
+    /** Include the next cursor or a JSON null. */
+    (shape: JsonObject[T], policy: Pagination, description: String = "Cursor page"): CursorReply[T] ->
+        let schema = OpenApi.object_schema(Json.encode({data: array_schema(shape), per_page: size_schema(policy),
+            next_cursor: {"type": ["integer", "null"], minimum: 1}}), ["data", "per_page", "next_cursor"]);
+        Reply[CursorResult[T]](200, description, schema,
+            (result: CursorResult[T]) -> cursor_body[T](shape, result))
+}.
+
+/** Render one typed result using this representation. */
+pub (reply: Reply[T]) respond(value: T): Response ->
+    let render = reply.#render;
+    render(value).
+
+/** Retrieve the response body schema for operations offering multiple representations. */
+pub (reply: Reply[T]) schema(): Json -> reply.#schema.
+
+/** Add the primary success entry to an existing OpenAPI responses map.
+ * Managed routes add their negotiated alternatives during route export.
+ */
+pub (reply: Reply[T]) document(responses: Json): Json ->
+    document_reply(reply, responses, false).
+
+/** Only advertise alternatives that can be rendered. */
+offers_text[T](reply: Reply[T]): Bool -> case reply.#plain { Some(_) -> true; None -> false }.
+
+/** Advertise the text alternative only on routes that negotiate it. */
+document_reply[T](reply: Reply[T], responses: Json, negotiated: Bool): Json ->
+    let entry = Json.encode({description: reply.#description});
+    let body = if {
+        reply.#media == "" -> entry;
+        _ -> let primary = Json.object().put(reply.#media, {schema: reply.#schema});
+            let content = if {
+                not negotiated or not offers_text(reply) -> primary;
+                _ -> primary.put("text/plain", {schema: OpenApi.typed("string")})
+            };
+            entry.put("content", content)
+    };
+    let complete = case reply.#headers.object_length() { Ok(0) -> body; _ -> body.put("headers", reply.#headers) };
+    responses.put(reply.#status.to_string(), complete).
+
+/** Bind a typed request, action and result to one route. Supply domain failures in the operation.
+ * The request contributes its parameters, body and decoding errors automatically.
+ */
+pub (reply: Reply[T]) route[I](method: Method, path: String, input: Contract[I], operation: Json,
+    action: (I) -> Result[T, JsonProblem]): Route ->
+    let base = OpenApi.copy_operation(operation);
+    let errors = case base.get("responses") { Ok(entries) -> entries; Err(_) -> Json.object() };
+    input.route(method, path, base.put("responses", reply.document(errors)), (value: I) ->
+        case action(value) { Ok(output) -> reply.respond(output); Err(problem) -> problem.respond() }).
+
+/** A validated local path for a redirect. Construct it with local. */
+pub struct Location { #path: String }.
+
+/** The supplied location was external or contained invalid header characters. */
+pub type InvalidLocation.
+
+/** Accept a single leading slash and an encoded URI path, query or fragment.
+ * Reject other origins, whitespace, backslashes and raw control characters.
+ */
+pub local(path: String): Result[Location, InvalidLocation] ->
+    when {
+        false <- path.starts_with("//");
+        Ok(pattern) <- Regex.compile("^/[A-Za-z0-9._~!$&'()*+,/:;=?@#%-]*$");
+        true <- pattern.is_match(path)
+    } else { _ -> Err(InvalidLocation) };
+    Ok(Location { #path: path }).
+
+/** Redirect a successful action to a local resource using HTTP 303 See Other. */
+pub type RedirectReply = Reply[Location].
+
+/** Return HTTP 303 and document the required Location header. */
+pub constructor RedirectReply {
+    /** Require a validated local destination. */
+    (description: String = "See other"): RedirectReply ->
+        let headers = Json.encode({"Location": {required: true, schema: {"type": "string", pattern: "^/"}}});
+        Reply[Location](303, description, "", Json.null(), headers,
+            (target: Location) -> Response.redirect(target.#path, 303))
+}.
+
+/** Send a trusted, application-selected package file as an attachment.
+ * Resolve authorization and existence in the action before returning the path.
+ * The HTTP runtime owns file access. Never pass a client path directly.
+ */
+pub type DownloadReply = Reply[String].
+
+/** Offer a binary attachment with a Content-Disposition header. */
+pub constructor DownloadReply {
+    /** Resolve the trusted file path in the authorized handler. */
+    (description: String = "File download"): DownloadReply ->
+        let headers = Json.encode({"Content-Disposition": {required: true, schema: OpenApi.string_enum(["attachment"])}});
+        Reply[String](200, description, "application/octet-stream", Json.encode({"type": "string", format: "binary"}), headers,
+            (path: String) -> Response.file(path, 200, "application/octet-stream").with_header("Content-Disposition", "attachment"))
+}.
+
+/** Stream ordered UTF-8 chunks through the HTTP runtime with bounded pending writes.
+ * The action supplies a finite list and retains responsibility for bounding its size.
+ */
+pub type StreamReply = Reply[List[String]].
+
+/** Bound pending writes while streaming a finite list of text chunks. */
+pub constructor StreamReply {
+    /** Send bounded UTF-8 chunks in order. */
+    (description: String = "Text stream"): StreamReply ->
+        Reply[List[String]](200, description, "text/plain", OpenApi.typed("string"), Json.object(),
+            (chunks: List[String]) -> Response.stream(chunks, 200, "text/plain; charset=utf-8", 16384, 128))
+}.
+
+/** Register an endpoint during offline router discovery. Pass factories for the request,
+ * response and operation so discovery can record the route without evaluating JSON builders.
+ * A live request never evaluates the operation or runs an action on invalid input.
+ */
+pub endpoint[I, T](method: Method, path: String, input: () -> Contract[I], output: () -> Reply[T],
+    operation: () -> Json, action: (I) -> Result[T, JsonProblem]): Route ->
+    Route(method, path, (request: Request) -> case input().read(request) {
+        Err(response) -> response;
+        Ok(value) -> case action(value) {
+            Err(problem) -> problem.respond();
+            Ok(result) -> output().respond(result)
+        }
+    }, () -> describe[I, T](input(), output(), operation(), false)).
+
+/** Add success and validation metadata without evaluating the action. */
+describe[I, T](input: Contract[I], output: Reply[T], operation: Json, negotiated: Bool): Json ->
+    let base = OpenApi.copy_operation(operation);
+    let errors = case base.get("responses") { Ok(entries) -> entries; Err(_) -> Json.object() };
+    input.describe(base.put("responses", document_reply(output, errors, negotiated))).
+
+/** A redirect has no representation to negotiate. Other replies list their preferred type first. */
+select_media[T](reply: Reply[T], request: Request): Option[String] ->
+    when { true <- reply.#media != "" } else { _ -> Some("") };
+    let offers = if { offers_text(reply) -> [reply.#media, "text/plain"]; _ -> [reply.#media] };
+    Accept.preferred(request, offers).
+
+/** Invoke only the selected renderer and distinguish cache entries by Accept. */
+render_selected[T](reply: Reply[T], value: T, media: String): Response ->
+    let render = case {media, reply.#plain} {
+        {"text/plain", Some(plain)} -> plain;
+        _ -> reply.#render
+    };
+    render(value).with_header("Vary", "Accept").
+
+/** Check representation availability before decoding or running a possibly mutating action. */
+dispatch[I, T, E](request: Request, name: String, input: () -> Contract[I], reply: Reply[T],
+    policy: FailurePolicy[E], action: (I) -> Result[T, E]): Response ->
+    when { Some(media) <- select_media(reply, request) } else { _ -> Failures.unacceptable() };
+    when { Ok(value) <- input().read(request) } else { Err(response) -> policy.rejected(request, name, response) };
+    case action(value) {
+        Ok(result) -> render_selected(reply, result, media);
+        Err(error) -> policy.respond(request, name, error)
+    }.
+
+/** Register a negotiated action with a shared domain failure policy. The operation ID
+ * also identifies server incidents. Input, success and error schemas are derived at export.
+ */
+pub managed[I, T, E](method: Method, path: String, name: String, input: () -> Contract[I],
+    output: () -> Reply[T], policy: FailurePolicy[E], action: (I) -> Result[T, E]): Route ->
+    Route(method, path, (request: Request) -> dispatch[I, T, E](request, name, input, output(), policy, action),
+        () -> policy.document(describe[I, T](input(), output(), Json.encode({operationId: name}), true))).

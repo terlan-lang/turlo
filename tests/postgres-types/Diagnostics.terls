@@ -1,0 +1,40 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.core.String.
+import std.io.File.
+import std.io.Console.{eprintln, println}.
+import std.system.{Environment, Process}.
+
+reject(compiler: String, path: String, source: String, expected: String): Bool ->
+    when {
+        Ok(_) <- File.write_text(path, source);
+        Ok(output) <- Process.command(compiler).with_arguments(["check", "."]).with_timeout_ms(180_000).run()
+    } else { _ -> false };
+    let message = output.stderr + output.stdout;
+    if {
+        output.status == 1 and message.contains(expected) -> true;
+        _ -> let _reported = eprintln("Expected " + expected + ", got " + message); false
+    }.
+
+verify(): Bool ->
+    let report = "src/inventory/Reports.terl";
+    let snapshot = "db/schema.snapshot.json";
+    when {
+        Some(compiler) <- Environment.get("TERLC");
+        Ok(source) <- File.read_text(report);
+        Ok(schema) <- File.read_text(snapshot);
+        true <- schema.contains("providerMetadata");
+        true <- reject(compiler, report, source.replace("available: Option[Int]", "available: Int"), "column `available` decodes as Option[Int]");
+        true <- reject(compiler, report, source.replace("label: String", "label: Option[String]"), "column `label` decodes as Binary");
+        true <- reject(compiler, report, source.replace("code: String", "code: Int"), "column `code` decodes as Binary");
+        true <- reject(compiler, report, source.replace("sku: String", "sku: Int"), "column `sku` decodes as Binary");
+        true <- reject(compiler, report, source.replace("units: Option[Int]", "units: Int"), "column `units` decodes as Option[Int]");
+        true <- reject(compiler, report, source.replace("ready: Option[Int]", "ready: Int"), "column `ready` decodes as Option[Int]");
+        true <- reject(compiler, report, source.replace("quantity: Int", "quantity: Bool"), "has type Bool for column `quantity`");
+        Ok(_) <- File.write_text(report, source)
+    } else { _ -> false };
+    reject(compiler, snapshot, schema.replace("target_name", "changed_target"), "stored schema fingerprint does not match snapshot contents").
+
+assert(verify());
+println("Domain types, cast nullability and snapshot integrity diagnostics passed").

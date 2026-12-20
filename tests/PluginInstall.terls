@@ -1,0 +1,46 @@
+#!/usr/bin/env -S terlc run
+/** Exercise the same generated bootstrap with independent application settings. */
+import orders.Http.
+import orders.Http.Services.
+import orders.Plugins.
+import status_extension.Status.StatusPage.
+import std.collections.{List, Map}.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.http.Request.
+import std.io.Console.println.
+import turlo.foundation.Application.InvalidCommand.
+import turlo.foundation.Extensions.RegistrationError.
+import turlo.testing.TestClient.TestClient.
+
+duplicate(_services: Services, _arguments: List[String]): Result[Int, Error] -> Ok(0).
+
+check(): Bool ->
+    let env = Map[String, String]();
+    let plan = Http.bootstrap();
+    when {
+        ["STATUS_LABEL"] <- Plugins.packages().setting_keys();
+        Err(Error {code: RegistrationError}) <- Plugins.packages().add(StatusPage).resolve(env);
+        Err(Error {code: InvalidCommand}) <- plan.command("status:show", duplicate).boot(env);
+        Err(Error {message: "STATUS_LABEL must fit on one line"}) <- plan.boot(Map({"STATUS_LABEL", "two\nlines"}));
+        Ok(first) <- plan.boot(Map({"STATUS_LABEL", "first"}));
+        Ok(second) <- plan.boot(Map({"STATUS_LABEL", "second"}));
+        Ok(0) <- first.dispatch("status:show");
+        Ok(2) <- second.dispatch("status:show", ["extra"]);
+        Ok(paths) <- Http.openapi().get("paths");
+        Ok(_) <- paths.get("/status");
+        Ok(_) <- paths.get("/health");
+        true <- Http.router().routes() == first.router().routes()
+    } else { _ -> false };
+    let request = Request(path = "/status");
+    let a = TestClient(first.router()).send(request);
+    let b = TestClient(second.router()).send(request);
+    assert(a.header_values("cache-control") == ["no-store"]);
+    assert(a.body_text() == Some("{\"status\":\"first\"}"));
+    assert(b.body_text() == Some("{\"status\":\"second\"}"));
+    assert(TestClient(Http.router()).send(request).body_text() == Some("{\"status\":\"ready\"}"));
+    first.shutdown() == Ok(Unit) and second.shutdown() == Ok(Unit).
+
+assert(check());
+println("Generated plugin settings, isolation, lifecycle, conflicts, commands and HTTP discovery passed").

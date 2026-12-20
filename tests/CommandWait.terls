@@ -1,0 +1,18 @@
+#!/usr/bin/env -S terlc run
+/** Signal readiness only after the VM has started, then wait for cancellation. */
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.io.File.
+import std.system.Environment.
+import std.time.Clock.
+
+wait_for_signal(): Bool ->
+    when {
+        Some(path) <- Environment.get("TURLO_COMMAND_STATUS");
+        Ok(_) <- File.write_text("started", path)
+    } else { _ -> false };
+    let _wait = Clock.sleep_ms(30000);
+    let _late = File.write_text("expired", "command outlived cancellation");
+    false.
+
+assert(wait_for_signal()).

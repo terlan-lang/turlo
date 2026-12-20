@@ -1,0 +1,29 @@
+/** Session-scoped stock for the product card. */
+module live.Products.
+
+import std.core.Int.
+import std.core.Option.Some.
+import std.http.{Request, Response, Session}.
+
+/** Each visitor gets an independent demonstration inventory. */
+pub quantity(session: Session): Int ->
+    when { Some(text) <- session.get("demo.mug"); Some(count) <- Int.from_string(text) }
+    else { _ -> 7 };
+    count.
+
+/** Read inventory in the current session. */
+pub check_stock(request: Request, code: String): Response ->
+    when { true <- code == "mug"; Some(session) <- Session.existing(request) }
+    else { _ -> Response().with_status(403).json({error: "unknown_product"}) };
+    Response().json({quantity: quantity(session)}).
+
+/** Reserve one demonstration mug for this session. */
+pub reserve(request: Request, code: String): Response ->
+    when { true <- code == "mug"; Some(session) <- Session.existing(request) }
+    else { _ -> Response().with_status(403).json({error: "unknown_product"}) };
+    let count = quantity(session);
+    when { true <- count > 0 }
+    else { _ -> Response().with_status(409).json({error: "sold_out"}) };
+    let remaining = count - 1;
+    _ <- session.set("demo.mug", remaining.to_string());
+    Response().json({reserved: true}).

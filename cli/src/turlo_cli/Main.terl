@@ -1,0 +1,170 @@
+/**
+ * Installed developer tools. Deployed applications own their own command registry.
+ */
+module turlo_cli.Main.
+
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.{Int, String, Unit}.
+import std.data.Json.
+import std.io.{Console, Directory, File}.
+import std.io.Directory.NotFound.
+import std.system.{Arguments, Environment, Process}.
+
+/**
+ * Return an explicit process status without printing a script result.
+ */
+pub type ExitStatus = {Atom["exit_status"], code: Int}.
+
+args(index: Int): List[String] ->
+    case Arguments.get(index) {
+        Some(value) -> [value | args(index + 1)];
+        None -> []
+    }.
+
+setting(key: String, fallback: String): String ->
+    case Environment.get(key) {
+        Some(value) -> value;
+        None -> fallback
+    }.
+
+home(): String ->
+    setting("TURLO_HOME", setting("HOME", "") + "/.local/share/turlo").
+
+compiler(): String ->
+    setting("TERLC", "terlc").
+
+migrations(): String ->
+    setting("TERLAN_MIGRATIONS", "terlan-migrations").
+
+fail(message: String): Int ->
+    let _printed = Console.eprintln("turlo: " + message);
+    1.
+
+emit(text: String, write: (String) -> Unit): Unit ->
+    if {
+        text == "" -> Unit;
+        text.ends_with("\n") -> write(text.utf8_slice(0, text.byte_size() - 1));
+        _ -> write(text)
+    }.
+
+/**
+ * Pass an argument vector directly to a developer tool and preserve its status.
+ */
+run(program: String, arguments: List[String]): Int ->
+    let limits = Process.limits();
+    let command =
+        Process.command(program)
+            .with_arguments(arguments)
+            .with_environment(
+                [
+                    Process.environment_entry("TURLO_NATIVE_PROJECT", "1"),
+                    Process.environment_entry("TERLC", compiler()),
+                    Process.environment_entry("TERLAN_MIGRATIONS", migrations()),
+                ],
+            )
+            .with_timeout_ms(limits.maximum_timeout_ms)
+            .with_output_limit_bytes(limits.maximum_output_bytes);
+    case command.run() {
+        Err(_) -> fail("could not run " + program);
+        Ok(result) ->
+            let _stdout = emit(result.stdout, Console.println);
+            let _stderr = emit(result.stderr, Console.eprintln);
+            if {
+                result.status < 0 -> 1;
+                _ -> result.status
+            }
+    }.
+
+tool(name: String, arguments: List[String]): Int ->
+    let path = home() + "/bin/" + name;
+    if {
+        File.exists(path) -> run(path, arguments);
+        _ -> fail("missing installed tools in " + home() + ". Check TURLO_HOME.")
+    }.
+
+/**
+ * Use build metadata so a renamed project cannot select a stale executable.
+ */
+application(arguments: List[String]): Int ->
+    when {
+        Ok(text) <- File.read_text("_build/terlan-package-build.json");
+        Ok(build) <- Json.parse(text);
+        Ok(entry) <- build.get("executable");
+        Ok(value) <- entry.get("path");
+        Ok(path) <- value.as_string();
+        ["bin", name] <- path.split("/");
+        true <- name != "" and name != "." and name != ".." and not name.contains("\\");
+        true <- File.exists("_build/" + path)
+    } else {
+        _ -> fail("build the application first with turlo build")
+    };
+    run("_build/" + path, arguments).
+
+/** Require resource credentials by default when the application declares a resource. */
+configuration(): Int ->
+    case Directory.entries("db/resources") {
+        Err(reason) -> if {
+            reason.code == NotFound -> application(["config:check"]);
+            _ -> fail("could not inspect db/resources")
+        };
+        Ok(paths) -> case [path | path <- paths, path.ends_with(".model")] {
+            [] -> application(["config:check"]);
+            _ -> application(["config:check", "--resources"])
+        }
+    }.
+
+help(): Int ->
+    let _printed =
+        Console.println(
+            "Turlo 0.1.0\n\n  turlo new DIRECTORY [--database postgres]\n  turlo install | upgrade | check | build\n  turlo make resource MODEL TABLE FIELDS\n  turlo model generate | check\n  turlo migrate [ACTION] [OPTIONS]\n  turlo route list [--json] | openapi export\n  turlo config check [--database] [--resources]\n  turlo command [NAME [ARG...]]\n\nRun the compiled application directly to serve HTTP or run long-lived commands.",
+        );
+    0.
+
+dispatch(arguments: List[String]): Int ->
+    case arguments {
+        [] -> help();
+        ["--help"] -> help();
+        ["help"] -> help();
+        ["-h"] -> help();
+        ["--version"] ->
+            let _printed = Console.println("Turlo 0.1.0");
+            0;
+        ["new", directory] ->
+            tool("new-app", [home(), compiler(), directory, "--database", "postgres"]);
+        ["new" | rest] -> tool("new-app", [home(), compiler()].concat(rest));
+        ["install"] -> tool("restore", [home(), compiler()]);
+        ["upgrade"] -> tool("upgrade", [home(), compiler()]);
+        ["check"] -> tool("turlo", arguments);
+        ["build"] -> tool("turlo", arguments);
+        ["make" | ["resource" | rest]] ->
+            tool("resource", [home(), compiler(), "scaffold"].concat(rest));
+        ["model" | rest] -> tool("model", [home(), compiler()].concat(rest));
+        ["migrate" | ["validate" | rest]] -> run(migrations(), ["validate" | rest]);
+        ["migrate" | ["plan" | rest]] -> run(migrations(), ["plan" | rest]);
+        ["migrate" | ["new" | rest]] -> run(migrations(), ["new" | rest]);
+        ["migrate" | ["init" | rest]] -> run(migrations(), ["init" | rest]);
+        ["migrate" | _rest] -> tool("turlo", arguments);
+        ["config", "check"] -> configuration();
+        ["config" | ["check" | rest]] -> application(["config:check" | rest]);
+        ["route" | ["list" | rest]] -> application(["route:list" | rest]);
+        ["openapi", "export"] -> application(["openapi:export"]);
+        ["command"] -> application(["list"]);
+        ["command" | ["serve" | _rest]] ->
+            fail("run the compiled application directly to serve HTTP");
+        ["command" | [name | rest]] ->
+            if {
+                name.starts_with("-") or name == "" -> fail("expected a command name");
+                _ -> application([name | rest])
+            };
+        [name | _rest] ->
+            let _printed = Console.eprintln("turlo: unknown command " + name);
+            2
+    }.
+
+/**
+ * Dispatch developer commands without booting an application for help or version.
+ */
+pub main(): ExitStatus ->
+    ExitStatus(dispatch(args(0))).

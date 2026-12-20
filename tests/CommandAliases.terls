@@ -1,0 +1,21 @@
+#!/usr/bin/env -S terlc run
+/** Verify CLI aliases at the compiler's real command-line boundary. */
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.io.File.
+import std.system.{Arguments, Environment}.
+
+run(): Bool ->
+    when { Some(path) <- Environment.get("TURLO_COMMAND_STATUS") } else { _ -> false };
+    let valid = case Arguments.get(0) {
+        Some("queue:work") -> Arguments.get(1) == Some("--once") and Arguments.count() == 2;
+        Some("schedule:list") -> Arguments.count() == 1;
+        Some("seed") -> Arguments.get(1) == Some("two words") and Arguments.get(2) == Some("") and Arguments.count() == 3;
+        Some("trace:show") -> Arguments.get(1) == Some("a,b") and Arguments.count() == 2;
+        Some("workflow:signal") -> Arguments.get(4) == Some("approved") and Arguments.count() == 5;
+        _ -> false
+    };
+    when { true <- valid; Ok(_) <- File.write_text(path, "17") } else { _ -> false };
+    true.
+
+assert(run()).

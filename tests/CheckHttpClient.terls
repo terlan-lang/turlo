@@ -1,0 +1,94 @@
+#!/usr/bin/env -S terlc run
+/** Exercise configured outbound calls through strict fakes and a loopback Turlo server. */
+import std.core.{Error, Result}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import std.system.Arguments.
+import std.time.Clock.
+import turlo.http.HttpClient.
+import turlo.queue.Queue.
+import turlo.runtime.Work.
+import turlo.http.HttpClient.{Exchange, Reply, Transport, ExpectedRequest, InvalidReply, CallTimeout}.
+import turlo.runtime.Operations.Operation.
+
+type Flaky.
+
+impl Transport for Flaky {
+    (driver: Flaky) exchange(request: Exchange): Result[Reply, Error] ->
+        assert(request.timeout_ms > 0 and request.timeout_ms <= 5000);
+        if {
+            request.number == 1 -> Ok(Reply(status = 503, body = "busy"));
+            _ -> _ <- assert(request.method == "GET");
+                Ok(Reply(status = 200, body = "ready"))
+        }.
+}.
+
+fake(): Bool ->
+    let op = Operation("test");
+    let expected = ExpectedRequest(method = "GET", url = "https://example.test/health", body = "",
+        reply = Reply(status = 200, body = "ready"));
+    when {
+        Ok(budget) <- Work.within_ms(5000);
+        Ok(policy) <- Queue.retry_policy(2, 1);
+        Err(_) <- HttpClient.client("file:///tmp/test", op);
+        Err(_) <- HttpClient.client("https://a@example.test", op);
+        Ok(client) <- HttpClient.client("https://example.test", op.retry(policy));
+        Err(_) <- client.header("X-Test", "ok\nBad: injected");
+        Err(_) <- client.header("Host", "other");
+        Err(_) <- client.get("//other").using(budget, Flaky);
+        Err(_) <- client.get("/bad\rname").using(budget, Flaky);
+        Err(_) <- client.get("/missing").using(budget, expected);
+        Ok(reply) <- client.get("/health").using(budget, expected);
+        true <- reply.successful() and reply.body == "ready";
+        Ok(recovered) <- client.get("/transient").using(budget, Flaky);
+        true <- recovered.successful();
+        Ok(post) <- client.post("/orders", {id: 1}).using(budget, Flaky);
+        true <- post.status == 503;
+        Ok(tiny) <- HttpClient.client("https://example.test", op, 1000, 2);
+        Err(Error {code: InvalidReply, message: _}) <- tiny.get("/health").using(budget, expected);
+        Ok(short) <- Work.within_ms(1)
+    } else { _ -> false };
+    let _wait = Clock.sleep_ms(5);
+    case client.get("/health").using(short, expected) {
+        Err(reason) -> reason.code == CallTimeout;
+        _ -> false
+    }.
+
+live(base: String): Bool ->
+    let op = Operation("local");
+    when {
+        Ok(budget) <- Work.within_ms(10000);
+        Ok(client) <- HttpClient.client(base, op);
+        Ok(denied) <- client.get("/guarded").send(budget);
+        true <- denied.status == 401;
+        Ok(first) <- client.header("X-First", "first");
+        Ok(both) <- first.header("X-Second", "second");
+        Ok(reply) <- both.get("/guarded").send(budget);
+        true <- reply.successful() and reply.body == "{\"accepted\":true}"
+    } else { _ -> false };
+    _ <- println("Configured headers and HTTP statuses passed");
+    let text = "Quoted \"title\"\nwith \\ and å";
+    when {
+        Ok(submission) <- client.post("/verbs/submissions", {title: "Update", text: text}).send(budget);
+        true <- submission.status == 200;
+        Ok(json) <- submission.json();
+        Ok(field) <- json.get("text");
+        Ok(value) <- field.as_string();
+        true <- value == text;
+        Ok(tiny) <- HttpClient.client(base, op, 1000, 2);
+        Err(Error {code: InvalidReply, message: _}) <- tiny.get("/public").send(budget);
+        Ok(short) <- Work.within_ms(100);
+        Err(Error {code: CallTimeout, message: _}) <- client.get("/verbs/slow").send(short);
+        false <- short.active();
+        Ok(ready) <- client.get("/public").send(budget);
+        true <- ready.successful()
+    } else { _ -> false };
+    true.
+
+assert(fake());
+println("Origin and header checks, strict fakes, GET retries, POST single attempts and deadlines passed");
+case Arguments.get(0) {
+    Some(url) -> _ <- assert(live(url)); println("Loopback JSON, response limits, deadline and recovery passed");
+    None -> Unit
+}.

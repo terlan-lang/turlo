@@ -1,0 +1,100 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.Int.
+import std.crypto.Hash.
+import std.data.Json.
+import std.db.Postgres.query_one.
+import std.http.Request.
+import std.io.Console.{println, eprintln}.
+import std.system.Environment.
+import tasks.Store.
+import postgres.Driver.connect.
+import tasks.Activity.TaskActivity.
+import tasks.{Configuration, Http}.
+import tasks.TaskRow.
+import tasks.TaskRow.TaskRowChange.
+import turlo.orm.Records.{Loaded, MissingRecord, RevisionConflict, related_many}.
+import turlo.testing.TestClient.TestClient.
+
+http(url: String, id: Int): Bool ->
+    let settings = Configuration.parse(Some(Hash.sha256("record-token")), Some("revision'project"), Some(url));
+    let client = TestClient(Http.router_with(settings, Store.writer(Some(url)), Store.reader(Some(url))));
+    let path = "/projects/revision%27project/tasks/" + id.to_string();
+    let headers = [{"authorization", "Bearer record-token"}];
+    let before = client.send(Request(path = path, headers = headers));
+    let edit = client.send(Request(method = "PATCH", path = path, headers = headers, body = "{\"title\":\"HTTP ' edit\",\"revision\":3}"));
+    let stale = client.send(Request(method = "PATCH", path = path, headers = headers, body = "{\"title\":\"Lost update\",\"revision\":3}"));
+    let reread = client.send(Request(path = path, headers = headers));
+    before.status_code() == 200
+        and before.body_text() == Some(Json.encode({id: id, project: "revision'project", title: "Final", revision: 3}).to_string())
+        and edit.status_code() == 200
+        and edit.body_text() == Some(Json.encode({id: id, project: "revision'project", title: "HTTP ' edit", revision: 4}).to_string())
+        and stale.status_code() == 409
+        and reread.status_code() == 200 and reread.body_text() == edit.body_text()
+        and client.send(Request(path = "/projects/other/tasks/" + id.to_string(), headers = headers)).status_code() == 403
+        and client.send(Request(path = "/projects/revision%27project/tasks/9223372036854775807", headers = headers)).status_code() == 404.
+
+activity_is_scoped(url: String, pending_id: Int): Bool ->
+    when {
+        Ok(pool) <- connect(url);
+        Ok(Some(processed)) <- TaskRow.bind(pool, "alpha").find(1);
+        Ok(Some(pending)) <- TaskRow.bind(pool, "revision'project").find(pending_id)
+    } else { _ -> false };
+    let activity = TaskActivity(pool = pool);
+    let wrong_project = Loaded(key = {project: "revision'project", id: 1},
+        value = processed.value, revision = processed.revision);
+    let wrong_task = Loaded(key = {project: "alpha", id: pending_id},
+        value = processed.value, revision = processed.revision);
+    when {
+        Ok(Some(added)) <- query_one(pool,
+            "WITH extra AS (INSERT INTO task_outbox (task_id, kind, processed_at) VALUES (1, 'task.edited', CURRENT_TIMESTAMP) RETURNING id, task_id) INSERT INTO task_activity (event_id, task_id) SELECT id, task_id FROM extra RETURNING event_id", []);
+        Ok(edited) <- added.int("event_id")
+    } else { _ -> let _reported = eprintln("Activity fixture failed"); false };
+    let expected = [{event_id: 1, kind: "task.created"}, {event_id: edited, kind: "task.edited"}];
+    let batch = related_many([pending.key, processed.key, wrong_project.key, processed.key, wrong_task.key], activity);
+    processed.related(activity) == Ok(expected)
+        and pending.related(activity) == Ok([])
+        and wrong_project.related(activity) == Ok([])
+        and wrong_task.related(activity) == Ok([])
+        and batch == Ok([[], expected, [], expected, []])
+        and related_many([wrong_project.key, pending.key], activity) == Ok([[], []]).
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(id) <- Store.create(url, "revision'project", "Before")
+    } else { _ -> false };
+    let records = TaskRow.bind(pool, "revision'project");
+    let key = {project: "revision'project", id: id};
+    when {
+        Ok(Some(first)) <- records.find(id);
+        Ok(Some(second)) <- records.find(id);
+        Ok(updated) <- first.update(TaskRowChange().set_title("After ' update"), records)
+    } else { _ -> false };
+    let stale = second.update(TaskRowChange().set_title("Stale overwrite"), records);
+    when {
+        Ok(Some(after_conflict)) <- records.find(id);
+        Ok(final_record) <- after_conflict.update(TaskRowChange().set_title("Final"), records);
+        Ok(Some(stored)) <- records.find(id)
+    } else { _ -> false };
+    let other_key = {project: "other-project", id: id};
+    let other_record = Loaded(key = other_key, value = first.value, revision = 1);
+    let missing = Loaded(key = {project: "revision'project", id: 0}, value = first.value, revision = 1);
+    first.value.title == "Before" and first.revision == 1
+        and second == first
+        and updated.key == key and updated.value.title == "After ' update" and updated.revision == 2
+        and stale == Err(RevisionConflict)
+        and after_conflict == updated
+        and final_record.key == key and final_record.value.title == "Final" and final_record.revision == 3
+        and stored == final_record
+        and TaskRow.bind(pool, other_key.project).find(id) == Ok(None)
+        and other_record.update(TaskRowChange().set_title("Cross-project overwrite"), records) == Err(MissingRecord)
+        and missing.update(TaskRowChange().set_title("Missing overwrite"), records) == Err(MissingRecord)
+        and records.find(id) == Ok(Some(final_record))
+        and activity_is_scoped(url, id)
+        and http(url, id).
+
+assert(run());
+println("PostgreSQL immutable records, revision checks, scoped single and batch activity loading, and routed detail/edit responses passed").

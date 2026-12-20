@@ -1,0 +1,134 @@
+#!/usr/bin/env -S terlc run
+/** Compose seeders for two related models and force an error after both writes. */
+import inventory.{Warehouse, Product}.
+import std.collections.Map.
+import std.db.Postgres.Connection.
+import turlo.foundation.Application.Bootstrap.
+import turlo.foundation.Application.InvalidCommand.
+import turlo.foundation.Extensions.{Extension, Package, Packages, RegistrationError, UnknownSeeder}.
+import turlo.routing.Routes.RouteSet.
+import inventory.Warehouse.NewWarehouse.
+import inventory.Product.NewProduct.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.system.Environment.
+import std.io.Console.println.
+import turlo.database.PostgresSessions.{Session, PooledSession}.
+import turlo.orm.Seeders.Seeds.
+
+warehouse(storage: Session): Result[Unit, Error] ->
+    when { Ok(_) <- Warehouse.create_in(storage, "seed", NewWarehouse("dock", "Main")) }
+    else { Err(error) -> Err(error) };
+    Ok(Unit).
+
+products(storage: Session): Result[Unit, Error] ->
+    when { Ok(_) <- Product.create_in(storage, "seed", NewProduct("item", "dock")) }
+    else { Err(error) -> Err(error) };
+    Ok(Unit).
+
+type CatalogDefaults.
+type RollbackSeed.
+type NamedRun.
+
+/** Reject unrelated steps and confirm private settings inside the caller's transaction. */
+named(storage: Session, connection: Connection): Result[Unit, Error] ->
+    let env = Map({"DEPOT_LABEL", "Configured"}, {"PRIVATE", "hidden"});
+    let bootstrap = Bootstrap((_env: Map[String, String]) -> Ok(storage.borrow(connection)),
+        (session: Session) -> Ok(session), (_session: Session) -> RouteSet());
+    when {
+        Ok(registry) <- Packages().add(CatalogDefaults).resolve(env);
+        Ok(app) <- registry.install(bootstrap, session_for, connect).boot(env);
+        Ok(0) <- app.dispatch("db:seed", ["depots"]);
+        Ok(Some(row)) <- Warehouse.bind(connection, "plugin").find("dock");
+        true <- row.value.label == "Configured";
+        Ok(None) <- Product.bind(connection, "plugin").find("book")
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(RollbackSeed, "Unexpected named run")) };
+    Err(Error(NamedRun, "Undo named run")).
+
+/** Only this package's declared values may reach the step. */
+depot(settings: Map[String, String], storage: Session): Result[Unit, Error] ->
+    when { Some(label) <- settings.get("DEPOT_LABEL"); true <- settings.size() == 1 }
+    else { _ -> Err(Error(RollbackSeed, "Unexpected seed settings")) };
+    when { Ok(_) <- Warehouse.create_in(storage, "plugin", NewWarehouse("dock", label)) }
+    else { Err(error) -> Err(error) };
+    Ok(Unit).
+
+/** This row depends on the provider's earlier depot or its application replacement. */
+item(_settings: Map[String, String], storage: Session): Result[Unit, Error] ->
+    when { Ok(_) <- Product.create_in(storage, "plugin", NewProduct("book", "dock")) }
+    else { Err(error) -> Err(error) };
+    Ok(Unit).
+
+impl Extension for CatalogDefaults {
+    (_defaults: CatalogDefaults) contribute(): Package ->
+        Package("catalog").setting("DEPOT_LABEL", "Package")
+            .seeder("depots", depot).seeder("books", item).
+}.
+
+/** This replacement must run before the package's dependent product. */
+replacement(storage: Session): Result[Unit, Error] ->
+    depot(Map({"DEPOT_LABEL", "Application"}), storage).
+
+/** A failed app step rolls back earlier package writes, preserving its original error. */
+abort_seed(_storage: Session): Result[Unit, Error] -> Err(Error(RollbackSeed, "Undo catalog")).
+
+/** Extract the session lazily at command dispatch. */
+session_for(session: Session): Session -> session.
+
+/** Use the application's pool for both a named run and the complete command. */
+plugins(storage: Session): Bool ->
+    let env = Map({"DEPOT_LABEL", "Configured"}, {"PRIVATE", "hidden"});
+    let packages = Packages().add(CatalogDefaults);
+    let bootstrap = Bootstrap((_env: Map[String, String]) -> Ok(storage),
+        (session: Session) -> Ok(session), (_session: Session) -> RouteSet());
+    when {
+        Err(rolled) <- storage.run[Unit](connect, (connection: Connection) -> named(storage, connection));
+        true <- rolled.code == NamedRun;
+        Err(duplicate) <- packages.seeder("books", replacement).seeder("books", replacement).resolve(env);
+        true <- duplicate.code == RegistrationError;
+        Ok(standard) <- packages.resolve(env);
+        Ok(overridden) <- packages.seeder("depots", replacement).resolve(env);
+        Ok(failing) <- packages.seeder("stop", abort_seed).resolve(env);
+        Err(_) <- standard.seeder("stop");
+        Ok(plan) <- standard.seeder("depots");
+        Err(conflict) <- standard.install(bootstrap.command("db:seed", (_services, _args) -> Ok(0)), session_for, connect).boot(env);
+        true <- conflict.code == InvalidCommand;
+        Ok(bad) <- failing.install(bootstrap, session_for, connect).boot(env);
+        Err(unknown) <- bad.dispatch("db:seed", ["missing"]);
+        true <- unknown.code == UnknownSeeder;
+        Err(_) <- bad.dispatch("db:seed", ["books", "depots"]);
+        Err(failure) <- bad.dispatch("db:seed");
+        true <- failure == Error(RollbackSeed, "Undo catalog");
+        Ok(pool) <- storage.pool(connect);
+        Ok(None) <- Warehouse.bind(pool, "plugin").find("dock");
+        Ok(None) <- Product.bind(pool, "plugin").find("book");
+        Err(_) <- plan.include(Seeds(abort_seed)).seed(storage, connect);
+        Ok(None) <- Warehouse.bind(pool, "plugin").find("dock");
+        Ok(app) <- overridden.install(bootstrap, session_for, connect).boot(env);
+        Ok(0) <- app.dispatch("db:seed");
+        Ok(Some(row)) <- Warehouse.bind(pool, "plugin").find("dock");
+        true <- row.value.label == "Application";
+        Ok(Some(book)) <- Product.bind(pool, "plugin").find("book")
+    } else { Err(error) -> _ <- println(error.message); false; _ -> false };
+    book.value.warehouse == "dock".
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    let storage = PooledSession(pool);
+    assert(plugins(storage));
+    let initial = Seeds(warehouse).include(Seeds(products));
+    when {
+        Ok(_) <- Seeds().seed(Session(None), connect);
+        Err(_) <- initial.include(Seeds(warehouse)).seed(storage, connect);
+        Ok(None) <- Warehouse.bind(pool, "seed").find("dock");
+        Ok(None) <- Product.bind(pool, "seed").find("item");
+        Ok(_) <- initial.seed(storage, connect);
+        Ok(Some(item)) <- Product.bind(pool, "seed").find("item")
+    } else { _ -> false };
+    item.value.warehouse == "dock".
+
+assert(run());
+println("Package and application seeders committed and rolled back related writes together").

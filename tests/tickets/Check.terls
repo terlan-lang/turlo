@@ -1,0 +1,74 @@
+#!/usr/bin/env -S terlc run
+/** Two independent browser sessions compete for the last seat after a policy change. */
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.io.Console.println.
+import std.system.{Arguments, Environment, Process}.
+
+struct Link { url: String, session: String, csrf: String }.
+
+between(text: String, start: String, end: String): String ->
+    when { Some({_, rest}) <- text.split_once(start); Some({value, _}) <- rest.split_once(end) }
+    else { _ -> "" };
+    value.
+
+/** Limit fixture mutations to the disposable PostgreSQL container supplied by the test. */
+sql(db: String, statement: String, expected: String): Bool ->
+    when {
+        Ok(output) <- Process.command("docker").with_arguments([
+            "exec", db, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "tasks", "-c", statement
+        ]).with_timeout_ms(15000).run()
+    } else { _ -> false };
+    output.status == 0 and output.stdout.trim() == expected.
+
+open_card(base: String): Option[Link] ->
+    when {
+        Ok(reply) <- Process.command("curl").with_arguments(["-qfsSi", "--noproxy", "*", "--max-time", "10", base + "/tickets"])
+            .with_timeout_ms(15000).run();
+        0 <- reply.status;
+        true <- reply.stdout.contains("Music") and reply.stdout.contains("&amp;") and reply.stdout.contains("Dance")
+    } else { _ -> None };
+    let path = between(reply.stdout, "ng-post=\"", "\"");
+    let session = between(reply.stdout, "terlan_session=", ";");
+    let csrf = between(reply.stdout, "XSRF-TOKEN=", ";");
+    if {
+        path.starts_with("/_turlo/events/") and session != "" and csrf != "" ->
+            Some(Link(url = base + path, session = session, csrf = csrf));
+        _ -> None
+    }.
+
+claim(link: Link, token: String): Process.Command ->
+    Process.command("curl").with_arguments([
+        "-qsS", "--noproxy", "*", "--max-time", "20", "-X", "POST",
+        "-H", "Cookie: terlan_session=" + link.session, "-H", "X-XSRF-TOKEN: " + link.csrf,
+        "-H", "Authorization: Bearer " + token, "-o", "/dev/null", "-w", "%{http_code}", link.url + "?code=other"
+    ]).with_timeout_ms(25000).
+
+check(base: String, db: String): Bool ->
+    let setup = "CREATE TABLE ticket_seats (code text PRIMARY KEY, member_id text NOT NULL, permitted boolean NOT NULL, remaining int NOT NULL CHECK (remaining >= 0)); "
+        + "INSERT INTO ticket_seats VALUES ('evening','member',true,1), ('other','member',true,2)";
+    when {
+        true <- sql(db, setup, "");
+        Some(one) <- open_card(base);
+        Some(two) <- open_card(base);
+        true <- one.session != two.session;
+        Ok(unknown) <- claim(one, "unknown").run();
+        "401" <- unknown.stdout;
+        true <- sql(db, "UPDATE ticket_seats SET permitted = false WHERE code='evening'", "");
+        Ok(revoked) <- claim(one, "fixture-member").run();
+        "409" <- revoked.stdout;
+        true <- sql(db, "SELECT remaining FROM ticket_seats WHERE code='evening'", "1");
+        true <- sql(db, "UPDATE ticket_seats SET permitted = true WHERE code='evening'", "");
+        Ok(batch) <- Process.run_many(Process.batch([claim(one, "fixture-member"), claim(two, "fixture-member")], 2));
+        [first, second] <- batch.completions;
+        Some(a) <- first.output;
+        Some(b) <- second.output;
+        true <- (a.stdout == "200" and b.stdout == "409") or (b.stdout == "200" and a.stdout == "409")
+    } else { _ -> false };
+    sql(db, "SELECT remaining FROM ticket_seats ORDER BY code", "0\n2").
+
+assert(case {Arguments.get(0), Environment.get("TURLO_DB_FIXTURE")} {
+    {Some(base), Some(db)} -> check(base, db);
+    _ -> false
+});
+println("Inline ticket card, revoked grant, bound key and concurrent last-seat write passed").

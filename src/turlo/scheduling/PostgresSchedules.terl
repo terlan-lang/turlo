@@ -1,0 +1,61 @@
+/** Transactional scheduling shared by runners connected to one PostgreSQL database. */
+module turlo.scheduling.PostgresSchedules.
+
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import turlo.orm.Locks.try_advisory.
+import turlo.orm.ReadModels.{Relation, SkipDuplicate}.
+import turlo.scheduling.Scheduling.{AlreadyDispatched, Occurrence, Schedule}.
+
+/** A different transaction holds the task lock. Retry this minute explicitly if desired. */
+pub type Overlapping.
+/** The handler and its occurrence key committed together. */
+pub type Completed = {Atom["completed"], output: String}.
+/** A committed output, a previously committed occurrence or a busy task. */
+pub type ScheduleOutcome = Completed | AlreadyDispatched | Overlapping.
+/** The final decision for one due occurrence, including any transaction failure. */
+pub struct Attempt { occurrence: Occurrence, result: Result[ScheduleOutcome, Error] }.
+/** Independent applications sharing a database must use distinct stable scopes. */
+pub struct Runner { pool: Pool, scope: String }.
+
+/** Handle each due occurrence and observe its final result outside the transaction. */
+pub trait ScheduleHandler[Target] {
+    /** Write effects on this connection. An error rolls back the occurrence and all effects. */
+    (target: Target) perform(connection: Connection, item: Occurrence): Result[String, Error].
+    /** Observe committed output once. Duplicates and busy tasks produce no callback. */
+    (target: Target) succeeded(item: Occurrence, output: String): Unit.
+    /** Observe a failed attempt after the transaction returns, including database errors. */
+    (target: Target) failed(item: Occurrence, reason: Error): Unit.
+}.
+
+/** Use a transaction-scoped lock for the task across all minutes, then claim this minute. */
+claim(connection: Connection, scope: String, item: Occurrence, handler: ScheduleHandler): Result[ScheduleOutcome, Error] ->
+    let runs = Relation[Occurrence]("turlo_schedule_runs");
+    when {
+        Ok(true) <- try_advisory(connection, "turlo_schedule_runs", [scope, item.name]);
+        Ok(count) <- runs.insert_in(connection, [runs.text("scope").set(scope),
+            runs.text("name").set(item.name), runs.integer("minute").set(item.minute)], conflict = SkipDuplicate)
+    } else { Err(reason) -> Err(reason); Ok(false) -> Ok(Overlapping) };
+    if {
+        count == 0 -> Ok(AlreadyDispatched);
+        _ -> case handler.perform(connection, item) {
+            Ok(output) -> Ok(Completed(output));
+            Err(reason) -> Err(reason)
+        }
+    }.
+
+/** Attempt one occurrence. Hooks run only after PostgreSQL releases the task lock. */
+pub (runner: Runner) dispatch(item: Occurrence, handler: ScheduleHandler): Result[ScheduleOutcome, Error] ->
+    let result = transaction[ScheduleOutcome](runner.pool, (connection) -> claim(connection, runner.scope, item, handler));
+    let _hook = case result {
+        Ok(Completed(output)) -> handler.succeeded(item, output);
+        Err(reason) -> handler.failed(item, reason);
+        _ -> Unit
+    };
+    result.
+
+/** Dispatch current matches in declaration order. Missed minutes are never backfilled. */
+pub (runner: Runner) run_at(schedule: Schedule, minute: Int, handler: ScheduleHandler): List[Attempt] ->
+    [Attempt(occurrence = item, result = runner.dispatch(item, handler)) | item <- schedule.due_at(minute)].

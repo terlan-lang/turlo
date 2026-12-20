@@ -1,0 +1,6 @@
+#!/usr/bin/env -S terlc run
+/** Store terminal notification decisions without retaining addresses or message bodies. */
+import std.io.Console.println.
+
+println("-- +terlan Up\nCREATE TABLE public.turlo_notification_receipts ("
+    + "delivery_key text PRIMARY KEY, accepted boolean NOT NULL, decided_at timestamptz NOT NULL DEFAULT clock_timestamp());").

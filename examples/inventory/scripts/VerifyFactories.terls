@@ -1,0 +1,241 @@
+#!/usr/bin/env -S terlc run
+/** Exercise mapped factory inserts, sequences and draft callbacks on real related records. */
+import inventory.{Product, Warehouse, Reservation, Stock, Annotation}.
+import inventory.Annotation.{AnnotationCreation, AnnotationForProduct, AnnotationForWarehouse}.
+import inventory.Reservation.{ReservationCreation, ReservationForProduct}.
+import inventory.Product.{NewProduct, ProductCreation, ProductForWarehouse, ProductRecord}.
+import inventory.Warehouse.{NewWarehouse, WarehouseCreation, WarehouseRecord}.
+import postgres.Driver.connect.
+import std.core.{Unit, Error, Result}.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.io.{Directory, File}.
+import turlo.orm.QueryEvents.{QueryListener, ExecutedQuery}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Factories.{Fake, Factory, InvalidCount, Parents, Choices, UniqueExhausted}.
+import turlo.orm.PostgresRelationships.{InvalidParentScope, ParentMismatch}.
+import turlo.database.PostgresSessions.{PooledSession, TransactionSession, Session, Creating}.
+
+/** Application policy overrides only quantity. */
+stocked(draft: NewProduct): NewProduct -> draft.with_quantity(12).
+
+/** Observe insert order across every level of a graph. */
+struct Writes { path: String }.
+impl QueryListener for Writes {
+    (writes: Writes) executed(event: ExecutedQuery): Unit ->
+        let mark = if {
+            event.sql.contains("MERGE INTO public.warehouses") -> "W";
+            event.sql.contains("MERGE INTO public.products") -> "P";
+            event.sql.contains("MERGE INTO public.reservations") -> "R";
+            event.sql.contains("MERGE INTO public.annotations") -> "A";
+            event.sql.contains("INSERT INTO public.stock_locations") -> "S";
+            event.sql.contains("FROM public.warehouses") -> "lookup";
+            _ -> ""
+        };
+        assert(File.append_text(writes.path, mark) == Ok(Unit));
+        Unit.
+}.
+
+type RejectedChild.
+type MissingChild.
+
+/** Simulate a preparer replacing the selected parent before the insert. */
+struct MoveSite { depot: String }.
+impl Creating[String, NewProduct] for MoveSite {
+    (move: MoveSite) creating(connection: Connection, scope: String, row: NewProduct): Result[NewProduct, Error] ->
+        Ok(row.with_warehouse_key(move.depot)).
+}.
+
+/** Two siblings consume the exact same parent without looking it up. */
+stock_at(site: WarehouseRecord): (Session, ProductRecord) -> Result[Unit, Error] ->
+    Stock.attach_warehouse([site.key]).
+
+note_at(site: WarehouseRecord): (Session, ProductRecord) -> Result[Unit, Error] ->
+    AnnotationCreation().seed_for_product((item: ProductRecord) ->
+        Factory((fake: Fake) -> AnnotationForProduct(item.key.code, site.value.label))).
+
+/** Fail after both branches have already written for this product. */
+stop_at(site: WarehouseRecord): (Session, ProductRecord) -> Result[Unit, Error] ->
+    (session: Session, item: ProductRecord) -> Err(Error(RejectedChild, site.key.depot)).
+
+items(site: WarehouseRecord): Factory[ProductForWarehouse] ->
+    Factory((fake: Fake) -> ProductForWarehouse(fake.numbered(site.key.depot + "-"))).
+
+reservations(item: ProductRecord): Factory[ReservationForProduct] ->
+    Factory((fake: Fake) -> ReservationForProduct(fake.numbered(item.key.code + "-"))).
+
+/** Reject the last child only after both parent batches have written. */
+accept_item(storage: Session, item: ProductRecord): Result[Unit, Error] ->
+    if {
+        (item.key.project == "abort" and item.key.code == "w2-2") or item.key.code == "reuse8" -> Err(Error(RejectedChild, "Stop here"));
+        _ -> Ok(Unit)
+    }.
+
+/** The next callback must see the child on the same transaction. */
+check_site(storage: Session, site: WarehouseRecord): Result[Unit, Error] ->
+    when {
+        Ok(Some(item)) <- Product.find_in(storage, {project: site.key.tenant, code: site.key.depot + "-2"});
+        true <- item.value.warehouse == site.key.depot
+    } else { _ -> Err(Error(MissingChild, "Child missing before commit")) };
+    Ok(Unit).
+
+recover(connection: Connection, graph: WarehouseCreation, sites: Factory[NewWarehouse]): Result[Bool, Error] ->
+    let storage = TransactionSession(connection);
+    when {
+        Ok(_) <- Warehouse.seed_in(storage, "prior", sites);
+        Err(Error {code: MissingChild, message: _}) <- ProductCreation().for_warehouse(storage, "abort", sites,
+            Factory((fake: Fake) -> ProductForWarehouse("unused")), creating = Some(WarehouseCreation().after_creating(check_site)));
+        Ok(0) <- Warehouse.bind(connection, "abort").query().count();
+        Err(Error {code: RejectedChild, message: _}) <- graph.seed(storage, "abort", sites, 2);
+        Ok(0) <- Warehouse.bind(connection, "abort").query().count();
+        Ok(0) <- Product.bind(connection, "abort").query().count();
+        Ok(0) <- Reservation.bind(connection, "abort").query().count()
+    } else { _ -> Ok(false) };
+    Ok(true).
+
+/** A child request creates matching parent snapshots without another read. */
+new_parents(pool: Pool, sites: Factory[NewWarehouse], path: String): Bool ->
+    let storage = PooledSession(pool);
+    let products = Factory((fake: Fake) -> ProductForWarehouse(fake.numbered("paired")));
+    let limited = Choices("one").unique().map((fake: Fake, key: String) -> NewWarehouse(key, "Single"));
+    let notes = Factory((fake: Fake) -> AnnotationForWarehouse(fake.numbered("notice"), "Incoming"));
+    let hooks = ProductCreation();
+    when {
+        Ok([]) <- hooks.for_warehouse(Session(None), "paired", sites, products, 0);
+        Err(UniqueExhausted) <- hooks.for_warehouse(Session(None), "paired", limited, products, 2);
+        Ok([a, b]) <- hooks.for_warehouse(storage.listen(Writes(path = path)), "paired", sites, products, 2, 3,
+            creating = Some(WarehouseCreation()), branches = [stock_at]);
+        Ok("WPSS") <- File.read_text(path);
+        Some(first) <- a.warehouse;
+        Some(second) <- b.warehouse;
+        true <- first.key.depot == "w3" and second.key.depot == "w4";
+        true <- a.record.key.code == "paired3" and b.record.key.code == "paired4";
+        true <- a.record.value.warehouse == first.key.depot and b.record.value.warehouse == second.key.depot;
+        Err(Error {code: RejectedChild, message: "w1"}) <- hooks.for_warehouse(storage, "paired", sites, products,
+            2, branches = [stock_at, stop_at]);
+        Ok(2) <- Warehouse.bind(pool, "paired").query().count();
+        Ok(2) <- Stock.bind(pool, "paired").query().count();
+        Ok(2) <- Product.bind(pool, "paired").query().count();
+        Ok([note]) <- AnnotationCreation().for_warehouse(storage, "paired", sites, notes);
+        Some(owner) <- note.warehouse;
+        true <- owner.key.depot == "w1" and note.record.value.warehouse == Some("w1") and note.record.value.product == None
+    } else { _ -> false };
+    true.
+
+/** Rotated parents reach sibling branches before ordinary creation callbacks. */
+shared(pool: Pool, parents: Parents[WarehouseRecord], path: String): Bool ->
+    let storage = PooledSession(pool);
+    let products = Factory((fake: Fake) -> ProductForWarehouse(fake.numbered("shared")));
+    let hooks = ProductCreation().after_creating(ReservationCreation().seed_for_product(reservations));
+    let links = Stock.bind(pool, "graph");
+    let notes = Annotation.bind(pool, "graph");
+    when {
+        Ok([a, b, c]) <- hooks.reuse_warehouse(storage.listen(Writes(path = path)), "graph", parents, products,
+            3, 2, branches = [stock_at, note_at]);
+        Ok("PSASASARRR") <- File.read_text(path);
+        Ok([[first], [second], [third]]) <- links.warehouse_for_product([a.key, b.key, c.key]);
+        true <- first.key.depot == "w2" and second.key.depot == "w1" and third == first;
+        Ok([[x], [y], [z]]) <- notes.for_product([a.key, b.key, c.key]);
+        true <- x.value.message == first.value.label and y.value.message == second.value.label and z.value.message == third.value.label;
+        Err(Error {code: ParentMismatch, message: _}) <- hooks.prepare(MoveSite(depot = "w2"))
+            .reuse_warehouse(storage, "graph", parents, products, branches = [stock_at]);
+        Err(Error {code: ParentMismatch, message: _}) <- hooks.prepare(MoveSite(depot = "w2"))
+            .reuse_warehouse(storage, "graph", parents, products);
+        Err(Error {code: RejectedChild, message: "w1"}) <- hooks.reuse_warehouse(storage, "graph", parents,
+            products, branches = [stock_at, note_at, stop_at]);
+        Ok(None) <- Product.bind(pool, "graph").find("shared1");
+        Ok(3) <- links.query().count();
+        Ok(3) <- notes.query().count();
+        Ok(2) <- Warehouse.bind(pool, "graph").query().count()
+    } else { _ -> false };
+    true.
+
+/** Reuse two persisted warehouses without re-inserting either of them. */
+reuse(pool: Pool, first: WarehouseRecord, second: WarehouseRecord, path: String): Bool ->
+    let storage = PooledSession(pool);
+    let parents = Parents(first, second);
+    let products = Factory((fake: Fake) -> ProductForWarehouse(fake.numbered("reuse")).with_quantity(fake.sequence));
+    let hooks = ProductCreation().after_creating(ReservationCreation().seed_for_product(reservations))
+        .after_creating(accept_item);
+    when {
+        Ok(Some(foreign)) <- Warehouse.bind(pool, "factory").find("w1");
+        Err(Error {code: InvalidParentScope, message: _}) <- hooks.reuse_warehouse(Session(None), "graph",
+            Parents(first, foreign), products, 1);
+        Err(InvalidCount) <- hooks.reuse_warehouse(Session(None), "graph", parents, products, -1);
+        Ok([]) <- hooks.reuse_warehouse(Session(None), "graph", parents, products, 0);
+        Ok([a, b, c]) <- hooks.reuse_warehouse(storage.listen(Writes(path = path)), "graph", parents, products, 3, 2);
+        Ok("PRRR") <- File.read_text(path);
+        true <- a.value.warehouse == "w2" and b.value.warehouse == "w1" and c.value.warehouse == "w2";
+        true <- a.value.quantity == 2 and b.value.quantity == 3 and c.value.quantity == 4;
+        Ok([d, e]) <- hooks.reuse_warehouse(storage, "graph", Parents(first), products, 2, 5);
+        true <- d.value.warehouse == "w1" and e.value.warehouse == "w1";
+        Err(Error {code: RejectedChild, message: _}) <- hooks.reuse_warehouse(storage, "graph", parents, products, 2, 7);
+        Ok(None) <- Product.bind(pool, "graph").find("reuse7");
+        Ok(None) <- Reservation.bind(pool, "graph").find("reuse7-1");
+        Ok(2) <- Warehouse.bind(pool, "graph").query().count();
+        Ok([5, 4]) <- Product.bind(pool, "graph").count_for_warehouse([first.key, second.key]);
+        Ok(9) <- Reservation.bind(pool, "graph").query().count();
+        true <- shared(pool, parents, path + "-shared")
+    } else { _ -> false };
+    true.
+
+related(pool: Pool, sites: Factory[NewWarehouse], path: String): Bool ->
+    let storage = PooledSession(pool);
+    let children = ProductCreation().after_creating(ReservationCreation().seed_for_product(reservations))
+        .after_creating(accept_item);
+    let graph = WarehouseCreation().after_creating(children.seed_for_warehouse(items, 2)).after_creating(check_site);
+    when {
+        Ok([]) <- graph.seed(Session(None), "graph", sites, 0);
+        Ok([a, b]) <- graph.seed(storage.listen(Writes(path = path)), "graph", sites, 2);
+        Ok("WPRRPRR") <- File.read_text(path);
+        Ok(4) <- Reservation.bind(pool, "graph").query().count();
+        Ok(Some(saved)) <- Reservation.bind(pool, "graph").find("w2-2-1");
+        true <- saved.value.product == Some("w2-2");
+        Ok([2, 2]) <- Product.bind(pool, "graph").count_for_warehouse([a.key, b.key]);
+        true <- reuse(pool, a, b, path + "-reuse");
+        Err(Error {code: RejectedChild, message: _}) <- graph.seed(storage, "abort", sites, 2);
+        Ok(0) <- Warehouse.bind(pool, "abort").query().count();
+        Ok(0) <- Product.bind(pool, "abort").query().count();
+        Ok(0) <- Reservation.bind(pool, "abort").query().count();
+        Err(Error {code: InvalidCount, message: _}) <- WarehouseCreation()
+            .after_creating(children.seed_for_warehouse(items, -1)).seed(storage, "invalid", sites);
+        Ok(0) <- Warehouse.bind(pool, "invalid").query().count();
+        Ok(true) <- transaction[Bool](pool, (connection) -> recover(connection, graph, sites));
+        Ok(Some(_)) <- Warehouse.bind(pool, "prior").find("w1")
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    let storage = PooledSession(pool);
+    let sites = Factory((fake: Fake) -> NewWarehouse(fake.numbered("w"), fake.numbered("Dock ")));
+    when {
+        Ok([]) <- Warehouse.seed_in(Session(None), "factory", sites, 0);
+        Err(InvalidCount) <- Warehouse.seed_in(Session(None), "factory", sites, -1);
+        Ok([first, second]) <- Warehouse.seed_in(storage, "factory", sites, 2)
+    }
+    else { _ -> false };
+    let products = Factory((fake: Fake) -> NewProduct(fake.numbered("p"), fake.choose(first.key.depot, [second.key.depot])));
+    let shipment = products.after_making(stocked)
+        .sequence((fake: Fake, draft: NewProduct, index: Int) ->
+            draft.with_description(Some(fake.numbered("unit ") + "/" + index.to_string())));
+    when {
+        Ok([a, b, c]) <- Product.seed_in(storage, "factory", shipment, 3, 1);
+        true <- a.value.description == Some("unit 1/0") and b.value.description == Some("unit 2/1") and c.value.description == Some("unit 3/2");
+        true <- a.value.quantity == 12 and b.value.quantity == 12 and c.value.quantity == 12;
+        true <- a.value.warehouse == "w1" and b.value.warehouse == "w2" and c.value.warehouse == "w1";
+        Ok([plain]) <- Product.seed_in(storage, "factory", products, 1, 5);
+        true <- plain.value.quantity == 0 and plain.value.description == Some("Unclassified");
+        Err(_) <- Product.seed_in(storage, "factory", shipment, 2, 4);
+        Ok(None) <- Product.bind(pool, "factory").find("p4")
+    } else { _ -> false };
+    when { Ok(root) <- Directory.create_temporary("turlo-factories") } else { _ -> false };
+    let result = new_parents(pool, sites, root + "/parents") and related(pool, sites, root + "/writes");
+    let removed = Directory.remove_all(root);
+    result and removed == Ok(Unit).
+
+assert(run());
+println("Factory writes, sequences, new and shared parents, nested callbacks, query listeners and rollback passed").

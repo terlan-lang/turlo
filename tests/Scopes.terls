@@ -1,0 +1,85 @@
+#!/usr/bin/env -S terlc run
+/** Check acquisition counts and release order across HTTP and job scopes. */
+import std.core.{Error, Result, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.http.{Request, Response, Router}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import turlo.foundation.Scopes.{Memo, Scope}.
+import turlo.testing.TestClient.TestClient.
+
+type Failure.
+struct Job { log: String, id: String }.
+struct Local { log: String, id: String }.
+
+mark(log: String, event: String): Unit ->
+    assert(File.append_text(log, event) == Ok(Unit));
+    Unit.
+
+open_job(job: Job): Result[Local, Error] ->
+    _ <- mark(job.log, "+" + job.id);
+    if {
+        job.id == "absent" -> Err(Error(Failure, "open"));
+        _ -> Ok(Local(log = job.log, id = job.id))
+    }.
+
+close(local: Local): Result[Unit, Error] ->
+    _ <- mark(local.log, "-" + local.id);
+    if { local.id == "bad" -> Err(Error(Failure, "close")); _ -> Ok(Unit) }.
+
+job_value(local: Local): Result[String, Error] -> Ok(local.id).
+failed(_local: Local): Result[String, Error] -> Err(Error(Failure, "work")).
+
+open_request(request: Request): Result[Local, Error] ->
+    when { Some(log) <- request.query("log"); Some(id) <- request.query("id") }
+    else { _ -> Err(Error(Failure, "missing")) };
+    open_job(Job(log = log, id = id)).
+
+show(local: Local): Result[Response, Error] ->
+    when { Ok(a) <- job_value(local); Ok(b) <- job_value(local) } else { Err(error) -> Err(error) };
+    Ok(Response.text(a + b)).
+
+unavailable(_error: Error): Response -> Response.text("unavailable", 503).
+
+missing(): Result[String, Error] -> Err(Error(Failure, "cache miss")).
+
+memoized(): Bool ->
+    let memo = Memo[String]();
+    let other = Memo[String]();
+    when {
+        Err(_) <- memo.remember("a", missing);
+        Ok({saved, "first"}) <- memo.remember("a", () -> Ok("first"));
+        Ok({_, "first"}) <- saved.remember("a", missing);
+        Err(_) <- memo.remember("a", missing);
+        Err(_) <- other.remember("a", missing);
+        Err(_) <- saved.remember("b", missing)
+    } else { _ -> false };
+    true.
+
+verify(log: String): Bool ->
+    let jobs = Scope(open = open_job, close = close);
+    let requests = Scope(open = open_request, close = close);
+    let client = TestClient(Router().get("/", requests.handler(show, unavailable)));
+    when {
+        false <- File.exists(log);
+        Some("aa") <- client.send(Request(query_string = "log=" + log + "&id=a")).body_text();
+        Some("bb") <- client.send(Request(query_string = "log=" + log + "&id=b")).body_text();
+        503 <- client.send(Request()).status_code();
+        Ok("j") <- jobs.within(Job(log = log, id = "j"), job_value);
+        Err(open_error) <- jobs.within(Job(log = log, id = "absent"), job_value);
+        Err(close_error) <- jobs.within(Job(log = log, id = "bad"), job_value);
+        Err(work_error) <- jobs.within(Job(log = log, id = "bad"), failed)
+    } else { _ -> false };
+    open_error.message == "open" and close_error.message == "close" and work_error.message == "work"
+        and File.read_text(log) == Ok("+a-a+b-b+j-j+absent+bad-bad+bad-bad").
+
+run(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-scopes") } else { _ -> false };
+    let passed = verify(root + "/log");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(memoized());
+assert(run());
+println("Request and job isolation, reuse and failure cleanup passed").

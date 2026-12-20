@@ -1,0 +1,103 @@
+/** Request rules, public response projections and operation metadata for task writes. */
+module tasks.Contracts.
+
+import std.collections.List.
+import std.data.Json.
+import tasks.TaskRow.
+import turlo.auth.Auth.
+import turlo.http.Endpoints.{JsonEndpoint, JsonInput, NonblankInput}.
+import turlo.http.Endpoints.
+import turlo.routing.RateLimits.
+import turlo.validation.Fields.NonblankText.
+import turlo.http.OpenApi.typed.
+import turlo.http.Output.
+import turlo.http.Output.{JsonSuccess, JsonObject}.
+import turlo.http.Problems.JsonProblem.
+
+/** A validated title stripped of surrounding whitespace. */
+pub struct TaskDraft { title: String }.
+/** A validated note that preserves the author's whitespace. */
+pub struct NoteDraft { text: String }.
+/** Public preview of a normalized task title. */
+pub type PreviewBody = {title: String}.
+/** Authorized project and draft title before storage. */
+pub type DraftBody = {project: String, title: String}.
+/** The committed identifier and values returned to the caller. */
+pub type CreatedBody = {id: Int, project: String, title: String}.
+/** Authorized project and original note text. */
+pub type NoteBody = {project: String, text: String}.
+
+/** Share the title requirement with revision-checked edits. */
+pub task_title(): NonblankText -> TaskRow.title_rule().
+
+/** Apply the same title validation and normalization on all three task POST routes. */
+task_input(): JsonInput[TaskDraft] ->
+    NonblankInput[TaskDraft](task_title(), (value: String) -> TaskDraft(title = value.trim())).
+
+/** Describe a service failure without exposing private error details. */
+service_unavailable(code: String): JsonProblem ->
+    JsonProblem(status = 503, description = "Service unavailable", code = code, headers = []).
+
+/** Project credentials are unavailable or invalid. */
+pub auth_unavailable(): JsonProblem -> service_unavailable("auth_unavailable").
+
+/** A database operation failed or the application has no storage configuration. */
+pub storage_unavailable(): JsonProblem -> service_unavailable("storage_unavailable").
+
+/** Declare the bearer scheme used by protected project routes. */
+pub components(): Json ->
+    Json.encode({securitySchemes: {bearer: typed("http").put("scheme", "bearer")}}).
+
+/** Public task preview includes errors from the preview quota filter. */
+pub preview(): JsonEndpoint[TaskDraft, PreviewBody] ->
+    JsonEndpoint[TaskDraft, PreviewBody](
+        input = task_input(),
+        success = JsonSuccess(status = 200, description = "Task preview"),
+        output = JsonObject[PreviewBody]().text("title", (body: PreviewBody) -> body.title),
+        operation = (responses: Json) -> Json.encode({operationId: "previewTask", responses: RateLimits.document(responses)})
+    ).
+
+/** Add project path and access rules to the input and success responses. */
+project_operation(id: String, responses: Json, additional_unavailable: List[String]): Json ->
+    let parameter = Json.encode({name: "project", required: true, schema: typed("string")}).put("in", "path");
+    let denied = Auth.access_denied().document(Auth.bearer_required().document(responses));
+    let outcomes = auth_unavailable().document(denied, additional_unavailable);
+    Json.encode({operationId: id, responses: outcomes, parameters: [parameter], security: [{bearer: Json.array()}]}).
+
+/** Preview a project task without writing it. */
+pub draft(): JsonEndpoint[TaskDraft, DraftBody] ->
+    JsonEndpoint[TaskDraft, DraftBody](
+        input = task_input(),
+        success = JsonSuccess(status = 200, description = "Project task draft"),
+        output = JsonObject[DraftBody]()
+            .text("project", (body: DraftBody) -> body.project)
+            .text("title", (body: DraftBody) -> body.title),
+        operation = (responses: Json) -> project_operation("draftTask", responses, [])
+    ).
+
+/** Shared public fields for committed tasks and both page formats. */
+pub task_fields(): JsonObject[CreatedBody] ->
+    JsonObject[CreatedBody]()
+        .integer("id", (body: CreatedBody) -> body.id)
+        .text("project", (body: CreatedBody) -> body.project)
+        .text("title", (body: CreatedBody) -> body.title).
+
+/** Report creation only after commit. Authentication and storage can both return 503. */
+pub create(): JsonEndpoint[TaskDraft, CreatedBody] ->
+    JsonEndpoint[TaskDraft, CreatedBody](
+        input = task_input(),
+        success = JsonSuccess(status = 201, description = "Task committed"),
+        output = task_fields(),
+        operation = (responses: Json) -> project_operation("createTask", responses, [storage_unavailable().code])
+    ).
+
+/** Preview a note with its original text under the authorized project. */
+pub note(): JsonEndpoint[NoteDraft, NoteBody] ->
+    JsonEndpoint[NoteDraft, NoteBody](
+        input = NonblankInput[NoteDraft](NonblankText(name = "text"), (text: String) -> NoteDraft(text = text)),
+        success = JsonSuccess(status = 200, description = "Project note preview"),
+        output = JsonObject[NoteBody]()
+            .text("project", (body: NoteBody) -> body.project)
+            .text("text", (body: NoteBody) -> body.text),
+        operation = (responses: Json) -> project_operation("previewNote", responses, [])
+    ).

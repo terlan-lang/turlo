@@ -1,0 +1,25 @@
+/** Serve one deployed file through a plugin-owned public route. */
+module gallery.Http.
+
+import std.collections.Map.
+import std.core.Result.Ok.
+import std.http.Router.
+import turlo.foundation.Extensions.{Extension, Package, Packages}.
+import turlo.routing.Routes.RouteSet.
+import turlo.http.PackageWeb.{AssetFile, Png}.
+
+type Gallery.
+
+impl Extension for Gallery {
+    (gallery: Gallery) contribute(): Package ->
+        Package("gallery").asset(AssetFile("images/icon.png", Png, "art/icon.png")).
+}.
+
+/** The client can request the public name without knowing the file location. */
+pub router(): Router ->
+    let environment = Map[String, String]();
+    when {
+        Ok(registry) <- Packages().add(Gallery).resolve(environment);
+        Ok(routes) <- registry.mount(RouteSet())
+    } else { _ -> Router() };
+    routes.mount(Router()).

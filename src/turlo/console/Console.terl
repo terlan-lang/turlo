@@ -1,0 +1,66 @@
+/** Run commands declared by the application bootstrap. Argument values are
+ * passed directly to callbacks and are never interpreted by a shell. */
+module turlo.console.Console.
+
+import std.collections.{List, Map}.
+import std.core.{Error, Int, Result, String, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.io.Console.{eprintln, println}.
+import std.io.File.
+import std.system.{Arguments, Environment}.
+import turlo.foundation.Application.{App, Bootstrap}.
+
+/** Copy only explicitly requested settings into the CLI startup snapshot. */
+settings(keys: List[String], values: Map[String, String]): Map[String, String] ->
+    when { [key | rest] <- keys } else { _ -> values };
+    case Environment.get(key) {
+        None -> settings(rest, values);
+        Some(value) ->
+            let updated = values;
+            let _set = updated.put(key, value);
+            settings(rest, updated)
+    }.
+
+/** Retain argument order and preserve empty arguments. */
+arguments(position: Int): List[String] ->
+    case Arguments.get(position) {
+        None -> [];
+        Some(value) -> [value | arguments(position + 1)]
+    }.
+
+/** With no command name, print registered names without invoking a command. */
+execute[S](app: App[S]): Result[Int, Error] ->
+    case Arguments.get(0) {
+        None -> let _printed = println(String.join(app.command_names(), "\n")); Ok(0);
+        Some("list") -> let _printed = println(String.join(app.command_names(), "\n")); Ok(0);
+        Some(name) -> app.dispatch(name, arguments(1))
+    }.
+
+/** Explicit process result for a packaged Terlan application. */
+pub type ExitStatus = {Atom["exit_status"], code: Int}.
+
+/** Boot once, dispatch the requested command and release application services.
+ * Invalid statuses and startup errors produce a diagnostic and status 1. */
+pub dispatch[C, S](plan: Bootstrap[C, S], keys: List[String]): ExitStatus ->
+    let environment = settings(keys, Map[String, String]());
+    let outcome = plan.run(environment, (app: App[S]) -> execute[S](app));
+    let status = case outcome {
+        Ok(code) -> if { code >= 0 and code <= 255 -> code; _ -> let _printed = eprintln("Command exit code outside 0..255"); 1 };
+        Err(error) -> let _printed = eprintln(error.message); 1
+    };
+    ExitStatus(status).
+
+/** Report a command result to a development script using the legacy launcher. */
+pub report(result: ExitStatus): Unit ->
+    when { Some(path) <- Environment.get("TURLO_COMMAND_STATUS") }
+    else { _ -> eprintln("Run this script through turlo command") };
+    let status = case result { ExitStatus(code) -> code };
+    case File.write_text(path, status.to_string()) {
+        Ok(_) -> Unit;
+        Err(_) -> eprintln("Could not report the command exit code")
+    }.
+
+/** Compatibility entry for scripts registered before native command builds. */
+pub run[C, S](plan: Bootstrap[C, S], keys: List[String]): Unit ->
+    report(dispatch(plan, keys)).

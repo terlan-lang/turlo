@@ -1,0 +1,242 @@
+#!/usr/bin/env -S terlc run
+/** Check grouped calculations against the shared inventory fixtures. */
+import inventory.{Product, Warehouse}.
+import postgres.Driver.connect.
+import std.core.{Option, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{QueryEvents, QueryListener, ExecutedQuery}.
+
+struct Trace { path: String }.
+
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** The scoped filter, threshold, projection and two ordering terms share one statement. */
+bindings(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path)));
+    let adjusted = Product.field_quantity().minus(1).times(2);
+    let groups = products.query().filter(Product.field_quantity().at_least(5)).group_by(Product.column_warehouse());
+    when {
+        Ok([west, main]) <- groups.having(adjusted.sum().at_least(16))
+            .order_by(adjusted.total(), descending = true).order_by(adjusted.mean()).select(adjusted.total());
+        Some(high) <- west.value;
+        Some(low) <- main.value;
+        true <- west.key == "west" and high.text() == "18" and main.key == "main" and low.text() == "16";
+        Ok(log) <- File.read_text(path)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    log.starts_with("11 SELECT ") and log.split("\n").length() == 2 and log.contains("$11")
+        and log.contains(" >= $5::bigint") and not log.contains("gamma") and not log.contains("16").
+
+/** Preserve exact totals beyond Int, empty inputs and typed average comparisons. */
+aggregates(pool: Pool): Bool ->
+    let quantity = Product.field_quantity();
+    let adjusted = quantity.plus(1);
+    let empty = quantity.plus(quantity.values([Product.by_code("absent")]).minimum());
+    let restored = Product.scalar(quantity.values([Product.by_code("absent")]).minimum()).coalesce(quantity);
+    let surplus = quantity.when_matching(quantity.greater_than(5), otherwise = 0);
+    let groups = Product.bind(pool, "gamma").query().group_by(Product.column_warehouse());
+    let large = Product.bind(pool, "report-order").query().group_by(Product.column_warehouse());
+    when {
+        Ok([bulk, small]) <- large.order_by(adjusted.total(), descending = true).select(adjusted.total());
+        Some(total) <- bulk.value;
+        true <- total.text() == "10000000000000000002" and small.key == "small";
+        Ok([west]) <- groups.having(adjusted.average().greater_than(6.0)).select(adjusted.mean());
+        true <- west.key == "west" and west.value == Some(6.5);
+        Ok([matched]) <- groups.having(restored.sum().greater_than(10)).select(restored.total());
+        Some(sum) <- matched.value;
+        true <- matched.key == "west" and sum.text() == "11";
+        Ok([winner, other]) <- groups.order_by(surplus.total(), descending = true).select(surplus.total());
+        Some(above) <- winner.value;
+        Some(below) <- other.value;
+        true <- winner.key == "west" and above.text() == "6" and other.key == "main" and below.text() == "0";
+        Ok([qualified]) <- groups.having(surplus.sum().greater_than(0)).select(surplus.total());
+        true <- qualified.key == "west";
+        Ok([first, last]) <- groups.order_by(empty.mean()).select(empty.total());
+        true <- first.key == "main" and first.value == None and last.value == None
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Count nulls, duplicates and conditional results across warehouse groups. */
+counts(pool: Pool): Bool ->
+    let groups = Product.bind(pool, "gamma").query().group_by(Product.column_warehouse());
+    let description = Product.field_description();
+    let label = description.coalesce("unknown");
+    let chosen = Product.field_backup().when_matching(Product.by_code("b"), otherwise = description);
+    let absent = Product.scalar(Product.field_quantity().values([Product.by_code("absent")]).minimum());
+    when {
+        Ok([west, main]) <- groups.order_by(label.distinct_count(), descending = true).select(label.distinct_count());
+        true <- main.key == "main" and main.value == 1 and west.key == "west" and west.value == 2;
+        Ok([winner]) <- groups.having(label.count_distinct().at_least(2))
+            .order_by(label.distinct_count(), descending = true).select(label.distinct_count());
+        true <- winner.key == "west" and winner.value == 2;
+        Ok([duplicates]) <- groups.having(label.count_distinct().equal_to(1)).select(label.non_null_count());
+        true <- duplicates.key == "main" and duplicates.value == 2;
+        Ok([first, last]) <- groups.having(chosen.count().at_least(1)).select(chosen.non_null_count());
+        true <- first.value == 1 and last.value == 1;
+        Ok([empty, present]) <- groups.select(description.non_null_count());
+        true <- empty.value == 0 and present.value == 1;
+        Ok([left, right]) <- groups.having(absent.count().equal_to(0)).select(absent.distinct_count());
+        true <- left.value == 0 and right.value == 0
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Preserve the input type and distinguish an empty string from an absent value. */
+extrema(pool: Pool): Bool ->
+    let groups = Product.bind(pool, "gamma").query().group_by(Product.column_warehouse());
+    let quantity = Product.field_quantity();
+    let adjusted = quantity.minus(6);
+    let text = Product.field_description();
+    let label = text.coalesce(Product.field_code());
+    let optional = Product.field_backup().when_matching(Product.by_code("absent"), otherwise = text);
+    let missing = Product.scalar(quantity.values([Product.by_code("absent")]).minimum());
+    when {
+        Ok([west, main]) <- groups.order_by(adjusted.highest(), descending = true).select(adjusted.highest());
+        true <- west.key == "west" and west.value == Some(0) and main.key == "main" and main.value == Some(-1);
+        Ok([winner]) <- groups.having(adjusted.maximum().at_least(0)).order_by(adjusted.lowest()).select(adjusted.lowest());
+        true <- winner.key == "west" and winner.value == Some(-1);
+        Ok([one, two]) <- groups.having(adjusted.minimum().equal_to(-1)).select(quantity.highest());
+        true <- one.value == Some(5) and two.value == Some(6);
+        Ok([alpha]) <- groups.having(label.minimum().equal_to("b")).order_by(label.lowest()).select(label.highest());
+        true <- alpha.key == "main" and alpha.value == Some("c");
+        Ok([beta]) <- groups.having(label.maximum().equal_to("d")).select(label.lowest());
+        true <- beta.key == "west" and beta.value == Some("");
+        Ok([empty, absent]) <- groups.order_by(optional.lowest()).select(optional.highest());
+        true <- empty.value == Some("") and absent.value == None;
+        Ok([nulls]) <- groups.having(optional.minimum().is_null()).select(text.lowest());
+        true <- nulls.key == "main" and nulls.value == None;
+        Ok([a, b]) <- groups.having(missing.maximum().is_null()).select(missing.lowest());
+        true <- a.value == None and b.value == None
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Decode an application record after the database has ordered the input columns. */
+report(pair: {Int, Option[Int]}): {labels: Int, maximum: Option[Int]} ->
+    let {labels, maximum} = pair;
+    {labels: labels, maximum: maximum}.
+
+/** Decode nested projections and check that all terms run in one scoped statement. */
+combined(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path)));
+    let groups = products.query().group_by(Product.column_warehouse());
+    let description = Product.field_description();
+    let adjusted = Product.field_quantity().plus(1);
+    let summary = description.coalesce("unknown").distinct_count().and_select(adjusted.highest()).map(report);
+    let measures = adjusted.total().and_select(adjusted.mean()).and_select(summary.and_select(description.lowest()));
+    when {
+        Ok([west, main]) <- groups.having(adjusted.minimum().at_least(6))
+            .order_by(summary, descending = true).select(measures);
+        true <- west.key == "west" and main.key == "main" and west.count == 2;
+        {{Some(total), Some(mean)}, {info, text}} <- west.value;
+        true <- total.text() == "13" and mean == 6.5 and info.labels == 2 and info.maximum == Some(7) and text == Some("");
+        {{Some(other), Some(average)}, {details, empty}} <- main.value;
+        true <- other.text() == "12" and average == 6.0 and details.labels == 1 and details.maximum == Some(6) and empty == None;
+        Ok(log) <- File.read_text(path)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    log.starts_with("9 SELECT ") and log.split("\n").length() == 2 and log.contains("$9")
+        and not log.contains("unknown") and not log.contains("gamma").
+
+/** A second mapper in the same module resolves its own metrics and conditions. */
+warehouses(pool: Pool): Bool ->
+    let revision = Warehouse.field_revision().plus(1);
+    let groups = Warehouse.bind(pool, "gamma").query().group_by(Warehouse.column_depot());
+    let pair = revision.lowest().and_select(Warehouse.field_label().highest());
+    let active = Warehouse.field_label().when_matching(Warehouse.by_label("Annex"));
+    when {
+        Ok([selected]) <- groups.having(active.count().equal_to(1)).select(Warehouse.field_label().null_if("Central").highest());
+        true <- selected.key == "west" and selected.value == Some("Annex");
+        Ok([first, second]) <- groups.order_by(pair).select(pair);
+        true <- first.key == "west" and first.value == {Some(2), Some("Annex")};
+        true <- second.key == "main" and second.value == {Some(2), Some("Central")};
+        Ok([main, west]) <- groups.having(revision.sum().at_least(2))
+            .order_by(revision.mean()).select(revision.total());
+        Some(total) <- main.value;
+        true <- main.key == "main" and west.key == "west" and total.text() == "2";
+        Ok([annex, central]) <- groups.having(revision.minimum().equal_to(2))
+            .order_by(Warehouse.field_label().lowest()).select(revision.highest());
+        true <- annex.key == "west" and annex.value == Some(2) and central.key == "main" and central.value == Some(2);
+        Ok([]) <- groups.having(revision.average().greater_than(2.0)).select(revision.mean())
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Order by normalized text and sum character counts after a nullable fallback. */
+labels(pool: Pool): Bool ->
+    let groups = Product.bind(pool, "gamma").query().group_by(Product.column_warehouse());
+    let label = Product.field_description().coalesce("  fox  ").trim().uppercase();
+    let size = label.length();
+    when {
+        Ok([main, west]) <- groups.order_by(label.lowest(), descending = true).select(size.total());
+        Some(letters) <- main.value;
+        Some(other) <- west.value;
+        true <- main.key == "main" and letters.text() == "6" and west.key == "west" and other.text() == "3";
+        Ok([only]) <- groups.having(size.sum().greater_than(3)).select(label.lowest())
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    only.key == "main" and only.value == Some("FOX").
+
+/** Count complete cases per product before summing by warehouse. */
+packing(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query().group_by(Product.column_warehouse());
+    let cases = Product.field_quantity().divided_by(3);
+    let loose = Product.field_quantity().remainder(3);
+    when {
+        Ok([west, main]) <- rows.having(cases.sum().at_least(2))
+            .order_by(loose.total()).select(cases.total());
+        Some(first) <- west.value;
+        Some(second) <- main.value;
+        true <- west.key == "west" and first.text() == "3";
+        true <- main.key == "main" and second.text() == "2";
+        Ok([only]) <- rows.having(loose.sum().greater_than(2)).select(cases.total())
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    only.key == "main" and only.value == main.value.
+
+/** Keep every warehouse while excluding ineligible products from each metric. */
+conditional_inputs(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    let groups = rows.group_by(Product.column_warehouse());
+    let quantity = Product.field_quantity();
+    let eligible = quantity.greater_than(5);
+    let chosen = quantity.when_matching(eligible);
+    let padded = quantity.when_matching(eligible, otherwise = 0);
+    let unknown = quantity.plus(1).when_matching(Product.field_description().equal_to(""));
+    let divisor = quantity.minus(5).null_if(0);
+    let guarded = quantity.divided_by(quantity.minus(5)).when_matching(eligible);
+    let absent = quantity.values([Product.by_code("absent")]).scalar();
+    let codes = Product.column_code();
+    when {
+        Ok([main, west]) <- groups.select(chosen.mean().and_select(padded.mean()));
+        true <- main.key == "main" and main.count == 2 and main.value == {None, Some(0.0)};
+        true <- west.key == "west" and west.count == 2 and west.value == {Some(6.0), Some(3.0)};
+        Ok([only]) <- groups.having(chosen.count().equal_to(0)).select(chosen.total());
+        true <- only.key == "main" and only.value == None;
+        Ok([first, last]) <- groups.order_by(chosen.non_null_count(), descending = true).select(chosen.distinct_count());
+        true <- first.key == "west" and first.value == 1 and last.value == 0;
+        Ok([{"a", Some(6)}, {"b", None}, {"c", None}, {"d", None}]) <- rows.select(codes, unknown);
+        Ok([{"a", None}, {"b", None}, {"c", None}, {"d", Some(6)}]) <- rows.select(codes, quantity.divided_by(divisor));
+        Ok([{"a", None}, {"b", None}, {"c", None}, {"d", Some(6)}]) <- rows.select(codes, guarded);
+        Ok(["d"]) <- rows.filter(quantity.null_if(5).is_not_null()).select(codes);
+        Ok(["a", "b", "c"]) <- rows.filter(quantity.null_if(quantity).is_null()).filter(chosen.is_null()).select(codes);
+        Ok(["a", "b", "c", "d"]) <- rows.filter(quantity.null_if(absent).equal_to(quantity)).select(codes);
+        Ok(["a"]) <- rows.filter(Product.field_description().null_if("").coalesce("missing").equal_to("missing")).filter(Product.by_code("a")).select(codes)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+verify(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-grouped-calculations")
+    } else { _ -> false };
+    let passed = bindings(pool, root + "/query") and aggregates(pool) and counts(pool) and extrema(pool)
+        and combined(pool, root + "/combined") and warehouses(pool) and packing(pool) and labels(pool)
+        and conditional_inputs(pool);
+    Directory.remove_all(root) == Ok(Unit) and passed.
+
+assert(verify());
+println("Grouped calculations, conditional inputs, guarded division, combined metrics, counts, extrema, totals, means, ordering and bindings passed").

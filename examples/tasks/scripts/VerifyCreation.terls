@@ -1,0 +1,116 @@
+#!/usr/bin/env -S terlc run
+/** Exercise generated actions with the task application's title and transactional outbox rules. */
+import std.core.{Error, Int, Option, Result, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, execute, query_one}.
+import std.http.{Request, Router}.
+import std.io.Console.println.
+import std.system.Environment.
+import postgres.Driver.connect.
+import tasks.Store.TaskCreated.
+import tasks.TaskRow.
+import turlo.auth.Members.BearerScope.
+import turlo.http.OpenApi.
+import turlo.database.PostgresSessions.{Created, Session, PooledSession}.
+import tasks.TaskRow.{NewTaskRow, TaskRowRecord}.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.RouteSet.
+import turlo.testing.TestClient.TestClient.
+
+/** Fail only after the real listener has recorded the second outbox event. */
+type RejectSecond.
+type RejectedEvent.
+impl Created[TaskRowRecord] for RejectSecond {
+    (listener: RejectSecond) created(connection: Connection, record: TaskRowRecord): Result[Unit, Error] ->
+        let real = TaskCreated;
+        when { Ok(_) <- real.created(connection, record) } else { Err(error) -> Err(error) };
+        if {
+            record.value.title == "second" -> Err(Error(RejectedEvent, "second event rejected"));
+            _ -> Ok(Unit)
+        }.
+}.
+
+/** Compare both tables before and after the application rejects the batch. */
+batch_rollback(pool: Pool): Bool ->
+    let sql = "SELECT (SELECT count(*) FROM tasks) AS tasks, (SELECT count(*) FROM task_outbox) AS events";
+    when {
+        Ok(Some(before)) <- query_one(pool, sql, []);
+        Ok(tasks) <- before.int("tasks");
+        Ok(events) <- before.int("events");
+        Err(Error {code: RejectedEvent, message: _}) <- TaskRow.create_many_with(PooledSession(pool),
+            [{project: "events-a", input: NewTaskRow("first")}, {project: "events-b", input: NewTaskRow("second")}], RejectSecond);
+        Ok(Some(current)) <- query_one(pool, sql, [])
+    } else { _ -> false };
+    current.int("tasks") == Ok(tasks) and current.int("events") == Ok(events).
+
+
+/** Inspect the two sides independently so an orphan task cannot pass a join-only assertion. */
+committed(pool: Pool): Bool ->
+    when {
+        Ok(Some(row)) <- query_one(pool,
+            "SELECT count(DISTINCT t.id) AS tasks, count(o.id) AS events FROM tasks t LEFT JOIN task_outbox o ON t.id = o.task_id AND o.kind = 'task.created' WHERE t.project = 'event-test'", []);
+        Ok(1) <- row.int("tasks");
+        Ok(1) <- row.int("events")
+    } else { _ -> false };
+    true.
+
+/** A generated title property must use the existing Unicode nonblank validation contract. */
+described(routes: RouteSet, path: String, method: String): Bool ->
+    when {
+        Ok(endpoint) <- OpenApi.paths(Json.object(), routes).get(path);
+        Ok(operation) <- endpoint.get(method);
+        Ok(body) <- operation.get("requestBody");
+        Ok(content) <- body.get("content");
+        Ok(media) <- content.get("application/json");
+        Ok(schema) <- media.get("schema");
+        Ok(properties) <- schema.get("properties");
+        Ok(title) <- properties.get("title")
+    } else { _ -> false };
+    title.to_string() == TaskRow.title_rule().property_schema().to_string().
+
+/** Use only the disposable database supplied by this test target. */
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    assert(batch_rollback(pool));
+    let guard = BearerScope(Some("event-test"), Some(Hash.sha256("event-token")));
+    let storage = Session(url = Some(url));
+    let routes = RouteSet().resource("/projects/:project/tasks",
+        TaskRow.crud_with("projects.tasks", "Task", guard, storage, TaskCreated));
+    assert(described(routes, "/projects/{project}/tasks", "post"));
+    assert(described(routes, "/projects/{project}/tasks/{id}", "patch"));
+    let client = TestClient(routes.mount(Router()));
+    let path = "/projects/event-test/tasks";
+    let headers = [{"authorization", "Bearer event-token"}];
+    let blank = Json.encode({title: "   "}).to_string();
+    assert(client.send(Request(path = path, method = "POST", headers = headers, body = blank)).status_code() == 422);
+    let valid = Json.encode({title: "  created  "}).to_string();
+    let result = client.send(Request(path = path, method = "POST", headers = headers, body = valid));
+    when {
+        true <- result.status_code() == 201;
+        Some(text) <- result.body_text();
+        Ok(body) <- Json.parse(text);
+        Ok(key) <- body.get("id");
+        Ok(id) <- key.as_int();
+        Ok(title) <- body.get("title");
+        Ok("created") <- title.as_string();
+        true <- committed(pool)
+    } else { _ -> false };
+    let member = path + "/" + id.to_string();
+    let empty = Json.encode({title: " ", revision: 1}).to_string();
+    assert(client.send(Request(path = member, method = "PATCH", headers = headers, body = empty)).status_code() == 422);
+    let edited = Json.encode({title: "  edited  ", revision: 1}).to_string();
+    let updated = client.send(Request(path = member, method = "PATCH", headers = headers, body = edited));
+    assert(updated.body_text() == Some(Json.encode({id: id, project: "event-test", title: "edited", revision: 2}).to_string()));
+    when { Ok(_) <- execute(pool, "ALTER TABLE task_outbox ADD CONSTRAINT event_rejected CHECK (false) NOT VALID", []) }
+    else { _ -> false };
+    let failed = client.send(Request(path = path, method = "POST", headers = headers, body = valid));
+    when { Ok(_) <- execute(pool, "ALTER TABLE task_outbox DROP CONSTRAINT event_rejected", []) }
+    else { _ -> false };
+    failed.status_code() == 503 and committed(pool).
+
+assert(run());
+println("Generated task title rules, transactional event creation and rollback passed").

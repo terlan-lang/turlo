@@ -1,0 +1,86 @@
+#!/usr/bin/env -S terlc run
+import std.collections.Map.
+import turlo.foundation.Extensions.{Extension, Package, Packages, RegistrationError}.
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import turlo.events.Events.{Dispatcher, Listener, EventQueue}.
+
+struct Packed { code: String }.
+struct Audit { path: String, tag: String }.
+struct Shipping { path: String }.
+type Refused.
+
+impl Listener[Packed] for Audit {
+    (audit: Audit) handle(event: Packed): Result[Unit, Error] ->
+        assert(File.append_text(audit.path, audit.tag + event.code) == Ok(Unit));
+        if {
+            audit.tag == "!" -> Err(Error(Refused, "listener"));
+            _ -> Ok(Unit)
+        }.
+}.
+
+impl EventQueue[Packed] for Shipping {
+    (store: Shipping) enqueue(event: Packed): Result[Unit, Error] ->
+        if {
+            event.code == "x" -> Err(Error(Refused, "queue"));
+            _ -> assert(File.append_text(store.path, "Q" + event.code) == Ok(Unit)); Ok(Unit)
+        }.
+}.
+
+impl Extension for Audit {
+    (audit: Audit) contribute(): Package -> Package("audit-" + audit.tag).
+}.
+
+registrations(audit: Audit): Dispatcher[Packed] ->
+    Dispatcher[Packed]().listen(audit).queued(Shipping(path = audit.path)).
+
+application(events: Dispatcher[Packed], path: String): Dispatcher[Packed] ->
+    events.listen(Audit(path = path, tag = "C")).
+
+plugins(path: String): Bool ->
+    let env = Map[String, String]();
+    let audit = Audit(path = path, tag = "a");
+    let first = Packages().listeners(audit, registrations);
+    let both = first.listeners(Audit(path = path, tag = "b"), registrations);
+    when {
+        Err(Error {code: RegistrationError}) <- first.listeners(audit, registrations).bootstrap(env);
+        Ok(plan) <- both.map((events: Dispatcher[Packed]) -> application(events, path)).bootstrap(env);
+        Ok(other) <- first.bootstrap(env);
+        Ok(app) <- plan.boot(env);
+        Ok(isolated) <- other.boot(env);
+        false <- File.exists(path);
+        Ok(_) <- app.services.value.dispatch(Packed(code = "1"));
+        Ok(_) <- isolated.services.value.dispatch(Packed(code = "2"));
+        Err(Error {code: Refused, message: "queue"}) <- app.services.value.dispatch(Packed(code = "x"));
+        Ok(_) <- isolated.shutdown();
+        Ok(_) <- app.shutdown()
+    } else { _ -> false };
+    File.read_text(path) == Ok("a1Q1b1Q1C1a2Q2ax").
+
+exercise(path: String): Bool ->
+    let empty = Dispatcher[Packed]();
+    let first = empty.listen(Audit(path = path, tag = "A"));
+    let queued = first.queued(Shipping(path = path));
+    let all = queued.listen(Audit(path = path, tag = "B"));
+    let failed = first.listen(Audit(path = path, tag = "!")).queued(Shipping(path = path));
+    when {
+        Ok(_) <- empty.dispatch(Packed(code = "0"));
+        false <- File.exists(path);
+        Ok(_) <- first.dispatch(Packed(code = "1"));
+        Ok(_) <- all.dispatch(Packed(code = "2"));
+        Err(Error {code: Refused, message: "listener"}) <- failed.dispatch(Packed(code = "3"));
+        Err(Error {code: Refused, message: "queue"}) <- all.dispatch(Packed(code = "x"));
+        Ok(_) <- all.dispatch(Packed(code = "2"))
+    } else { _ -> false };
+    File.read_text(path) == Ok("A1A2Q2B2A3!3AxA2Q2B2").
+
+run(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-events") } else { _ -> false };
+    let passed = exercise(root + "/log") and plugins(root + "/plugins");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Typed listeners, queue handoff, registration order, failures and explicit replay passed").

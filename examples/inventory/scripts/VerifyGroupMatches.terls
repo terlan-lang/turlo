@@ -1,0 +1,194 @@
+#!/usr/bin/env -S terlc run
+/** Compare each record with its group's aggregate inside a single paged join. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{NewProduct, ProductDescending}.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.{Option, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.http.Request.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Aggregates.Summary.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.Joins.{GreaterThan, LessThan, Equal, AtLeast, AtMost, NotEqual, MissingGroupOutput}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Record only SQL and parameter count. */
+struct Trace { path: String }.
+impl QueryListener for Trace {
+    (listener: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** A decoded application summary does not provide an SQL aggregate column. */
+synthetic(value: Int): Summary[Option[String], Option[Int]] ->
+    {key: Some("main"), count: 1, value: Some(value)}.
+
+comparisons(pool: Pool): Bool ->
+    let query = Product.bind(pool, "gamma").query();
+    let warehouse = Product.field_warehouse();
+    let quantity = Product.field_quantity();
+    let groups = warehouse.grouped();
+    let average = groups.avg_quantity();
+    when { Ok(page) <- Pagination().read(Request()) } else { _ -> false };
+    when {
+        Ok(items) <- query.join(page, warehouse, average, quantity, GreaterThan);
+        [high] <- items.body().data;
+        Some(item) <- high.related;
+        true <- item.value == Some(5.5) and high.record.key.code == "d";
+        Ok(maxima) <- query.join(page, warehouse, groups.max_quantity(), quantity, Equal);
+        true <- maxima.body().total == 3;
+        Ok(counts) <- query.join(page, warehouse, groups.count(), quantity, AtLeast);
+        true <- counts.body().total == 4;
+        Ok(sums) <- query.join(page, warehouse, groups.sum_quantity(), quantity, LessThan);
+        true <- sums.body().total == 4;
+        Ok(codes) <- query.join(page, warehouse, groups.min_code(), Product.field_code(), NotEqual);
+        true <- codes.body().total == 2;
+        Ok(nullable) <- query.join(page, warehouse, groups.min_description(), Product.field_description(), AtMost);
+        [valid] <- nullable.body().data;
+        true <- valid.record.key.code == "a";
+        Err(invalid) <- query.join(page, warehouse, warehouse.project(Product.column_quantity().map(synthetic)), quantity, Equal);
+        true <- invalid.code == MissingGroupOutput;
+        Err(unranked) <- query.order_by_group(warehouse, warehouse.project(Product.column_quantity().map(synthetic)));
+        true <- unranked.code == MissingGroupOutput
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Test both outer directions, including a group for which no row qualifies. */
+outer(pool: Pool): Bool ->
+    let query = Product.bind(pool, "gamma").query();
+    let warehouse = Product.field_warehouse();
+    let quantity = Product.field_quantity();
+    let average = warehouse.grouped().avg_quantity();
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(second) <- Pagination(default_size = 1).read(Request(query_string = "page=2"))
+    } else { _ -> false };
+    when {
+        Ok(left) <- query.left_join(page, warehouse, average, quantity, GreaterThan);
+        [a,b,c,d] <- left.body().data;
+        true <- a.related == None and b.related == None and c.related == None;
+        Some(summary) <- d.related;
+        true <- summary.key == Some("west");
+        Ok(right) <- query.right_join(second, warehouse, average, quantity, GreaterThan);
+        [unmatched] <- right.body().data;
+        None <- unmatched.record;
+        true <- right.body().total == 2 and unmatched.related.key == Some("main");
+        Ok(outside) <- query.join(second, warehouse, average, quantity, GreaterThan);
+        true <- outside.body().total == 1 and outside.body().data == []
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Adjacent integers above 2^53 must remain distinct when compared with their mean. */
+precision(pool: Pool): Bool ->
+    let products = Product.bind(pool, "group-precision");
+    let place = Product.field_warehouse();
+    let quantity = Product.field_quantity();
+    when { Ok(page) <- Pagination().read(Request()) } else { _ -> false };
+    when {
+        Ok(_) <- Warehouse.bind(pool, "group-precision").create(NewWarehouse("main", "Precision"));
+        Ok(_) <- products.create(NewProduct("low", "main").with_quantity(9007199254740992));
+        Ok(_) <- products.create(NewProduct("high", "main").with_quantity(9007199254740993));
+        Ok(result) <- products.query().join(page, place, place.grouped().avg_quantity(), quantity, GreaterThan);
+        [high] <- result.body().data;
+        Ok(compound) <- products.query().join(page, place, place.grouped().avg_quantity(),
+            quantity.against_group(GreaterThan).or_left(Product.by_code("absent")));
+        true <- compound.body().data == [high]
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    high.record.key.code == "high".
+
+/** Bind all filters before the page bounds and reuse the target across scopes. */
+statement(pool: Pool, path: String): Bool ->
+    let query = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path))).query().filter(Product.by_code("d"));
+    let place = Product.field_warehouse();
+    let quantity = Product.field_quantity();
+    let totals = place.grouped().sum_quantity();
+    when { Ok(page) <- Pagination().read(Request()) } else { _ -> false };
+    when {
+        Ok(filtered) <- place.grouped([quantity.at_least(5)]).having(Product.row_count().at_least(2));
+        Ok(report) <- query.join(page, place, filtered.avg_quantity(), quantity, GreaterThan);
+        true <- report.body().total == 1;
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 2 and sql.starts_with("6 WITH filtered")
+            and sql.contains("code IS NOT DISTINCT FROM $2") and sql.contains("quantity >= ($3)")
+            and sql.contains("HAVING count(*) >= $4") and sql.contains("AND p.__measure > r.__value::numeric")
+            and sql.contains("LIMIT $5 OFFSET $6") and not sql.contains("gamma");
+        Ok(alpha) <- Product.bind(pool, "alpha").query().join(page, place, totals, quantity, Equal);
+        Ok(beta) <- Product.bind(pool, "beta").query().join(page, place, totals, quantity, Equal);
+        [a] <- alpha.body().data;
+        [b] <- beta.body().data;
+        Some(zero) <- a.related;
+        Some(nine) <- b.related
+    } else { _ -> false };
+    zero.value == Some(0) and nine.value == Some(9).
+
+/** Keep the key outside the alternatives and bind each source in statement order. */
+compound(pool: Pool, path: String): Bool ->
+    let query = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path))).query()
+        .filter(Product.by_project("gamma"));
+    let key = Product.field_warehouse();
+    let quantity = Product.field_quantity();
+    let higher = quantity.against_group(GreaterThan);
+    let equal = quantity.against_group().and_left(Product.by_code("b"));
+    let below = Product.field_revision().against_group(LessThan);
+    let on = higher.or_on(equal).and_on(below).or_left(Product.by_code("a")).and_count(AtLeast, 2);
+    when { Ok(page) <- Pagination().read(Request()) } else { _ -> false };
+    when { Ok(second_page) <- Pagination(2).read(Request(query_string = "page=2")) } else { _ -> false };
+    when {
+        Ok(groups) <- key.grouped([quantity.at_least(5)]).having(Product.row_count().at_least(2));
+        Ok(matches) <- query.join(page, key, groups.avg_quantity(), on);
+        [a, b, d] <- matches.body().data;
+        true <- a.record.key.code == "a" and b.record.key.code == "b" and d.record.key.code == "d";
+        Some(west) <- a.related;
+        true <- west.key == Some("west");
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 2 and sql.starts_with("9 WITH filtered")
+            and sql.contains("r.__total >= $5") and sql.contains("quantity >= ($6)") and sql.contains("HAVING count(*) >= $7")
+            and sql.contains("LIMIT $8 OFFSET $9") and not sql.contains("gamma");
+        Ok(last) <- query.order_by(ProductDescending).join(second_page, key, groups.avg_quantity(), on);
+        true <- last.body().total == 3 and last.body().data == [a];
+        Ok(left) <- query.left_join(page, key, groups.avg_quantity(), on);
+        [_, _, c, _] <- left.body().data;
+        None <- c.related;
+        Ok(right) <- query.right_join(page, key, groups.avg_quantity(), higher.and_on(below));
+        [_, missing] <- right.body().data;
+        None <- missing.record;
+        true <- missing.related.key == Some("main");
+        Ok(blocked) <- query.right_join(page, key, groups.avg_quantity(), higher.and_count(GreaterThan, 2));
+        [first, second] <- blocked.body().data;
+        true <- first.record == None and second.record == None;
+        Ok(all) <- query.join(page, key, groups.avg_quantity(), higher.or_count(Equal, 2));
+        true <- all.body().total == 4;
+        Ok(text) <- query.join(page, key, groups.min_code(), Product.field_code().against_group().or_left(Product.by_code("c")));
+        true <- text.body().total == 3;
+        Ok(counts) <- Warehouse.bind(pool, "gamma").query().join(page, Warehouse.field_depot(), groups.count(),
+            Warehouse.field_revision().against_group(LessThan).and_left(Warehouse.by_label("Central")));
+        [main] <- counts.body().data;
+        true <- main.record.key.depot == "main";
+        Ok(sums) <- query.join(page, key, groups.sum_quantity(), higher.or_on(below));
+        true <- sums.body().total == 4;
+        Ok(foreign) <- Product.bind(pool, "beta").query().join(page, key, groups.avg_quantity(), on);
+        true <- foreign.body().total == 0;
+        Err(invalid) <- query.join(page, key, key.project(Product.column_quantity().map(synthetic)), higher);
+        true <- invalid.code == MissingGroupOutput
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-group-matches")
+    } else { _ -> false };
+    let passed = comparisons(pool) and outer(pool) and precision(pool) and statement(pool, root + "/sql")
+        and compound(pool, root + "/compound");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Typed group comparisons, exact numeric means, outer joins, scope, binding order and pagination passed").

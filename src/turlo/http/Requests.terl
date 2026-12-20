@@ -1,0 +1,232 @@
+/** Compose typed HTTP sources and derive an OpenAPI operation from the same contract. */
+module turlo.http.Requests.
+
+import std.collections.List.
+import std.core.{Option, Result}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import std.net.Uri.
+import turlo.validation.Input.{MalformedJson, InvalidFields, error_response}.
+import turlo.validation.JsonRules.Rule.
+import turlo.http.Multipart.
+import turlo.http.Multipart.{Form, Limits, Upload}.
+import turlo.http.OpenApi.
+import turlo.http.Parameters.QueryParameter.
+import turlo.http.Parameters.PathParameter.
+import turlo.http.Parameters.
+import turlo.http.Parameters.{Parameter, ParameterCodec}.
+import turlo.routing.Routes.{Method, Route}.
+import turlo.validation.Validation.{FieldError, Validation, error_schema}.
+
+/** Shared parsed body for a single request. */
+struct Sources { request: Request, json: Json, form: Option[Form], pairs: List[{String, String}] }.
+
+/** One typed input with ordered parameters and a single body encoding. */
+pub struct Contract[T] {
+    #decode: (Sources) -> Result[T, Validation],
+    #parameters: List[Json],
+    #media: String,
+    #schemas: List[Json],
+}.
+
+/** Carry the decoder and its ordered OpenAPI inputs through composition. */
+constructor Contract[T] {
+    /** Bind decoding and documentation together. */
+    (read: (Sources) -> Result[T, Validation], parameters: List[Json], media: String, schemas: List[Json]): Contract[T] ->
+        Contract { #decode: read, #parameters: parameters, #media: media, #schemas: schemas }
+}.
+
+/** Preserve a scalar error's source even when two inputs share a name. */
+scalar[T](result: Result[T, FieldError], source: String): Result[T, Validation] ->
+    case result {
+        Ok(value) -> Ok(value);
+        Err(error) -> Err(Validation(errors = [FieldError(field = source + "." + error.field,
+            code = error.code, message = error.message)]))
+    }.
+
+/** Describe a scalar body field without generating a second request body. */
+body_field[T](name: String, media: String, schema: Json, decode: (Sources) -> Result[T, Validation]): Contract[T] ->
+    Contract { #decode: decode, #parameters: [], #media: media,
+        #schemas: [OpenApi.object_schema(Json.object().put(name, schema), [name])] }.
+
+/** Bind a required path or query parameter. */
+parameter[C, T](field: Parameter, source: String, codec: ParameterCodec[C, T]): Contract[T] ->
+    Contract[T]((s: Sources) -> scalar[T](field.required(s.request, codec), source),
+        [field.document(codec)], "", []).
+
+/** Require a matched path capture and report errors under path.name. */
+pub path[C, T](name: String, codec: ParameterCodec[C, T]): Contract[T] ->
+    parameter[C, T](PathParameter(name), "path", codec).
+
+/** Require a query value. The final occurrence wins for repeated keys. */
+pub query[C, T](name: String, codec: ParameterCodec[C, T]): Contract[T] ->
+    parameter[C, T](QueryParameter(name), "query", codec).
+
+/** Allow omission and validate the final value if the query key occurs repeatedly. */
+pub optional_query[C, T](name: String, codec: ParameterCodec[C, T]): Contract[Option[T]] ->
+    let field = QueryParameter(name);
+    Contract[Option[T]]((s: Sources) -> scalar[Option[T]](field.optional(s.request, codec), "query"),
+        [field.document(codec, false)], "", []).
+
+/** Require a URL-encoded body field and report errors under form.name. */
+pub form[C, T](name: String, codec: ParameterCodec[C, T]): Contract[T] ->
+    body_field[T](name, "application/x-www-form-urlencoded", codec.parameter_schema(),
+        (s: Sources) -> scalar[T](Parameters.required_form(s.pairs, name, codec), "form")).
+
+/** Decode one JSON document using the rule's original indexed field paths. */
+pub type JsonBody[T] = Contract[T].
+
+/** Keep the JSON rule and its request schema together. */
+pub constructor JsonBody[T] {
+    /** Use one rule for decoding and schema generation. */
+    (rule: Rule[T]): JsonBody[T] ->
+        Contract[T]((s: Sources) -> rule.read(s.json), [],
+            "application/json", [rule.schema()])
+}.
+
+/** Require exactly one multipart text field. */
+pub part[C, T](name: String, codec: ParameterCodec[C, T]): Contract[T] ->
+    body_field[T](name, "multipart/form-data", codec.parameter_schema(),
+        (s: Sources) -> case s.form {
+            Some(data) -> scalar[T](data.required(name, codec), "multipart");
+            None -> scalar[T](Err(FieldError(field = name, code = "required")), "multipart")
+        }).
+
+/** Require exactly one binary upload and expose its binary format to OpenAPI clients. */
+pub type FilePart = Contract[Upload].
+
+/** Describe an uploaded file as a binary multipart field. */
+pub constructor FilePart {
+    /** Require the named upload in a multipart form. */
+    (name: String): FilePart ->
+        body_field[Upload](name, "multipart/form-data", Json.encode({"type": "string", format: "binary"}),
+            (s: Sources) -> case s.form {
+                Some(data) -> scalar[Upload](data.file(name), "file");
+                None -> scalar[Upload](Err(FieldError(field = name, code = "required")), "file")
+            })
+}.
+
+/** Invoke the typed decoder without reading the body again. */
+decode[T](contract: Contract[T], sources: Sources): Result[T, Validation] ->
+    let read = contract.#decode;
+    read(sources).
+
+/** Accumulate sibling failures and build a value only on complete success. */
+join[T, U, V](left: Contract[T], right: Contract[U], build: (T, U) -> V, sources: Sources): Result[V, Validation] ->
+    let first = decode(left, sources);
+    let second = decode(right, sources);
+    case first {
+        Ok(a) -> case second { Ok(b) -> Ok(build(a, b)); Err(report) -> Err(report) };
+        Err(a) -> case second {
+            Ok(_) -> Err(a);
+            Err(b) -> Err(Validation(errors = a.errors.concat(b.errors)))
+        }
+    }.
+
+/** Combine two inputs in declaration order. Use one body encoding per endpoint. */
+pub (left: Contract[T]) combine[U, V](right: Contract[U], build: (T, U) -> V): Contract[V] ->
+    let media = if {
+        left.#media == "" -> right.#media;
+        right.#media == "" or left.#media == right.#media -> left.#media;
+        _ -> "conflict"
+    };
+    Contract[V]((s: Sources) -> join[T, U, V](left, right, build, s),
+        left.#parameters.concat(right.#parameters), media,
+        left.#schemas.concat(right.#schemas)).
+
+/** Override matching messages without discarding original field names or codes. */
+custom[T](contract: Contract[T], sources: Sources, code: String, text: String): Result[T, Validation] ->
+    case decode(contract, sources) {
+        Ok(value) -> Ok(value);
+        Err(report) -> Err(Validation(errors = [if {
+            error.code == code -> FieldError(field = error.field, code = code, message = text);
+            _ -> error
+        } | error <- report.errors]))
+    }.
+
+/** Set the display message for one code in this part of the request contract. */
+pub (contract: Contract[T]) message(code: String, text: String): Contract[T] ->
+    Contract[T]((s: Sources) -> custom[T](contract, s, code, text),
+        contract.#parameters, contract.#media, contract.#schemas).
+
+/** Parse the selected body once before validating individual fields. */
+sources(request: Request, media: String, limits: Limits): Result[Sources, Response] ->
+    if {
+        media == "conflict" -> Err(Response().with_status(500).json({error: "invalid_request_contract"}));
+        media == "multipart/form-data" -> case limits.read(request) {
+            Err(reason) -> Err(Multipart.error_response(reason));
+            Ok(data) -> Ok(Sources(request = request, json = Json.null(), form = Some(data), pairs = []))
+        };
+        media == "" -> Ok(Sources(request = request, json = Json.null(), form = None, pairs = []));
+        _ ->
+            when {
+                Some(header) <- request.header("content-type");
+                [kind | _] <- header.split(";");
+                true <- kind.trim().lowercase() == media
+            } else { _ -> Err(Response().with_status(415).json({error: "unsupported_media_type"})) };
+            if {
+                media == "application/json" -> case request.body_json() {
+                    Err(_) -> Err(error_response(MalformedJson));
+                    Ok(body) -> Ok(Sources(request = request, json = body, form = None, pairs = []))
+                };
+                _ -> Ok(Sources(request = request, json = Json.null(), form = None,
+                    pairs = Uri.query_pairs(request.body_text())))
+            }
+    }.
+
+/** Read a typed value or return a safe HTTP failure. Pass upload limits for multipart bodies. */
+pub (contract: Contract[T]) read_limited(request: Request, limits: Limits): Result[T, Response] ->
+    when { Ok(data) <- sources(request, contract.#media, limits) } else { Err(response) -> Err(response) };
+    case decode(contract, data) {
+        Ok(value) -> Ok(value);
+        Err(report) -> Err(error_response(InvalidFields(report)))
+    }.
+
+/** Use the framework's default upload limits for a typed request. */
+pub (contract: Contract[T]) read(request: Request): Result[T, Response] ->
+    contract.read_limited(request, Limits()).
+
+/** Retain application-specific responses for statuses that have already been described. */
+response(responses: Json, code: String, description: String, schema: Json): Json ->
+    case responses.get(code) {
+        Ok(_) -> responses;
+        Err(_) -> responses.put(code, OpenApi.response(description, schema))
+    }.
+
+/** Include only failures applicable to the selected body encoding. */
+failures(responses: Json, media: String): Json ->
+    let fields = response(responses, "422", "Invalid fields", error_schema());
+    when { true <- media != "" } else { _ -> fields };
+    let error = OpenApi.object_schema(Json.encode({error: OpenApi.typed("string")}), ["error"]);
+    let unsupported = response(fields, "415", "Unsupported media type", error);
+    when { true <- media != "application/x-www-form-urlencoded" } else { _ -> unsupported };
+    let malformed = response(unsupported, "400", "Malformed request body", error);
+    when { true <- media == "multipart/form-data" } else { _ -> malformed };
+    response(response(malformed, "413", "Upload limit exceeded", error), "503", "Upload unavailable", error).
+
+/** Add parameters, body and validation responses to an operation without invoking application code. */
+pub (contract: Contract[T]) describe(operation: Json): Json ->
+    let media = contract.#media;
+    when { true <- media != "conflict" } else {
+        _ -> Json.encode({responses: {"500": {description: "Incompatible request body encodings"}}})
+    };
+    let snapshot = OpenApi.copy_operation(operation);
+    let responses = case snapshot.get("responses") { Ok(existing) -> existing; Err(_) -> Json.object() };
+    let base = snapshot.put("responses", failures(responses, media));
+    let params = if {
+        contract.#parameters.is_empty() -> base;
+        _ -> base.put("parameters", contract.#parameters)
+    };
+    when { true <- media != "" } else { _ -> params };
+    let schema = case contract.#schemas { [one] -> one; many -> Json.encode({allOf: many}) };
+    params.put("requestBody", {required: true, content: Json.object().put(media, {schema: schema})}).
+
+/** Mount a typed action and defer OpenAPI export. Only fully decoded values reach the action. */
+pub (contract: Contract[T]) route(method: Method, path: String, operation: Json, action: (T) -> Response): Route ->
+    let snapshot = OpenApi.copy_operation(operation);
+    Route(method, path, (request: Request) -> case contract.read(request) {
+        Ok(value) -> action(value);
+        Err(response) -> response
+    }, () -> contract.describe(snapshot)).

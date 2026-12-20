@@ -1,0 +1,115 @@
+#!/usr/bin/env -S terlc run
+/** Load relationships once per visible batch and retain the original navigation. */
+import inventory.{Product, Warehouse}.
+import inventory.Warehouse.WarehouseRecord.
+import inventory.Product.{ProductRecord, ProductRelations}.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.crypto.Entropy.
+import std.db.Postgres.Pool.
+import std.encoding.Base64.
+import std.http.Request.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.{Pagination, InvalidPageResult}.
+import turlo.orm.Records.
+import turlo.orm.CursorPages.CursorPages.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Trace only the queries performed by the loader. */
+struct Trace { path: String }.
+
+impl QueryListener for Trace {
+    /** Keep one line per query without recording SQL or parameters. */
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, "read\n") == Ok(Unit));
+        Unit.
+}.
+
+/** Preserve application failure details through the cursor wrapper. */
+type Refused.
+
+/** A failed batch has no partially loaded page. */
+refuse(rows: List[ProductRecord]): Result[List[String], Error] ->
+    Err(Error(Refused, "no access")).
+
+/** The result deliberately omits the ordering key. */
+label(row: ProductRelations): String ->
+    case row.warehouse { Some(site) -> site.value.label; _ -> "missing" }.
+
+/** Counted and simple reads should issue just one warehouse query each. */
+offsets(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma");
+    let loader = products.observing(QueryEvents().listen(Trace(path = path)));
+    let query = products.query();
+    when {
+        Ok(page) <- Pagination(2).read(Request(path = "/stock"));
+        Ok(counted) <- query.fetch(page);
+        Ok(full) <- counted.load((rows: List[ProductRecord]) -> loader.load_links(rows, [Product.warehouse_link()]));
+        true <- full.scroll() == counted.scroll() and full.body().total == 4;
+        ["Annex", "Central"] <- full.map(label).body().data;
+        Ok(window) <- query.simple(page);
+        Ok(simple) <- page.navigation(window);
+        Ok(loaded) <- simple.load((rows: List[ProductRecord]) -> loader.load_links(rows, [Product.warehouse_link()]));
+        true <- loaded.scroll() == simple.scroll() and loaded.scroll().next_page == Some(2);
+        ["Annex", "Central"] <- loaded.map(label).body().data;
+        Ok("read\nread\n") <- File.read_text(path)
+    } else { _ -> false };
+    true.
+
+/** Follow both encrypted boundaries after changing the result type. */
+cursors(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma");
+    let query = products.query();
+    let pages = CursorPages(Base64.encode_url_unpadded_bytes(Entropy.bytes(32)), default_size = 1);
+    when {
+        Ok(first) <- query.paginate(Request(), pages);
+        Some(next) <- first.next_cursor;
+        Ok(middle) <- query.paginate(Request(query_string = "cursor=" + next), pages);
+        Ok(loaded) <- middle.load((rows: List[ProductRecord]) -> products.load_links(rows, [Product.warehouse_link()]));
+        ["Central"] <- loaded.map(label).data;
+        true <- loaded.scroll() == middle.scroll() and loaded.next_page_url == middle.next_page_url;
+        true <- loaded.prev_page_url == middle.prev_page_url and loaded.path == middle.path;
+        Some(previous) <- loaded.prev_cursor;
+        Some(following) <- loaded.next_cursor;
+        Ok(back) <- query.paginate(Request(query_string = "cursor=" + previous), pages);
+        Ok(ahead) <- query.paginate(Request(query_string = "cursor=" + following), pages);
+        [third] <- ahead.data;
+        true <- back.data == first.data and third.key.code == "c";
+        Err(failure) <- middle.load(refuse);
+        true <- failure == Error(Refused, "no access");
+        Err(Error {code: InvalidPageResult, message: _}) <- middle.load((rows: List[ProductRecord]) -> Ok([1, 2]));
+        Ok(empty) <- query.filter(Product.by_code("absent")).paginate(Request(), pages);
+        Ok(blank) <- empty.load(refuse)
+    } else { _ -> false };
+    blank.data == [] and blank.scroll() == empty.scroll().
+
+/** Replace each warehouse with a filtered count while retaining the warehouse total. */
+counts(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma");
+    when {
+        Ok(page) <- Pagination(2).read(Request());
+        Ok(sites) <- Warehouse.bind(pool, "gamma").query().fetch(page);
+        Ok(result) <- sites.load((rows: List[WarehouseRecord]) ->
+            products.count_for_warehouse(Records.keys(rows), [Product.by_quantity(5)]))
+    } else { _ -> false };
+    result.body().data == [2, 1] and result.body().total == 2 and result.scroll() == sites.scroll().
+
+/** Exercise migrated PostgreSQL fixtures with a fresh cursor key. */
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-page-loads")
+    } else { _ -> false };
+    assert(offsets(pool, root + "/reads"));
+    assert(cursors(pool));
+    assert(counts(pool));
+    Directory.remove_all(root) == Ok(Unit).
+
+assert(run());
+println("Counted, simple and encrypted cursor page loaders passed").

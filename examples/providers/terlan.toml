@@ -1,0 +1,16 @@
+[package]
+name = "providers"
+version = "0.1.0"
+
+[build]
+source_roots = ["src"]
+artifact = "terlan-vm"
+
+[dependencies]
+turlo = { path = "../.." }
+turlo-mail = { path = "../../packages/mail" }
+turlo-notifications = { path = "../../packages/notifications" }
+turlo-cache = { path = "../../packages/cache" }
+turlo-storage = { path = "../../packages/storage" }
+turlo-flags = { path = "../../packages/flags" }
+status-extension = { path = "../status-extension" }

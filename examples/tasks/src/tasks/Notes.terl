@@ -1,0 +1,12 @@
+/** Project-scoped note actions. */
+module tasks.Notes.
+
+import std.core.Result.
+import std.core.Result.Ok.
+import tasks.Contracts.{NoteBody, NoteDraft}.
+import tasks.Access.ProjectEditor.
+import turlo.http.Problems.JsonProblem.
+
+/** Return the authenticated project and original validated text without storage. */
+pub preview(editor: ProjectEditor, draft: NoteDraft): Result[NoteBody, JsonProblem] ->
+    Ok({project: editor.project, text: draft.text}).

@@ -1,0 +1,52 @@
+#!/usr/bin/env -S terlc run
+/** Check sequence continuity, explicit provider replacement and replay. */
+import std.core.Result.{Ok, Err}.
+import std.io.Console.println.
+import turlo.orm.Factories.{Fixtures, Factory, Choices, Fake, Numbers, InvalidSeed, InvalidCount, UniqueExhausted}.
+import turlo.orm.Temporal.ReferenceTime.
+
+/** A test application can replace its clock without resetting generated keys. */
+accounts(clock: ReferenceTime, seed: Int): Factory[{email: String, created: Int, score: Int}] ->
+    Numbers(1, 100).sample(seed).map((fake: Fake, score: Int) ->
+        {email: fake.email(), created: clock.unix_milliseconds(), score: score}).
+
+/** Keep a finite vocabulary independent of the chosen prefix. */
+codes(prefix: String, _seed: Int): Factory[String] ->
+    Choices("a", "a", "b", "c").unique().map((fake: Fake, code: String) -> prefix + code).
+
+/** Empty or invalid requests must avoid constructing the provider. */
+unused(_prefix: String, _seed: Int): Factory[String] ->
+    assert(false);
+    Choices("unused").cycle().
+
+verify(): Bool ->
+    let original = Fixtures(ReferenceTime(0), 46);
+    let source = Fixtures("old-");
+    when {
+        Ok(first) <- original.take(accounts, 2);
+        Ok(second) <- first.rest.with_provider(ReferenceTime(1000000)).take(accounts);
+        [a, b] <- first.values;
+        [c] <- second.values;
+        true <- [a.email, b.email, c.email] == ["user1@example.test", "user2@example.test", "user3@example.test"];
+        true <- a.created == 0 and b.created == 0 and c.created == 1;
+        true <- Numbers(1, 100).sample(46).drafts(3) == Ok([a.score, b.score, c.score]);
+        Ok(replay) <- original.take(accounts, 2);
+        true <- replay.values == first.values;
+        Err(InvalidCount) <- source.take(unused, 1001);
+        Err(InvalidCount) <- source.take(unused, -1);
+        Err(InvalidSeed) <- Fixtures("bad", -1).take(unused);
+        Ok(empty) <- source.take(unused, 0);
+        true <- empty.values == [];
+        Ok(start) <- empty.rest.take(codes, 2);
+        true <- start.values == ["old-a", "old-b"];
+        Err(UniqueExhausted) <- start.rest.take(codes, 2);
+        Ok(last) <- start.rest.with_provider("new-").take(codes);
+        true <- last.values == ["new-c"];
+        Err(UniqueExhausted) <- last.rest.take(codes);
+        Ok(other) <- first.rest.with_provider("typed-").take(codes);
+        true <- other.values == ["typed-c"]
+    } else { _ -> false };
+    true.
+
+assert(verify());
+println("Shared fixture positions, typed settings, replay and exhaustion passed").

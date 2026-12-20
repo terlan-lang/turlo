@@ -1,0 +1,28 @@
+
+/** Find the optional __MODEL__ for a scoped __RELATED__ key through __LINK__.
+ * An excluded, foreign or absent record returns None. */
+pub (mapper: __MODEL__Mapper) find_for___LINK__(key: __RELATED__Key, matching: List[__MODEL__Filter] = []): Result[Option[__MODEL__Record], Error] ->
+    when { Ok(items) <- mapper.one_for___LINK__([key], matching) } else { Err(error) -> Err(error) };
+    case items {
+        [item] -> Ok(item);
+        _ -> Err(Error(InvalidRelationshipSlot, "Expected one relationship slot"))
+    }.
+
+/** Fetch at most one __MODEL__ per __RELATED__ key in one read. Preserve
+ * duplicate keys and missing slots. Empty input skips the database. */
+pub (mapper: __MODEL__Mapper) one_for___LINK__(keys: List[__RELATED__Key], matching: List[__MODEL__Filter] = []): Result[List[Option[__MODEL__Record]], Error] ->
+    when { Ok(groups) <- mapper.for___LINK__(keys, matching) } else { Err(error) -> Err(error) };
+    singular(groups).
+
+/** Follow the unique inverse of __LINK__ in one batch. Return None for
+ * unmatched parents and preserve the caller's scope and transaction. */
+pub child_via___LINK__(matching: List[__MODEL__Filter] = []): RelationshipPath[__SCOPE_TYPE__, __RELATED__Record, __MODEL__Record] ->
+    RelationshipPath[__SCOPE_TYPE__, __RELATED__Record, __MODEL__Record](
+        (context: Context[__SCOPE_TYPE__], rows: List[__RELATED__Record]) ->
+            bind(context.target, context.scope).observing(context.events).one_for___LINK__([row.key | row <- rows], matching)).
+
+/** Batch the unique inverse of __LINK__ and load the selected nested links.
+ * Retain one optional result per input key, in input order. */
+pub (builder: __MODEL__RelationsQuery) load_one_for___LINK__(keys: List[__RELATED__Key]): Result[List[Option[__MODEL__Relations]], Error] ->
+    when { Ok(groups) <- builder.load_for___LINK__(keys) } else { Err(error) -> Err(error) };
+    singular(groups).

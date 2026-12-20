@@ -1,0 +1,102 @@
+#!/usr/bin/env -S terlc run
+/** Check the static SQL equivalent of the inventory mapper's scoped merge. */
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.Ok.
+import std.io.Console.println.
+
+/** The stored row after a successful insert or revision-checked increment. */
+struct Balance { units: Int, revision: Int }.
+
+/** Merge incoming stock only when the stored revision matches the caller's. */
+receive_stock(project: String, units: Int, expected: Int): Result[List[Balance], Error] ->
+    sql[Balance] {
+        INSERT INTO products AS stored (project, code, warehouse, quantity)
+        VALUES (${project}, 'merge-probe', 'main', ${units})
+        ON CONFLICT (code, project) DO UPDATE SET
+            quantity = stored.quantity + EXCLUDED.quantity,
+            revision = stored.revision + 1
+        WHERE stored.revision = ${expected}
+        RETURNING stored.quantity AS units, stored.revision
+    }.
+
+/** A duplicate must leave the existing stock untouched. */
+create_stock(project: String): Result[List[Balance], Error] ->
+    sql[Balance] {
+        INSERT INTO products (project, code, warehouse)
+        VALUES (${project}, 'merge-probe', 'main')
+        ON CONFLICT ON CONSTRAINT products_pkey DO NOTHING
+        RETURNING quantity AS units, revision
+    }.
+
+/** Bind a reordered batch with explicit conversion of a textual count. */
+seed_stock(project: String, units: String): Result[List[Balance], Error] ->
+    sql[Balance] {
+        INSERT INTO products (warehouse, quantity, project, code) VALUES
+            ('main', ${units}::bigint, ${project}, 'batch-one'),
+            ('west', ${units}::bigint, ${project}, 'batch-two')
+        RETURNING quantity AS units, revision
+    }.
+
+/** Select a scoped batch with inclusive bounds and a minimum revision. */
+matching_stock(project: String, first_code: String, second_code: String, low: Int, high: Int, version: Int): Result[List[Balance], Error] ->
+    sql[Balance] {
+        SELECT p.quantity AS units, p.revision FROM products AS p
+        WHERE p.project IS NOT DISTINCT FROM ${project}
+          AND p.code IN (${first_code}, ${second_code})
+          AND p.quantity BETWEEN ${low} AND ${high}
+          AND ${version} <= p.revision
+    }.
+
+/** Apply one integer binding to both rows and return their stored balances. */
+adjust_stock(project: String, units: Int): Result[List[Balance], Error] ->
+    sql[Balance] {
+        UPDATE products SET quantity = (${units})
+        WHERE project = ${project} AND code IN ('batch-one', 'batch-two')
+        RETURNING quantity AS units, revision
+    }.
+
+/** Remove the two probe rows after verifying their stored values. */
+clear_stock(project: String): Result[List[Balance], Error] ->
+    sql[Balance] {
+        DELETE FROM products WHERE project = ${project} AND code IN ('batch-one', 'batch-two')
+        RETURNING quantity AS units, revision
+    }.
+
+/** Inspect and remove only the scoped probe row. */
+finish(project: String): Result[List[Balance], Error] ->
+    sql[Balance] {
+        DELETE FROM products WHERE project = ${project} AND code = 'merge-probe'
+        RETURNING quantity AS units, revision
+    }.
+
+verify(): Bool ->
+    when {
+        Ok([initial]) <- receive_stock("gamma", 3, 1);
+        true <- initial.units == 3 and initial.revision == 1;
+        Ok([]) <- create_stock("gamma");
+        Ok([other]) <- create_stock("alpha");
+        true <- other.units == 0 and other.revision == 1;
+        Ok([updated]) <- receive_stock("gamma", 5, 1);
+        true <- updated.units == 8 and updated.revision == 2;
+        Ok([]) <- receive_stock("gamma", 7, 1);
+        Ok([stored]) <- finish("gamma");
+        Ok([untouched]) <- finish("alpha");
+        Ok([first, second]) <- seed_stock("gamma", "12");
+        true <- first.units == 12 and first == second;
+        Ok([a, b]) <- matching_stock("gamma", "batch-one", "batch-two", 12, 12, 1);
+        true <- a == first and b == second;
+        Ok([]) <- matching_stock("alpha", "batch-one", "batch-two", 12, 12, 1);
+        Ok([]) <- matching_stock("gamma", "batch-one", "batch-two", 12, 12, 2);
+        Ok([one, two]) <- adjust_stock("gamma", 7);
+        true <- one.units == 7 and one == two;
+        Ok([]) <- matching_stock("gamma", "batch-one", "batch-two", 8, 12, 1);
+        Ok([single]) <- matching_stock("gamma", "missing", "batch-two", 1, 7, 1);
+        true <- single == two;
+        Ok([left, right]) <- clear_stock("gamma");
+        true <- left == one and right == two
+    } else { _ -> false };
+    stored == updated and untouched == other.
+
+assert(verify());
+println("Typed upserts, scoped batches, bound filters, explicit casts and updates passed").

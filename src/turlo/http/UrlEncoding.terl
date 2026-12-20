@@ -1,0 +1,25 @@
+/** Shared escaping for route segments and query parameters. */
+module turlo.http.UrlEncoding.
+
+import std.core.String.
+
+/** Escape one UTF-8 path segment or query component without encoding separators supplied by the caller. */
+pub component(value: String): String -> encode_segment(value, 0).
+
+/** Percent-encode UTF-8 bytes outside the unreserved set, including slashes inside a single
+ * capture.
+ */
+encode_segment(value: String, index: Int): String ->
+    if {
+        index >= value.byte_size() -> "";
+        _ ->
+            let byte = value.utf8_byte_at(index);
+            let unreserved = (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122)
+                or (byte >= 48 and byte <= 57) or byte == 45 or byte == 46 or byte == 95 or byte == 126;
+            let hex = "0123456789ABCDEF";
+            let encoded = if {
+                unreserved -> value.utf8_slice(index, 1);
+                _ -> "%" + hex.utf8_slice(byte / 16, 1) + hex.utf8_slice(byte rem 16, 1)
+            };
+            encoded + encode_segment(value, index + 1)
+    }.

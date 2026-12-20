@@ -1,0 +1,3 @@
+module fixtures.MissingValueRule.
+import turlo.validation.Validation.Validation.
+pub invalid(): Validation -> Validation().check("title", "example", 42).

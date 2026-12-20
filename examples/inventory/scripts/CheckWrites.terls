@@ -1,0 +1,132 @@
+#!/usr/bin/env -S terlc run
+/** Check generated public write contracts without credentials or a database. */
+import inventory.{Delivery, Http, Product, Profile, Warehouse}.
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.crypto.Hash.
+import std.http.Request.
+import turlo.auth.Members.BearerScope.
+import turlo.http.OpenApi.
+import turlo.orm.Timestamps.
+import turlo.database.PostgresSessions.Session.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.RouteSet.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.io.Console.println.
+
+/** Navigate the exported document and fail assertions for missing paths. */
+field(value: Json, path: List[String]): Json ->
+    case path {
+        [] -> value;
+        [key | rest] -> case value.get(key) {
+            Ok(child) -> field(child, rest);
+            Err(_) -> Json.null()
+        }
+    }.
+
+/** Require a JSON object with a closed set of fields. */
+input(operation: Json): Json ->
+    let body = field(operation, ["requestBody"]);
+    let schema = field(body, ["content", "application/json", "schema"]);
+    assert(field(body, ["required"]).as_bool() == Ok(true));
+    assert(field(schema, ["additionalProperties"]).as_bool() == Ok(false));
+    schema.
+
+/** All successful writes expose the same projection as a GET. */
+check_operation(operation: Json, id: String, status: String): Bool ->
+    let responses = field(operation, ["responses"]);
+    field(operation, ["operationId"]).as_string() == Ok(id)
+        and field(operation, ["security"]).to_string() == "[{\"bearer\":[]}]"
+        and field(responses, [status, "content", "application/json", "schema"]).to_string() == Product.public_schema().to_string()
+        and not field(responses, ["400"]).is_null() and not field(responses, ["401"]).is_null()
+        and not field(responses, ["403"]).is_null() and not field(responses, ["422"]).is_null()
+        and not field(responses, ["503"]).is_null().
+
+/** An authenticated route must bind its own typed key before looking up a record. */
+route_keys(): Bool ->
+    let guard = BearerScope(Some("shop"), Some(Hash.sha256("fixture")));
+    let headers = [{"Authorization", "Bearer fixture"}];
+    when {
+        Ok(delivery) <- Delivery.route_key("Delivery", guard, Request(headers = headers,
+            params = [{"tenant", "shop"}, {"id", "42"}], query_string = "id=99"));
+        Ok(product) <- Product.route_key("Product", guard, Request(headers = headers,
+            params = [{"project", "shop"}, {"code", "007"}]));
+        Err(missing) <- Delivery.route_key("Delivery", guard, Request(headers = headers,
+            params = [{"tenant", "shop"}], query_string = "id=99"));
+        Err(zero) <- Delivery.route_key("Delivery", guard, Request(headers = headers,
+            params = [{"tenant", "shop"}, {"id", "0"}]));
+        Err(denied) <- Delivery.route_key("Delivery", guard, Request(headers = headers,
+            params = [{"tenant", "other"}, {"id", "bad"}]))
+    } else { _ -> false };
+    delivery.id == 42 and product.code == "007" and missing.status_code() == 422
+        and zero.status_code() == 422 and denied.status_code() == 403.
+
+assert(route_keys());
+let deliveries = RouteSet().resource("/projects/:tenant/deliveries",
+    Delivery.crud("projects.deliveries", "Delivery", BearerScope(None, None), Session(None)));
+let events = OpenApi.paths(Json.object(), deliveries);
+let dispatch = input(field(events, ["/projects/{tenant}/deliveries", "post"]));
+let receiving = input(field(events, ["/projects/{tenant}/deliveries/{id}", "patch"]));
+assert(field(dispatch, ["required"]).to_string() == "[\"sent_at\"]");
+assert(field(dispatch, ["properties", "sent_at", "format"]).as_string() == Ok("date-time"));
+assert(field(dispatch, ["properties", "sent_at", "pattern"]).as_string() == Ok(Timestamps.pattern()));
+assert(field(dispatch, ["properties", "id"]).is_null());
+assert(field(receiving, ["properties", "received_at", "type"]).to_string() == "[\"string\",\"null\"]");
+assert(field(receiving, ["properties", "received_at", "format"]).as_string() == Ok("date-time"));
+assert(Timestamps.parse("2024-02-30T12:00:00Z") == None);
+assert(Timestamps.parse("2024-02-29T24:00:00Z") == None);
+assert(Timestamps.parse("2024-02-29T12:00:00.1234567Z") == None);
+assert(Timestamps.parse("2024-02-29T12:00:00+16:00") == None);
+
+let profiles = RouteSet().resource("/projects/:tenant/profiles",
+    Profile.crud("projects.profiles", "Profile", BearerScope(None, None), Session(None)));
+let documents = OpenApi.paths(Json.object(), profiles);
+let insert = input(field(documents, ["/projects/{tenant}/profiles", "post"]));
+let patch = input(field(documents, ["/projects/{tenant}/profiles/{slug}", "patch"]));
+assert(field(insert, ["required"]).to_string() == "[\"slug\",\"settings\"]");
+assert(field(patch, ["required"]).to_string() == "[\"revision\"]");
+assert(field(insert, ["properties", "settings"]).object_length() == Ok(0));
+assert(field(patch, ["properties", "notes"]).object_length() == Ok(0));
+
+assert(field(insert, ["properties", "code"]).is_null());
+assert(field(insert, ["properties", "tenant"]).is_null());
+assert(field(patch, ["properties", "slug"]).is_null());
+assert(field(Profile.public_schema(), ["properties", "slug", "type"]).as_string() == Ok("string"));
+let labels = "[\"private\",\"team\",\"public\"]";
+assert(field(insert, ["properties", "visibility", "enum"]).to_string() == labels);
+assert(field(patch, ["properties", "visibility", "enum"]).to_string() == labels);
+assert(field(Profile.public_schema(), ["properties", "visibility", "enum"]).to_string() == labels);
+assert(field(Profile.visibility_choices().schema(true), ["enum"]).to_string() == "[\"private\",\"team\",\"public\",null]");
+
+let warehouse = field(Warehouse.public_schema(), ["properties"]);
+assert(field(warehouse, ["label", "type"]).as_string() == Ok("string"));
+assert(field(warehouse, ["display_name"]).is_null());
+assert(field(warehouse, ["created_at", "format"]).as_string() == Ok("date-time"));
+assert(field(warehouse, ["updated_at", "format"]).as_string() == Ok("date-time"));
+let paths = field(Http.openapi(), ["paths"]);
+let create = field(paths, ["/projects/{project}/products", "post"]);
+let member = field(paths, ["/projects/{project}/products/{code}"]);
+let update = field(member, ["patch"]);
+let remove = field(member, ["delete"]);
+assert(check_operation(create, "storeProduct", "201"));
+assert(check_operation(update, "updateProduct", "200"));
+assert(check_operation(remove, "destroyProduct", "200"));
+let posting = input(create);
+let editing = input(update);
+let deleting = input(remove);
+assert(field(posting, ["required"]).to_string() == "[\"code\",\"warehouse\"]");
+assert(field(posting, ["properties"]).object_length() == Ok(4));
+assert(field(posting, ["properties", "description", "type"]).to_string() == "[\"string\",\"null\"]");
+assert(field(posting, ["properties", "quantity", "type"]).as_string() == Ok("integer"));
+assert(field(posting, ["properties", "quantity", "minimum"]).as_int() == Ok(0));
+assert(field(editing, ["properties", "quantity", "minimum"]).as_int() == Ok(0));
+assert(field(editing, ["required"]).to_string() == "[\"revision\"]");
+assert(field(editing, ["minProperties"]).as_int() == Ok(2));
+assert(field(editing, ["properties", "code"]).is_null());
+assert(field(editing, ["properties", "revision", "maximum"]).as_int() == Ok(9223372036854775806));
+assert(field(deleting, ["required"]).to_string() == "[\"revision\"]");
+assert(field(deleting, ["properties"]).object_length() == Ok(1));
+assert(not field(remove, ["responses", "409"]).is_null());
+assert(not field(update, ["responses", "404"]).is_null());
+println("Generated write contracts, projected responses, allowed fields and revision bounds passed").

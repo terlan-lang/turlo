@@ -1,0 +1,314 @@
+/** Named PostgreSQL caches, expiring leases and persistent scoped feature decisions. */
+module turlo.cache.PostgresCache.
+
+import std.collections.List.
+import std.core.{Error, Option, Result, Unit}.
+import turlo.orm.ReadModels.{Relation, Edit, Fields, Predicate, Source, SortKey, ScopedUpdates, Upsert, Uuid}.
+import turlo.orm.Queries.Query.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.data.Json.JsonEncodable.
+import std.db.Postgres.{Pool, Connection, Row}.
+import turlo.database.PostgresSessions.
+import turlo.cache.FeatureFlags.{Flags, FeatureKey}.
+
+/** The store, scope or key was blank or the lifetime was outside the supported range. */
+pub type InvalidSharedCacheInput.
+/** A value could not be encoded, decoded or interpreted as the requested type. */
+pub type InvalidCacheValue.
+/** A database write returned no result for a locked entry. */
+pub type CacheWriteFailed.
+/** An isolated namespace backed by the current actor's pool. */
+pub struct SharedCache { #pool: Pool, #name: String }.
+
+/** Require stable identifiers without surrounding whitespace. */
+valid(key: String): Bool -> key != "" and key.trim() == key.
+
+/** Bound the interval to a positive number of milliseconds representable exactly in SQL. */
+lifetime(ttl_ms: Int): Bool -> ttl_ms > 0 and ttl_ms <= 9007199254740991.
+
+/** Report invalid inputs before evaluating application code. */
+invalid(): Error -> Error(InvalidSharedCacheInput, "Invalid cache name, key, scope or lifetime").
+
+/** Choose a named cache backed by this actor's pool. */
+pub constructor SharedCache {
+    /** Reject blank or padded names. Names are case-sensitive and isolated on the same pool. */
+    (pool: Pool, name: String): Result[SharedCache, Error] ->
+        if { valid(name) -> Ok(SharedCache { #pool: pool, #name: name }); _ -> Err(invalid()) }
+}.
+
+/** A store, scope and key identify either an ordinary entry or a feature assignment. */
+type Entry.
+/** A named lease has an independent key and UUID owner. */
+type LockRecord.
+/** Only cache entry predicates can refine this selection. */
+type Selection = Query[Source[Entry], Predicate[Entry], List[SortKey[Entry]]].
+
+/** Keep the identity used to insert a row identical to the conflict target. */
+identity(table: Relation[Entry], store: SharedCache, scope: String, key: String): List[Edit[Entry]] ->
+    [table.text("store").set(store.#name), table.text("scope").set(scope), table.text("key").set(key)].
+
+/** Isolate every lookup and mutation, including the empty scope of ordinary cache entries. */
+entry(table: Relation[Entry], store: SharedCache, scope: String, key: String): Selection ->
+    table.scoped(table.text("store").equal_to(store.#name))
+        .filter(table.text("scope").equal_to(scope)).filter(table.text("key").equal_to(key)).
+
+/** A non-NULL override wins, including an encoded JSON null. */
+effective(table: Relation[Entry]): Fields[Entry] ->
+    table.fields([]).with_fallback("value", table.text("forced"), table.text("payload")).
+
+/** Preserve JSON null as a hit. The empty string is reserved for a missing assignment. */
+decode(raw: String): Result[Option[Json], Error] ->
+    if {
+        raw == "" -> Ok(None);
+        _ -> case Json.parse(raw) {
+            Ok(value) -> Ok(Some(value));
+            Err(_) -> Err(Error(InvalidCacheValue, "Invalid cached JSON"))
+        }
+    }.
+
+/** Filter expired entries on the database clock. The empty scope identifies ordinary cache data. */
+lookup(store: SharedCache, scope: String, key: String): Result[Option[Json], Error] ->
+    when { true <- valid(key) } else { _ -> Err(invalid()) };
+    let table = Relation[Entry]("turlo_cache");
+    let query = entry(table, store, scope, key).filter(table.timestamp("expires_at").unexpired());
+    case effective(table).first(store.#pool, query, (row: Row) -> row.string("value")) {
+        Ok(Some(raw)) -> decode(raw);
+        Ok(None) -> Ok(None);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Read an unexpired JSON value. Return None on absence and propagate database failures. */
+pub (store: SharedCache) get(key: String): Result[Option[Json], Error] -> lookup(store, "", key).
+
+/** Store a JSON-encodable value and replace its expiry with a positive TTL in milliseconds. */
+pub (store: SharedCache) put(key: String, value: JsonEncodable, ttl_ms: Int): Result[Unit, Error] ->
+    when { true <- valid(key) and lifetime(ttl_ms) } else { _ -> Err(invalid()) };
+    when { Ok(raw) <- Json.encode(value).stringify() } else { _ -> Err(Error(InvalidCacheValue, "Invalid cache payload")) };
+    let table = Relation[Entry]("turlo_cache");
+    let values = [table.text("payload").set(raw), table.timestamp("expires_at").schedule_after_ms(ttl_ms)];
+    saved(Upsert(table, identity(table, store, "", key), values, values).execute(store.#pool)).
+
+/** A suppressed write cannot be reported as a successful cache assignment. */
+saved(result: Result[Int, Error]): Result[Unit, Error] ->
+    case result {
+        Ok(1) -> Ok(Unit);
+        Ok(_) -> Err(Error(CacheWriteFailed, "Cache write returned no row"));
+        Err(reason) -> Err(reason)
+    }.
+
+/** Keep the loader bound to its claim while it crosses the transaction callback. */
+struct CacheMiss { store: SharedCache, scope: String, key: String, ttl_ms: Int, load: () -> Result[Json, Error] }.
+
+/** Only use an existing assignment if its deadline is still live after taking the row lock. */
+claimed(row: Row): Result[String, Error] ->
+    when { Ok(active) <- row.bool("active") } else { Err(reason) -> Err(reason) };
+    if { active -> row.string("value"); _ -> Ok("") }.
+
+/** Serialize misses by key. A concurrent winner supplies the value without another load.
+ * Placeholder rows are transaction-local. Loader errors roll back the entire claim.
+ */
+fill(connection: Connection, miss: CacheMiss): Result[Json, Error] ->
+    let store = miss.store;
+    let table = Relation[Entry]("turlo_cache");
+    let payload = table.text("payload");
+    let expires = table.timestamp("expires_at");
+    let fields = effective(table).with_flag("active", expires.unexpired());
+    let claim = Upsert(table, identity(table, store, miss.scope, miss.key),
+        [payload.set(""), expires.schedule_after_ms(0)], [payload.retain()]);
+    when {
+        Ok(Some(found)) <- claim.returning_in(connection, fields, claimed);
+        Ok(cached) <- decode(found)
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(CacheWriteFailed, "Missing cache claim")) };
+    when { None <- cached } else { Some(hit) -> Ok(hit) };
+    let load = miss.load;
+    when { Ok(value) <- load() } else { Err(reason) -> Err(reason) };
+    when { Ok(raw) <- value.stringify() } else { _ -> Err(Error(InvalidCacheValue, "Invalid loader output")) };
+    let deadline = if { miss.scope == "" -> expires.schedule_after_ms(miss.ttl_ms); _ -> expires.never_expires() };
+    let query = entry(table, store, miss.scope, miss.key);
+    case query.update_in(connection, [payload.set(raw), deadline]) {
+        Ok(1) -> Ok(value);
+        Ok(_) -> Err(Error(CacheWriteFailed, "Lost cache claim"));
+        Err(reason) -> Err(reason)
+    }.
+
+/** Avoid taking a write lock on a hit. Recheck after acquiring the missing key. */
+resolve(miss: CacheMiss): Result[Json, Error] ->
+    let store = miss.store;
+    when { Ok(found) <- lookup(store, miss.scope, miss.key) } else { Err(reason) -> Err(reason) };
+    case found {
+        Some(value) -> Ok(value);
+        None -> PostgresSessions.transaction[Json](store.#pool, (connection) -> fill(connection, miss))
+    }.
+
+/** Load a missing or expired value once across workers. Start its TTL after loading.
+ * Keep the loader short and avoid re-entering this key while the transaction owns it.
+ */
+pub (store: SharedCache) remember(key: String, ttl_ms: Int, load: () -> Result[Json, Error]): Result[Json, Error] ->
+    if {
+        lifetime(ttl_ms) -> resolve(CacheMiss(store = store, scope = "", key = key, ttl_ms = ttl_ms, load = load));
+        _ -> Err(invalid())
+    }.
+
+/** Delete one cache entry, returning true if a stored row was removed. */
+pub (store: SharedCache) forget(key: String): Result[Bool, Error] ->
+    when { true <- valid(key) } else { _ -> Err(invalid()) };
+    remove(store, "", key).
+
+/** Match the exact cache or feature identity inside the deadline-aware transaction. */
+remove(store: SharedCache, scope: String, key: String): Result[Bool, Error] ->
+    let query = entry(Relation[Entry]("turlo_cache"), store, scope, key);
+    changed(PostgresSessions.transaction[Int](store.#pool, (connection) -> query.delete_in(connection))).
+
+/** Report whether a single scoped row changed. */
+changed(result: Result[Int, Error]): Result[Bool, Error] ->
+    case result { Ok(count) -> Ok(count == 1); Err(reason) -> Err(reason) }.
+
+/** Add a signed delta atomically. A new or expired counter starts at delta with the
+ * supplied TTL. Existing counters retain their original deadline. Nonintegers fail.
+ */
+pub (store: SharedCache) increment(key: String, delta: Int, ttl_ms: Int): Result[Int, Error] ->
+    when { true <- valid(key) and lifetime(ttl_ms) } else { _ -> Err(invalid()) };
+    let table = Relation[Entry]("turlo_cache");
+    let payload = table.text("payload");
+    let expires = table.timestamp("expires_at");
+    let initial = [payload.set(delta.to_string()), expires.schedule_after_ms(ttl_ms)];
+    let count = Upsert(table, identity(table, store, "", key), initial, [payload.increment_text_by(delta), expires.retain()])
+        .when_matched(expires.unexpired(), initial);
+    let fields = table.fields([]).with_integer("total", payload);
+    when { Ok(Some(total)) <- count.returning(store.#pool, fields, (row: Row) -> row.int("total")) }
+    else { Err(reason) -> Err(reason); _ -> Err(Error(CacheWriteFailed, "Missing counter")) };
+    Ok(total).
+
+/** A lease owns only the current token. A stale owner cannot release a replacement. */
+pub struct Lease { #store: SharedCache, #key: String, #owner: Uuid }.
+
+/** Try to acquire a named lease without polling. A live owner yields None.
+ * The lease expires on PostgreSQL time even when its worker exits.
+ */
+pub (store: SharedCache) lock(name: String, ttl_ms: Int): Result[Option[Lease], Error] ->
+    when { true <- valid(name) and lifetime(ttl_ms) } else { _ -> Err(invalid()) };
+    let table = Relation[LockRecord]("turlo_locks");
+    let owner = table.uuid("owner");
+    let expires = table.timestamp("expires_at");
+    let keys = [table.text("store").set(store.#name), table.text("name").set(name)];
+    let values = [owner.random_uuid(), expires.schedule_after_ms(ttl_ms)];
+    let claim = Upsert(table, keys, values, values).when_matched(expires.ready_now());
+    let fields = table.fields([]).with_text("token", owner);
+    when { Ok(Some(token)) <- claim.returning(store.#pool, fields, (row: Row) -> row.string("token")) }
+    else { Err(reason) -> Err(reason); _ -> Ok(None) };
+    Ok(Some(Lease { #store: store, #key: name, #owner: Uuid(text = token) })).
+
+/** Release an unexpired lease once. Return false on expiry, replacement or repeat release. */
+pub (lease: Lease) release(): Result[Bool, Error] ->
+    let store = lease.#store;
+    let table = Relation[LockRecord]("turlo_locks");
+    let query = table.scoped(table.text("store").equal_to(store.#name))
+        .filter(table.text("name").equal_to(lease.#key)).filter(table.uuid("owner").equal_to(lease.#owner))
+        .filter(table.timestamp("expires_at").unexpired());
+    changed(PostgresSessions.transaction[Int](store.#pool, (connection) -> query.delete_in(connection))).
+
+/** Use a common transaction cutoff for both bounded deletes. */
+expired(connection: Connection, name: String, limit: Int): Result[Int, Error] ->
+    let entries = Relation[Entry]("turlo_cache");
+    let deadline = entries.timestamp("expires_at");
+    let values = entries.scoped(entries.text("store").equal_to(name)).filter(entries.text("scope").equal_to(""))
+        .filter(deadline.available()).order_by([deadline.ascending(), entries.text("key").ascending()]);
+    let locks = Relation[LockRecord]("turlo_locks");
+    let until = locks.timestamp("expires_at");
+    let leases = locks.scoped(locks.text("store").equal_to(name)).filter(until.available())
+        .order_by([until.ascending(), locks.text("name").ascending()]);
+    when {
+        Ok(removed) <- values.delete_batch_in(connection, limit);
+        Ok(released) <- leases.delete_batch_in(connection, limit)
+    } else { Err(reason) -> Err(reason) };
+    Ok(removed + released).
+
+/** Reclaim up to limit expired values and limit expired locks in this store.
+ * Skip busy rows and persistent feature assignments. Return the total removed.
+ */
+pub (store: SharedCache) prune(limit: Int): Result[Int, Error] ->
+    when { true <- limit > 0 } else { _ -> Err(invalid()) };
+    let name = store.#name;
+    PostgresSessions.transaction[Int](store.#pool, (connection) -> expired(connection, name, limit)).
+
+/** A stable application identity, such as a tenant and its user ID. */
+pub trait FeatureScope[Subject] {
+    /** Include the subject kind and tenant when IDs are only locally unique. */
+    (subject: Subject) feature_scope(): String.
+}.
+
+/** A persistent set of feature assignments for one store and subject. */
+pub struct Features { #store: SharedCache, #scope: String }.
+
+/** Bind an application subject to its own assignment namespace. Reject blank IDs so
+ * guests cannot accidentally share the ordinary cache namespace.
+ */
+pub (store: SharedCache) features(subject: FeatureScope): Result[Features, Error] ->
+    let scope = subject.feature_scope();
+    if {
+        scope == "" or scope.trim() != scope -> Err(Error(InvalidSharedCacheInput, "Invalid feature scope"));
+        _ -> Ok(Features { #store: store, #scope: scope })
+    }.
+
+/** Read a forced value or the stable assignment. Resolve only on the first unforced
+ * read. An error leaves the feature undecided and a later request can try again.
+ */
+pub (flags: Features) value(name: String, decide: () -> Result[Json, Error]): Result[Json, Error] ->
+    resolve(CacheMiss(store = flags.#store, scope = flags.#scope, key = name, ttl_ms = 0, load = decide)).
+
+/** Decide a Boolean flag. Reject incompatible stored variants instead of treating them as disabled. */
+pub (flags: Features) active(name: String, decide: () -> Result[Bool, Error]): Result[Bool, Error] ->
+    when { Ok(value) <- flags.value(name, () ->
+        case decide() { Ok(enabled) -> Ok(Json.bool(enabled)); Err(reason) -> Err(reason) }) }
+    else { Err(reason) -> Err(reason) };
+    case value.as_bool() {
+        Ok(enabled) -> Ok(enabled);
+        Err(_) -> Err(Error(InvalidCacheValue, "Expected a Boolean feature"))
+    }.
+
+/** Use this scope as the subject of a registered decision. Reject unregistered
+ * features before reading any old assignment, including forced values. */
+pub (flags: Features) enabled(key: FeatureKey, catalog: Flags): Result[Bool, Error] ->
+    when { Ok(rule) <- catalog.resolver(key) } else { Err(reason) -> Err(reason) };
+    let decide = rule.decide;
+    flags.active(rule.name, () -> decide(flags.#scope)).
+
+/** Delete up to limit unregistered assignments and overrides in this store.
+ * Pass the complete application catalog. An empty catalog preserves no features.
+ * Ordinary cache entries and locked rows remain untouched. */
+pub (store: SharedCache) purge_undefined(catalog: Flags, limit: Int): Result[Int, Error] ->
+    when { true <- limit > 0 } else { _ -> Err(invalid()) };
+    let table = Relation[Entry]("turlo_cache");
+    let scope = table.text("scope");
+    let key = table.text("key");
+    let obsolete = table.scoped(table.text("store").equal_to(store.#name)).filter(scope.not_equal_to(""))
+        .filter(key.outside(catalog.names())).order_by([scope.ascending(), key.ascending()]);
+    PostgresSessions.transaction[Int](store.#pool, (connection) -> obsolete.delete_batch_in(connection, limit)).
+
+/** Force one scope's value without changing any earlier assignment. JSON null is a
+ * valid override. Use clear_override to restore normal resolution.
+ */
+pub (flags: Features) override_value(name: String, value: JsonEncodable): Result[Unit, Error] ->
+    when { true <- valid(name) } else { _ -> Err(invalid()) };
+    when { Ok(raw) <- Json.encode(value).stringify() } else { _ -> Err(Error(InvalidCacheValue, "Invalid feature value")) };
+    let store = flags.#store;
+    let table = Relation[Entry]("turlo_cache");
+    let forced = table.text("forced").set(raw);
+    let initial = [table.text("payload").set(""), table.timestamp("expires_at").never_expires(), forced];
+    saved(Upsert(table, identity(table, store, flags.#scope, name), initial, [forced]).execute(store.#pool)).
+
+/** Restore the original decision or let the next lookup make the first assignment. */
+pub (flags: Features) clear_override(name: String): Result[Bool, Error] ->
+    when { true <- valid(name) } else { _ -> Err(invalid()) };
+    let store = flags.#store;
+    let table = Relation[Entry]("turlo_cache");
+    let forced = table.text("forced");
+    let query = entry(table, store, flags.#scope, name).filter(forced.is_not_null());
+    changed(query.update(store.#pool, [forced.clear()])).
+
+/** Forget both the stored decision and any override for this subject and feature. */
+pub (flags: Features) reset(name: String): Result[Bool, Error] ->
+    when { true <- valid(name) } else { _ -> Err(invalid()) };
+    remove(flags.#store, flags.#scope, name).

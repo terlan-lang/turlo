@@ -1,0 +1,49 @@
+#!/usr/bin/env -S terlc run
+/** Check affected counts and typed RETURNING rows for writes following WITH. */
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.Ok.
+import std.io.Console.println.
+
+/** The product balance returned by a scoped update. */
+struct Stock { code: String, units: Int }.
+
+/** Insert one product from a common table expression. */
+seed(project: String): Result[Int, Error] ->
+    sql[Stock] {
+        WITH incoming AS (SELECT 'cte-probe' AS code)
+        INSERT INTO products (project, code, warehouse, quantity)
+        SELECT ${project}, code, 'main', 7 FROM incoming
+    }.
+
+/** The limit on the candidate lookup does not change the update's result type. */
+adjust(project: String, step: Int): Result[List[Stock], Error] ->
+    sql[Stock] {
+        WITH picked AS (SELECT code FROM products WHERE project = ${project} AND code = 'cte-probe' LIMIT 1)
+        UPDATE products AS p SET quantity = p.quantity + ${step}
+        WHERE p.project = ${project} AND p.code IN (SELECT code FROM picked)
+        RETURNING p.code, p.quantity AS units
+    }.
+
+/** Count only the rows deleted by the outer statement. */
+remove(project: String): Result[Int, Error] ->
+    sql[Stock] {
+        WITH picked AS (SELECT 'cte-probe' AS code)
+        DELETE FROM products AS p
+        WHERE p.project = ${project} AND p.code IN (SELECT code FROM picked)
+    }.
+
+verify(): Bool ->
+    when {
+        Ok(1) <- seed("gamma");
+        Ok([]) <- adjust("beta", 1);
+        Ok([row]) <- adjust("gamma", 2);
+        true <- row.code == "cte-probe" and row.units == 9;
+        Ok(0) <- remove("beta");
+        Ok(1) <- remove("gamma");
+        Ok(0) <- remove("gamma")
+    } else { _ -> false };
+    true.
+
+assert(verify());
+println("WITH writes returned scoped counts and typed stock rows").

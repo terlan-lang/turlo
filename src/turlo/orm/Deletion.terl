@@ -1,0 +1,84 @@
+/** Ordered transactional callbacks for deleting matched model snapshots. */
+module turlo.orm.Deletion.
+
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Connection.
+import turlo.database.PostgresSessions.
+import turlo.database.PostgresSessions.Deleted.
+import turlo.orm.Records.UpdateError.
+
+/** Inspect a locked record before deletion. Return an error to abort the batch. */
+pub trait Deleting[Listener, Record] {
+    /** Use this transaction for any dependent database work. */
+    (listener: Listener) deleting(connection: Connection, record: Record): Result[Unit, Error].
+}.
+
+/** The locked selection changed or the database suppressed a deletion. */
+pub type IncompleteDeletion.
+
+/** Typed callbacks for a deletion. Each phase runs in registration order per record. */
+pub struct Deletion[T] {
+    #before: List[(Connection, T) -> Result[Unit, Error]],
+    #listeners: List[(Connection, T) -> Result[Unit, Error]],
+}.
+
+/** Build a deletion with optional pre-delete hooks and transactional listeners. */
+pub constructor Deletion[T] {
+    /** Start with no callbacks. */
+    (): Deletion[T] -> Deletion { #before: [], #listeners: [] }
+}.
+
+/** Run this hook once per locked record before any row is removed. */
+pub (hooks: Deletion[T]) guard[Listener](listener: Deleting[Listener, T]): Deletion[T] ->
+    Deletion { #before: hooks.#before.concat([(connection: Connection, record: T) -> listener.deleting(connection, record)]),
+        #listeners: hooks.#listeners }.
+
+/** Notify after all matched rows have been removed, before committing. */
+pub (hooks: Deletion[T]) listen[Listener](listener: Deleted[Listener, T]): Deletion[T] ->
+    Deletion { #before: hooks.#before,
+        #listeners: hooks.#listeners.concat([(connection: Connection, record: T) -> listener.deleted(connection, record)]) }.
+
+/** Skip existing Deleted listeners on this copy. Keep all pre-delete guards. */
+pub (hooks: Deletion[T]) without_listeners(): Deletion[T] ->
+    Deletion { #before: hooks.#before, #listeners: [] }.
+
+/** Stop at the first rejection and refresh the deadline before each callback. */
+notify[T](connection: Connection, record: T, callbacks: List[(Connection, T) -> Result[Unit, Error]]): Result[Unit, Error] ->
+    when { [callback | rest] <- callbacks } else { _ -> Ok(Unit) };
+    when { Ok(_) <- PostgresSessions.limit(connection); Ok(_) <- callback(connection, record) }
+    else { Err(reason) -> Err(reason) };
+    notify[T](connection, record, rest).
+
+/** Skip traversal for an empty callback list. */
+visit[T](connection: Connection, rows: List[T], callbacks: List[(Connection, T) -> Result[Unit, Error]]): Result[Unit, Error] ->
+    when { false <- callbacks.is_empty(); [record | rest] <- rows } else { _ -> Ok(Unit) };
+    when { Ok(_) <- notify[T](connection, record, callbacks) } else { Err(reason) -> Err(reason) };
+    visit[T](connection, rest, callbacks).
+
+/** Run both phases around a guarded deletion on the same connection. The
+ * transaction owner must roll back any error, including an incomplete batch. */
+pub (hooks: Deletion[T]) apply(connection: Connection, locked: List[T], remove: () -> Result[List[T], Error]): Result[Int, Error] ->
+    when { false <- locked.is_empty() } else { _ -> Ok(0) };
+    when {
+        Ok(_) <- visit[T](connection, locked, hooks.#before);
+        Ok(_) <- PostgresSessions.limit(connection);
+        Ok(removed) <- remove()
+    } else { Err(reason) -> Err(reason) };
+    when { true <- removed.length() == locked.length() }
+    else { _ -> Err(Error(IncompleteDeletion, "Not all locked records were removed")) };
+    when { Ok(_) <- visit[T](connection, removed, hooks.#listeners) } else { Err(reason) -> Err(reason) };
+    Ok(removed.length()).
+
+/** Run guards before a revision-checked single deletion and listeners
+ * afterwards. The owner must roll back any failure, including typed conflicts. */
+pub (hooks: Deletion[T]) apply_one(connection: Connection, locked: T,
+    remove: () -> Result[T, UpdateError]): Result[T, UpdateError] ->
+    when {
+        Ok(_) <- notify[T](connection, locked, hooks.#before);
+        Ok(_) <- PostgresSessions.limit(connection)
+    } else { Err(reason) -> Err(reason) };
+    when { Ok(deleted) <- remove() } else { Err(reason) -> Err(reason) };
+    when { Ok(_) <- notify[T](connection, deleted, hooks.#listeners) } else { Err(reason) -> Err(reason) };
+    Ok(deleted).

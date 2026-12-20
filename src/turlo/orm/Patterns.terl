@@ -1,0 +1,28 @@
+/** Bound PostgreSQL pattern matching for generated text columns. */
+module turlo.orm.Patterns.
+
+import std.collections.List.
+import std.data.Json.
+import turlo.orm.Subqueries.Statement.
+
+/** Use PostgreSQL LIKE, preserving case distinctions. */
+pub type CaseSensitive.
+/** Use PostgreSQL ILIKE under the active collation. */
+pub type IgnoreCase.
+/** Select case behavior explicitly when composing a text predicate. */
+pub type TextCase = CaseSensitive | IgnoreCase.
+
+/** Escape a literal fragment before combining it with wildcards. A percent
+ * matches any sequence, an underscore one character and a backslash escapes
+ * the next character in PostgreSQL LIKE and ILIKE. */
+pub literal(text: String): String ->
+    text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").
+
+/** Append a predicate using a generated column expression. Only the
+ * generated mapper supplies the column. The pattern occupies one bound slot. */
+pub append(plan: Statement, column: String, pattern: String, mode: TextCase, negative: Bool): Statement ->
+    let operator = case mode { CaseSensitive -> " LIKE "; IgnoreCase -> " ILIKE " };
+    let prefix = if { negative -> " NOT"; _ -> "" };
+    let slot = "$" + (plan.params.length() + 1).to_string();
+    {sql: plan.sql + "(" + column + ")::text" + prefix + operator + slot,
+        params: plan.params.concat([Json.string(pattern)])}.

@@ -1,0 +1,81 @@
+/** Application-owned bridges between notifications, recovery and captured email. */
+module providers.Delivery.
+
+import std.core.{Error, Result}.
+import std.collections.Map.
+import turlo.foundation.Extensions.{Extension, Package, Packages}.
+import turlo.cache.FeatureFlags.Flags.
+import std.core.Result.{Err, Ok}.
+import std.http.{Router, Response}.
+import turlo_flags.Flags.{Feature, Settings}.
+import turlo.auth.Recovery.{Mailer, Purpose, EmailVerification, PasswordReset}.
+import turlo_mail.Mail.{Letter, Multipart}.
+import turlo_mail.Testing.Inbox.
+import turlo_notifications.Notifications.{Channel, Notice, Preferences, NoticeAccepted, NoticeSuppressed}.
+
+template Welcome from "./welcome.terl.html" {
+    name: String,
+}.
+
+/** Reuse the Terlan template compiler for email text interpolation. */
+pub welcome(address: String, name: String): Multipart ->
+    Letter(recipient = address, subject = "Welcome", body = "Hello, " + name + "!").html(Welcome(name = name)).
+
+/** A recipient-specific subscription to project updates. */
+pub struct Subscription { address: String }.
+
+/** Allow one recipient and topic in this example. */
+pub impl Preferences for Subscription {
+    /** Compare canonical addresses and the exact topic supplied by the application. */
+    (subscription: Subscription) subscribed(recipient: String, topic: String): Result[Bool, Error] ->
+        Ok(recipient == subscription.address and topic == "projects").
+}.
+
+/** Local-only delivery configuration used in place of a production mail transport. */
+pub struct LocalMail { inbox: Inbox }.
+
+/** Render notification display text as an email to the subscribed address. */
+pub impl Channel for LocalMail {
+    /** Submit a single letter and propagate any mail error to the notification caller. */
+    (mail: LocalMail) publish(notice: Notice): Result[Unit, Error] ->
+        Letter(recipient = notice.recipient, subject = notice.title, body = notice.body).send(mail.inbox).
+}.
+
+/** Render recovery challenges for a test mailbox. No token leaves the local VM. */
+pub impl Mailer for LocalMail {
+    /** Choose an explicit subject for each action and keep the token out of the header. */
+    (mail: LocalMail) deliver(email: String, purpose: Purpose, token: String): Result[Unit, Error] ->
+        let subject = case purpose { EmailVerification -> "Verify address"; PasswordReset -> "Reset password" };
+        Letter(recipient = email, subject = subject, body = token).send(mail.inbox).
+}.
+
+/** A notification plugin with one application-selected source of rollout decisions. */
+pub struct Alerts { flag: Feature, settings: Settings }.
+
+/** Install the source once for this application. */
+pub impl Extension for Alerts {
+    /** Defer subject resolution until a notification is requested. */
+    (alerts: Alerts) contribute(): Package ->
+        let flag = alerts.flag;
+        Package("alerts").feature(flag, flag.using(alerts.settings)).
+}.
+
+/** In-process fixture for one trusted recipient and event. Resolve rollout before consent. */
+pub (mail: LocalMail) router(flags: Settings, subscription: Subscription, notice: Notice): Router ->
+    let flag = Feature(name = "alerts", fallback = false);
+    let packages = Packages().add(Alerts(flag = flag, settings = flags));
+    when { Ok(registry) <- packages.resolve(Map[String, String]()) }
+    else { _ -> Router().post("/notify", (_request) -> Response.text("Unavailable", 503)) };
+    Router().post("/notify", (_request) -> notify(mail, registry.features, flag, subscription, notice)).
+
+/** Expose only delivery status to callers. Keep the provider failure internal. */
+notify(mail: LocalMail, flags: Flags, flag: Feature, subscription: Subscription, notice: Notice): Response ->
+    case flags.enabled(flag, notice.recipient) {
+        Ok(false) -> Response.text("", 204);
+        Err(_) -> Response.text("Unavailable", 503);
+        Ok(true) -> case notice.dispatch(subscription, mail) {
+            Ok(NoticeAccepted) -> Response.text("Queued", 202);
+            Ok(NoticeSuppressed) -> Response.text("", 204);
+            Err(_) -> Response.text("Unavailable", 503)
+        }
+    }.

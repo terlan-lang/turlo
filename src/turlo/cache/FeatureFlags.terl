@@ -1,0 +1,71 @@
+/** Typed feature identities shared by plugin declarations and application lookups. */
+module turlo.cache.FeatureFlags.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+
+/** A stable storage identity independent of a provider's current decision. */
+pub trait FeatureKey[Key] {
+    /** Return the same nonblank, case-sensitive name across processes and deployments. */
+    (key: Key) feature_name(): String.
+}.
+
+/** A caller requested a feature outside this application's declarations. */
+pub type UnknownFeature.
+/** A feature has a blank, untrimmed or repeated storage identity. */
+pub type InvalidFeature.
+
+/** Capture the resolver once at registration. Run it only for a trusted subject. */
+pub type Rule = {name: String, decide: (String) -> Result[Bool, Error]}.
+
+/** Ordered declarations awaiting validation across providers and the application. */
+pub struct Definitions { #rules: List[Rule] }.
+
+/** Build a group of declarations without evaluating any feature. */
+pub constructor Definitions {
+    /** No feature is implicitly enabled or installed. */
+    (): Definitions -> Definitions { #rules: [] }
+}.
+
+/** Store a typed identity and its subject-aware decision function. */
+pub (definitions: Definitions) feature(key: FeatureKey, decide: (String) -> Result[Bool, Error]): Definitions ->
+    let rule = {name: key.feature_name(), decide: decide};
+    Definitions { #rules: definitions.#rules.concat([rule]) }.
+
+/** Retain both sets for conflict detection during resolution. */
+pub (definitions: Definitions) then(next: Definitions): Definitions ->
+    Definitions { #rules: definitions.#rules.concat(next.#rules) }.
+
+/** A validated, application-local catalog of feature decisions. */
+pub struct Flags { #rules: List[Rule] }.
+
+/** Reject aliases that would share persisted assignments or overrides. */
+validate(rules: List[Rule]): Result[Bool, Error] ->
+    when { [rule | rest] <- rules } else { _ -> Ok(true) };
+    if {
+        rule.name == "" or rule.name.trim() != rule.name -> Err(Error(InvalidFeature, "Invalid feature name"));
+        not [item | item <- rest, item.name == rule.name].is_empty() -> Err(Error(InvalidFeature, "Duplicate feature " + rule.name));
+        _ -> validate(rest)
+    }.
+
+/** Freeze the declared feature set before any provider can make a decision. */
+pub (definitions: Definitions) resolve(): Result[Flags, Error] ->
+    when { Ok(_) <- validate(definitions.#rules) } else { Err(reason) -> Err(reason) };
+    Ok(Flags { #rules: definitions.#rules }).
+
+/** Return the storage names protected during explicit cleanup, in registration order. */
+pub (flags: Flags) names(): List[String] -> [rule.name | rule <- flags.#rules].
+
+/** Select the installed callback before consulting a persistent assignment or override. */
+pub (flags: Flags) resolver(key: FeatureKey): Result[Rule, Error] ->
+    let name = key.feature_name();
+    when { [rule] <- [item | item <- flags.#rules, item.name == name] }
+    else { _ -> Err(Error(UnknownFeature, "Unregistered feature " + name)) };
+    Ok(rule).
+
+/** Evaluate the selected provider for this subject without persisting a decision. */
+pub (flags: Flags) enabled(key: FeatureKey, subject: String): Result[Bool, Error] ->
+    when { Ok(rule) <- flags.resolver(key) } else { Err(reason) -> Err(reason) };
+    let decide = rule.decide;
+    decide(subject).

@@ -1,0 +1,109 @@
+/** Finite PostgreSQL numbers transferred as text without JSON rounding. */
+module turlo.orm.Numerics.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Float.from_string.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.Row.
+import std.regex.Regex.
+import turlo.orm.Having.Measure.
+import turlo.orm.Subqueries.{Statement, ScalarOperand, SetOperand, Deferred, decimal_set}.
+
+/** Bind a typed numeric comparison to a trusted mapped column before
+ * casting its result for transport. The mapper owns the filter wrapper. */
+pub field[Filter, V](source: String, encode: (V) -> Json, wrap: ((Statement) -> Statement) -> Filter): Measure[Filter, V] ->
+    Measure[Filter, V]((operator: String, bound: Option[V]) ->
+        wrap((plan: Statement) ->
+            let sql = plan.sql + source + operator;
+            case bound {
+                None -> {sql: sql, params: plan.params};
+                Some(item) -> {sql: sql + " $" + (plan.params.length() + 1).to_string(),
+                    params: plan.params.concat([encode(item)])}
+            })).
+
+/** An invalid decimal spelling or a nonfinite database value. */
+pub type InvalidNumber.
+
+/** Accepted decimal spellings for both application input and the API contract. */
+pub pattern(): String -> "^-?[0-9]+([.][0-9]+)?$".
+
+/** Keep exact numeric values in JSON strings so clients can retain all digits. */
+pub schema(nullable: Bool): Json ->
+    if {
+        nullable -> Json.encode({"type": ["string", "null"], pattern: pattern()});
+        _ -> Json.encode({"type": "string", pattern: pattern()})
+    }.
+
+/** A base-ten numeric value retaining the supplied digits and scale.
+ * PostgreSQL applies precision and scale constraints when storing a value. */
+pub struct Numeric { #text: String }.
+
+/** Check a decimal without converting it through a binary float. */
+pub constructor Numeric {
+    /** Accept an optional minus, digits and an optional fractional part.
+     * Exponents and nonfinite values are outside this representation. */
+    (text: String): Result[Numeric, InvalidNumber] ->
+        when { Ok(syntax) <- Regex.compile(pattern()); true <- syntax.is_match(text) }
+        else { _ -> Err(InvalidNumber) };
+        Ok(Numeric { #text: text })
+}.
+
+/** Return the original decimal spelling, including trailing fractional zeros. */
+pub (value: Numeric) text(): String -> value.#text.
+
+/** Match exact decimal values without passing through a binary float. */
+pub impl ScalarOperand[S, Numeric, M] for Numeric {
+    /** Bind the original spelling, including every fractional digit. */
+    (value: Numeric) scalar_operand(): Deferred ->
+        Deferred((params: List[Json]) ->
+            {sql: "$" + (params.length() + 1).to_string() + "::numeric", params: params.concat([Json.string(value.text())])}).
+}.
+
+/** Preserve every digit when matching a list of decimal candidates. */
+pub impl SetOperand[S, Numeric] for List[Numeric] {
+    /** Use one parameter, including for an empty list. */
+    (values: List[Numeric]) set_operand(): Deferred ->
+        decimal_set([item.text() | item <- values]).
+}.
+
+/** Decode the text form of a PostgreSQL numeric column or aggregate. */
+pub decimal(row: Row, name: String): Result[Numeric, Error] ->
+    when { Ok(text) <- row.string(name) } else { Err(reason) -> Err(reason) };
+    when { Ok(number) <- Numeric(text) } else { _ -> Err(Error(InvalidNumber, "Invalid decimal column " + name)) };
+    Ok(number).
+
+/** Decode a decimal in a projected snapshot or a pending assignment. */
+pub decimal_value(value: Json): Result[Numeric, Error] ->
+    when { Ok(text) <- value.as_string(); Ok(number) <- Numeric(text) }
+    else { _ -> Err(Error(InvalidNumber, "Invalid decimal value")) };
+    Ok(number).
+
+/** Parse a decimal returned by a derived grouped join. */
+pub derived(value: Json): Option[Numeric] ->
+    case decimal_value(value) { Ok(number) -> Some(number); _ -> None }.
+
+/** Decode a nullable aggregate after PostgreSQL has evaluated it as numeric. */
+pub summary(row: Row): Result[Option[Numeric], Error] ->
+    summary_at(row, "").
+
+/** Decode the summary result and null flag at the assigned grouped position. */
+pub summary_at(row: Row, suffix: String): Result[Option[Numeric], Error] ->
+    when { Ok(empty) <- row.bool("__empty" + suffix) } else { Err(reason) -> Err(reason) };
+    when { false <- empty } else { _ -> Ok(None) };
+    when { Ok(number) <- decimal(row, "__value" + suffix) } else { Err(reason) -> Err(reason) };
+    Ok(Some(number)).
+
+/** Read a real or double precision value projected as PostgreSQL text. */
+pub floating(row: Row, name: String): Result[Float, Error] ->
+    when { Ok(text) <- row.string(name) } else { Err(reason) -> Err(reason) };
+    when { Some(number) <- from_string(text) } else { _ -> Err(Error(InvalidNumber, "Invalid floating column " + name)) };
+    Ok(number).
+
+/** Read a projected floating-point value from a nested snapshot. */
+pub floating_value(value: Json): Result[Float, Error] ->
+    when { Ok(text) <- value.as_string(); Some(number) <- from_string(text) }
+    else { _ -> Err(Error(InvalidNumber, "Invalid floating value")) };
+    Ok(number).

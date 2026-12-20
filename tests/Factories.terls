@@ -1,0 +1,38 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.{Error, Int, Result}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import turlo.orm.Factories.{FactoryBatch, ValueFactory, BatchWriter, InvalidCount, InvalidStart, SequenceOverflow}.
+
+struct Names { prefix: String }.
+impl ValueFactory[String] for Names {
+    (factory: Names) build(sequence: Int): String -> factory.prefix + sequence.to_string().
+}.
+type Writer.
+type Broken.
+type StorageFailure.
+impl BatchWriter[String, String] for Writer {
+    (writer: Writer) persist_batch(values: List[String]): Result[List[String], Error] -> Ok(["saved:" + value | value <- values]).
+}.
+impl BatchWriter[String, String] for Broken {
+    (writer: Broken) persist_batch(values: List[String]): Result[List[String], Error] -> Err(Error(StorageFailure, "write failed")).
+}.
+
+let names = Names(prefix = "Task ");
+let batch = FactoryBatch(count = 3, start = 2);
+assert(batch.make(names) == Ok(["Task 2", "Task 3", "Task 4"]));
+assert(batch.make(names) == batch.make(names));
+assert(batch.create(names, Writer) == Ok(["saved:Task 2", "saved:Task 3", "saved:Task 4"]));
+assert(FactoryBatch(count = 0).create(names, Broken) == Ok([]));
+assert(FactoryBatch().create(names, Broken) == Err(Error(StorageFailure, "write failed")));
+assert(FactoryBatch(count = -1).create(names, Broken) == Err(InvalidCount));
+assert(FactoryBatch(count = 1001).make(names) == Err(InvalidCount));
+assert(case FactoryBatch(count = 1000).make(names) {
+    Ok(values) -> values.length() == 1000;
+    Err(_) -> false
+});
+assert(FactoryBatch(start = 0).make(names) == Err(InvalidStart));
+assert(FactoryBatch(count = 2, start = 9223372036854775807).make(names) == Err(SequenceOverflow));
+assert(FactoryBatch(start = 9223372036854775807).make(names) == Ok(["Task 9223372036854775807"]));
+println("Deterministic factory batches, explicit writers, empty batches, failures, and sequence bounds passed").

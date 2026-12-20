@@ -1,0 +1,448 @@
+#!/usr/bin/env -S terlc run
+/** Check scoped conditional writes, transactional listeners and simultaneous misses. */
+import inventory.{Product, Profile, Warehouse, Specification, Stock}.
+import inventory.Specification.{SpecificationRecord, SpecificationCreation, SpecificationMatchChanged, NewSpecification, SpecificationByProduct, SpecificationUpdates}.
+import inventory.Stock.{NewStock, StockByProductAndWarehouse, StockUpdates}.
+import inventory.Profile.{NewProfile, ProfileRecord, ProfileCreation, ProfileMatch}.
+import inventory.Product.NewProduct.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, transaction, query_one, batch_execute}.
+import std.io.Console.println.
+import std.system.Environment.
+import std.time.Clock.
+import std.vm.{Message, Process}.
+import std.vm.Process.Process.
+import turlo.orm.QueryEvents.{QueryEvents, QueryListener, ExecutedQuery}.
+import turlo.orm.Records.RevisionConflict.
+import turlo.database.PostgresSessions.{PooledSession, TransactionSession, Creating, Created, Updated}.
+
+type Rejected.
+
+/** Only the inserting actor can create this audit key. */
+struct Audit { reject: Bool }.
+
+record_event(connection: Connection, key: String, kind: String, reject: Bool): Result[Unit, Error] ->
+    when {
+        Ok(_) <- Warehouse.bind(connection, "audit-" + key).create(NewWarehouse(kind, "observed"))
+    } else { Err(reason) -> Err(reason) };
+    if { reject -> Err(Error(Rejected, "rejected")); _ -> Ok(Unit) }.
+
+/** Each contender writes a different marker before it blocks on the insert.
+ * Only the winner's marker may remain after both transactions have committed. */
+type MarkAttempt.
+
+impl Creating[String, NewProfile] for MarkAttempt {
+    (_hook: MarkAttempt) creating(connection: Connection, scope: String, draft: NewProfile): Result[NewProfile, Error] ->
+        when {
+            Some(settings) <- draft.settings();
+            Ok(value) <- settings.as_int();
+            Ok(_) <- Warehouse.bind(connection, scope + "-attempts").create(NewWarehouse(value.to_string(), "pending"))
+        } else { _ -> Err(Error(Rejected, "Invalid contender")) };
+        Ok(draft.with_notes(Some(settings))).
+}.
+
+impl Created[ProfileRecord] for Audit {
+    (listener: Audit) created(connection: Connection, saved: ProfileRecord): Result[Unit, Error] ->
+        record_event(connection, saved.key.slug, "created", listener.reject).
+}.
+
+impl Updated[ProfileRecord] for Audit {
+    (listener: Audit) updated(connection: Connection, previous: ProfileRecord, saved: ProfileRecord): Result[Unit, Error] ->
+        when { true <- previous.key == saved.key and previous.revision + 1 == saved.revision }
+        else { _ -> Err(Error(Rejected, "invalid snapshots")) };
+        record_event(connection, saved.key.slug, "updated", listener.reject).
+}.
+
+/** Interleave an independent edit after the lookup and before the conditional update. */
+struct CompetingEdit { url: String }.
+
+impl QueryListener for CompetingEdit {
+    (writer: CompetingEdit) executed(event: ExecutedQuery): Unit ->
+        when { true <- event.sql.starts_with("SELECT") } else { _ -> Unit };
+        when { Ok(pool) <- connect(writer.url) } else { _ -> Unit };
+        assert(Product.bind(pool, "conditional").query().adjust_quantity("bolt", 1) == Ok(true));
+        Unit.
+}.
+
+/** A later update must not overwrite an intervening committed revision. */
+stale(pool: Pool, url: String): Bool ->
+    let products = Product.bind(pool, "conditional");
+    let observed = products.observing(QueryEvents().listen(CompetingEdit(url = url)));
+    when {
+        Err(RevisionConflict) <- observed.update_or_create(NewProduct("bolt", "main").with_quantity(99));
+        Ok(Some(saved)) <- products.find("bolt")
+    } else { _ -> false };
+    saved.value.quantity == 5 and saved.revision == 3.
+
+/** Successful callbacks persist once. A rejected edit must restore both rows. */
+struct SpecAudit { reject: Bool }.
+
+impl Created[SpecificationRecord] for SpecAudit {
+    (listener: SpecAudit) created(connection: Connection, saved: SpecificationRecord): Result[Unit, Error] ->
+        record_event(connection, "spec-" + saved.value.product, "created", listener.reject).
+}.
+
+impl Updated[SpecificationRecord] for SpecAudit {
+    (listener: SpecAudit) updated(connection: Connection, previous: SpecificationRecord, saved: SpecificationRecord): Result[Unit, Error] ->
+        when { true <- previous.key == saved.key and previous.value.product == saved.value.product and previous.revision + 1 == saved.revision }
+        else { _ -> Err(Error(Rejected, "invalid matched snapshots")) };
+        record_event(connection, "spec-" + saved.value.product, "updated", listener.reject).
+}.
+
+/** A signed answer carries both the winner's value and the created flag. */
+type PrimaryMatch.
+type AlternateMatch.
+type IgnoreDuplicate.
+type UniqueFields.
+type SharedFields.
+type Mode = PrimaryMatch | AlternateMatch | IgnoreDuplicate | UniqueFields | SharedFields.
+struct Writer { reply: Process[Int], url: String, value: Int, mode: Mode }.
+
+/** Two different proposed primary keys compete for the same product. */
+alternate_attempt(writer: Writer): Int ->
+    let proposed = writer.value.to_string();
+    when {
+        Ok(pool) <- connect(writer.url);
+        Ok(outcome) <- Specification.find_or_create_with(PooledSession(pool), "keys",
+            NewSpecification(proposed, "race", proposed), SpecAudit(reject = false), SpecificationByProduct);
+        true <- outcome.record.value.note == outcome.record.key.id and outcome.record.revision == 1
+    } else { _ -> 0 };
+    let value = if { outcome.record.key.id == "11" -> 11; outcome.record.key.id == "22" -> 22; _ -> 0 };
+    if { outcome.created and value == writer.value -> value; outcome.created -> 0; _ -> 0 - value }.
+
+attempt(writer: Writer): Int ->
+    when {
+        Ok(pool) <- connect(writer.url);
+        input <- NewProfile("simultaneous", Json.int(writer.value));
+        Ok(outcome) <- ProfileCreation().prepare(MarkAttempt).listen(Audit(reject = false)).find_or_create(
+            PooledSession(pool), "conditional", input);
+        Ok(value) <- outcome.record.value.settings.as_int();
+        true <- outcome.record.revision == 1
+    } else { _ -> 0 };
+    if { outcome.created and value == writer.value -> value; outcome.created -> 0; _ -> 0 - value }.
+
+/** Only the writer that inserted the row reports a positive value. */
+ignore_attempt(writer: Writer): Int ->
+    when { Ok(pool) <- connect(writer.url) } else { _ -> -1 };
+    case Profile.bind(pool, "conditional").create_or_ignore(NewProfile("ignored", Json.int(writer.value))) {
+        Ok(true) -> writer.value;
+        Ok(false) -> 0;
+        Err(_) -> -1
+    }.
+
+/** Use different primary keys for a shared nonunique document. */
+match_attempt(writer: Writer): Int ->
+    when { Ok(pool) <- connect(writer.url) } else { _ -> 0 };
+    let storage = PooledSession(pool);
+    let selection = ProfileMatch();
+    let result = if {
+        writer.mode == UniqueFields -> selection.slug().find_or_create(storage, "matched", NewProfile("same", Json.int(writer.value)),
+            ProfileCreation().prepare(MarkAttempt).listen(Audit(reject = false)));
+        _ -> selection.settings().find_or_create(storage, "shared", NewProfile(writer.value.to_string(), Json.int(42)))
+    };
+    when { Ok(saved) <- result } else { _ -> 0 };
+    if { saved.created -> writer.value; _ -> -1 }.
+
+/** Use one actor-local PostgreSQL session per contender. */
+pub spawn_814(): Unit ->
+    let writer = Message.unwrap[Writer](Process.receive[Writer]());
+    let answer = case writer.mode {
+        PrimaryMatch -> attempt(writer);
+        AlternateMatch -> alternate_attempt(writer);
+        IgnoreDuplicate -> ignore_attempt(writer);
+        UniqueFields -> match_attempt(writer);
+        SharedFields -> match_attempt(writer)
+    };
+    Process.send[Int](writer.reply, Message.wrap[Int](answer)).
+
+/** Both sessions must miss the key before either insert may run. */
+waiting(connection: Connection, tries: Int): Bool ->
+    when {
+        true <- tries > 0;
+        Ok(Some(_)) <- connection.query_one("SELECT 1 AS cleared FROM pg_stat_clear_snapshot()", []);
+        Ok(Some(row)) <- connection.query_one("SELECT count(*) AS waiting FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND (query LIKE 'INSERT INTO public.profiles %ON CONFLICT%DO NOTHING%' OR query LIKE 'INSERT INTO public.specifications %ON CONFLICT (project, product_code) DO NOTHING%')", []);
+        Ok(count) <- row.int("waiting")
+    } else { _ -> false };
+    if {
+        count == 2 -> true;
+        _ -> let _delay = Clock.sleep_ms(25);
+            waiting(connection, tries - 1)
+    }.
+
+/** A share lock lets both SELECT statements complete and queues their inserts. */
+hold(connection: Connection, url: String, reply: Process[Int], mode: Mode): Result[Bool, Error] ->
+    let statement = if { mode == AlternateMatch -> "LOCK TABLE specifications IN SHARE MODE"; _ -> "LOCK TABLE profiles IN SHARE MODE" };
+    when { Ok(_) <- batch_execute(connection, statement) }
+    else { Err(reason) -> Err(reason) };
+    let a = Process.entry[Writer](814).spawn();
+    let b = Process.entry[Writer](814).spawn();
+    _ <- Process.send[Writer](a, Message.wrap[Writer](Writer(url = url, value = 11, reply = reply, mode = mode)));
+    _ <- Process.send[Writer](b, Message.wrap[Writer](Writer(url = url, value = 22, reply = reply, mode = mode)));
+    Ok(waiting(connection, 200)).
+
+race(pool: Pool, url: String): Bool ->
+    let reply = Process.current[Int]();
+    when {
+        Ok(true) <- transaction[Bool](pool, (connection) -> hold(connection, url, reply, PrimaryMatch));
+        a <- Message.unwrap[Int](Process.receive[Int]());
+        b <- Message.unwrap[Int](Process.receive[Int]());
+        true <- a != 0 and a + b == 0;
+        Ok(Some(saved)) <- Profile.bind(pool, "conditional").find("simultaneous");
+        Ok(value) <- saved.value.settings.as_int();
+        Some(notes) <- saved.value.notes;
+        Ok(marker) <- notes.as_int();
+        true <- marker == value;
+        Ok(1) <- Warehouse.bind(pool, "conditional-attempts").query().count();
+        Ok(Some(_)) <- Warehouse.bind(pool, "conditional-attempts").find(value.to_string());
+        Ok(1) <- Warehouse.bind(pool, "audit-simultaneous").query().count()
+    } else { _ -> false };
+    saved.revision == 1 and (value == a or value == b).
+
+/** A unique key forces a re-read. Without one both concurrent misses can insert. */
+match_race(pool: Pool, url: String): Bool ->
+    let reply = Process.current[Int]();
+    when {
+        Ok(true) <- transaction[Bool](pool, (connection) -> hold(connection, url, reply, UniqueFields));
+        a <- Message.unwrap[Int](Process.receive[Int]());
+        b <- Message.unwrap[Int](Process.receive[Int]());
+        true <- (a == -1 and b > 0) or (b == -1 and a > 0);
+        Ok(1) <- Profile.bind(pool, "matched").query().count();
+        Ok(1) <- Warehouse.bind(pool, "matched-attempts").query().count();
+        Ok(1) <- Warehouse.bind(pool, "audit-same").query().count();
+        Ok(true) <- transaction[Bool](pool, (connection) -> hold(connection, url, reply, SharedFields));
+        first <- Message.unwrap[Int](Process.receive[Int]());
+        second <- Message.unwrap[Int](Process.receive[Int]());
+        true <- first + second == 33;
+        Ok(2) <- Profile.bind(pool, "shared").query().count()
+    } else { _ -> false };
+    true.
+
+/** Contending inserts report one insertion, one skip and the winning payload. */
+ignore_race(pool: Pool, url: String): Bool ->
+    let reply = Process.current[Int]();
+    when {
+        Ok(true) <- transaction[Bool](pool, (connection) -> hold(connection, url, reply, IgnoreDuplicate));
+        a <- Message.unwrap[Int](Process.receive[Int]());
+        b <- Message.unwrap[Int](Process.receive[Int]());
+        true <- (a == 0 and b > 0) or (a > 0 and b == 0);
+        Ok(Some(saved)) <- Profile.bind(pool, "conditional").find("ignored");
+        Ok(value) <- saved.value.settings.as_int()
+    } else { _ -> false };
+    saved.revision == 1 and value == a + b.
+
+/** Non-key uniqueness errors are storage failures, not successful matches. */
+defaults(pool: Pool): Bool ->
+    let products = Product.bind(pool, "conditional");
+    let draft = NewProduct("bolt", "main");
+    when {
+        Ok(_) <- Warehouse.bind(pool, "conditional").create(NewWarehouse("main", "North"));
+        Ok(first) <- products.find_or_create(draft.with_quantity(4));
+        true <- first.created and first.record.value.description == Some("Unclassified");
+        Ok(existing) <- products.find_or_create(draft.with_quantity(-1));
+        true <- not existing.created and existing.record == first.record;
+        Ok(edited) <- products.update_or_create(draft.with_description(None));
+        true <- not edited.created and edited.record.value.description == None;
+        true <- edited.record.value.quantity == 4 and edited.record.revision == 2;
+        Ok(other) <- products.update_or_create(NewProduct("second", "main"));
+        true <- other.created and other.record.revision == 1;
+        Err(_) <- products.find_or_create(NewProduct("missing", "unknown"));
+        Ok(_) <- batch_execute(pool, "CREATE UNIQUE INDEX conditional_label ON warehouses(display_name) WHERE project = 'unique-test'");
+        places <- Warehouse.bind(pool, "unique-test");
+        Ok(_) <- places.find_or_create(NewWarehouse("a", "One"));
+        Err(_) <- places.find_or_create(NewWarehouse("b", "One"));
+        Ok(false) <- places.create_or_ignore(NewWarehouse("b", "One"));
+        Ok(None) <- places.find("b")
+    } else { _ -> false };
+    true.
+
+/** Reject each branch and verify both its row and the listener's change roll back. */
+listeners(pool: Pool): Bool ->
+    let profiles = Profile.bind(pool, "conditional");
+    let audit = Warehouse.bind(pool, "audit-hooks");
+    let storage = PooledSession(pool);
+    let yes = Audit(reject = false);
+    let no = Audit(reject = true);
+    let initial = NewProfile("hooks", Json.int(1)).with_notes(Some(Json.null()));
+    let edit = NewProfile("hooks", Json.int(2));
+    when {
+        Err(_) <- Profile.find_or_create_with(storage, "conditional", initial, no);
+        Ok(None) <- profiles.find("hooks");
+        Ok(0) <- audit.query().count()
+    } else { _ -> let _msg = println("creation rollback failed"); false };
+    when {
+        Ok(first) <- Profile.update_or_create_with(storage, "conditional", initial, yes, no);
+        true <- first.created;
+        Ok(hit) <- Profile.find_or_create_with(storage, "conditional", edit, no);
+        true <- not hit.created and hit.record.key == first.record.key and hit.record.revision == first.record.revision;
+        true <- hit.record.value.settings.as_int() == Ok(1)
+    } else { _ -> let _msg = println("creation or hit failed"); false };
+    when {
+        Err(_) <- Profile.update_or_create_with(storage, "conditional", edit, no, no);
+        Ok(Some(unchanged)) <- profiles.find("hooks");
+        true <- unchanged.revision == 1 and unchanged.value.settings.as_int() == Ok(1);
+        Ok(1) <- audit.query().count()
+    } else { _ -> let _msg = println("edit rollback failed"); false };
+    when {
+        Ok(saved) <- Profile.update_or_create_with(storage, "conditional", edit, no, yes);
+        true <- not saved.created and saved.record.value.settings.as_int() == Ok(2);
+        Some(note) <- saved.record.value.notes;
+        true <- note.is_null() and saved.record.revision == 2;
+        Ok(2) <- audit.query().count();
+        Ok(other) <- Profile.bind(pool, "other-conditional").find_or_create(initial);
+        true <- other.created and other.record.revision == 1
+    } else { _ -> let _msg = println("edit or isolation failed"); false };
+    true.
+
+/** Reuse the same natural keys across two scopes. */
+seed_keys(pool: Pool, project: String): Bool ->
+    let products = Product.bind(pool, project);
+    when {
+        Ok(_) <- Warehouse.bind(pool, project).create(NewWarehouse("main", "Main"));
+        Ok(_) <- Warehouse.bind(pool, project).create(NewWarehouse("other", "Other"));
+        Ok(_) <- products.create(NewProduct("mug", "main"));
+        Ok(_) <- products.create(NewProduct("cup", "main"));
+        Ok(_) <- products.create(NewProduct("race", "main"))
+    } else { _ -> false };
+    true.
+
+/** Handle a reversed, aliased constraint and preserve the original primary key. */
+alternate(pool: Pool, url: String): Bool ->
+    let specs = Specification.bind(pool, "keys");
+    let other = Specification.bind(pool, "other-keys");
+    let storage = PooledSession(pool);
+    let initial = NewSpecification("actual", "mug", "old");
+    let draft = NewSpecification("unused", "mug", "new");
+    let audit = SpecAudit(reject = false);
+    let reply = Process.current[Int]();
+    when {
+        true <- seed_keys(pool, "keys") and seed_keys(pool, "other-keys");
+        Ok(first) <- specs.upsert(initial, None, SpecificationByProduct);
+        Ok(hit) <- specs.find_or_create(draft, SpecificationByProduct);
+        true <- not hit.created and hit.record == first;
+        Ok(protected) <- specs.upsert(draft, Some(1), SpecificationByProduct, only = SpecificationUpdates().product());
+        true <- protected == first;
+        Ok(changed) <- specs.upsert(draft, Some(1), SpecificationByProduct, only = SpecificationUpdates().note());
+        true <- changed.key == first.key and changed.value.note == "new" and changed.revision == 2;
+        Err(RevisionConflict) <- specs.upsert(initial, Some(1), SpecificationByProduct);
+        Err(_) <- specs.find_or_create(NewSpecification("actual", "cup", "duplicate"), SpecificationByProduct);
+        Err(_) <- specs.upsert(NewSpecification("actual", "cup", "duplicate"), None, SpecificationByProduct);
+        Ok(None) <- specs.find("unused");
+        Ok(separate) <- other.update_or_create(draft, SpecificationByProduct);
+        true <- separate.created and separate.record.key.id == "unused";
+        Err(_) <- Specification.update_or_create_with(storage, "keys", initial, audit, SpecAudit(reject = true), SpecificationByProduct);
+        Ok(Some(saved)) <- specs.find("actual");
+        true <- saved == changed;
+        Ok(edited) <- Specification.update_or_create_with(storage, "keys", initial, audit, audit, SpecificationByProduct);
+        true <- not edited.created and edited.record.value.note == "old" and edited.record.revision == 3;
+        Ok(defaulted) <- specs.find_or_create(initial);
+        true <- not defaulted.created and defaulted.record == edited.record;
+        Ok(true) <- transaction[Bool](pool, (connection) -> hold(connection, url, reply, AlternateMatch));
+        a <- Message.unwrap[Int](Process.receive[Int]());
+        b <- Message.unwrap[Int](Process.receive[Int]());
+        true <- a != 0 and a + b == 0;
+        Ok(1) <- Warehouse.bind(pool, "audit-spec-race").query().count();
+        Ok(2) <- specs.query().count();
+        Ok(1) <- specs.upsert_many([draft], SpecificationByProduct, only = SpecificationUpdates().note());
+        Ok(None) <- specs.find("unused");
+        Ok(Some(matched)) <- specs.find("actual");
+        true <- matched.revision == 4 and matched.value.note == "new";
+        Ok(Some(independent)) <- other.find("unused");
+        true <- independent == separate.record
+    } else { _ -> false };
+    true.
+
+/** The alternate key must be fixed while preparing a new specification. */
+struct PrepareSpec { redirect: Bool }.
+
+impl Creating[String, NewSpecification] for PrepareSpec {
+    (hook: PrepareSpec) creating(connection: Connection, scope: String, draft: NewSpecification): Result[NewSpecification, Error] ->
+        when {
+            Some(product) <- draft.product();
+            Ok(_) <- Warehouse.bind(connection, scope + "-markers").create(NewWarehouse(product, "prepared"))
+        } else { _ -> Err(Error(Rejected, "Preparation should only run on a miss")) };
+        if {
+            hook.redirect -> Ok(draft.with_product_key("mug"));
+            _ -> Ok(draft.with_note("prepared"))
+        }.
+}.
+
+/** A changed selector and a rejected listener must leave the caller's earlier work intact. */
+recover_preparation(connection: Connection): Result[Bool, Error] ->
+    let storage = TransactionSession(connection);
+    let draft = NewSpecification("key", "cup", "raw");
+    let redirect = SpecificationCreation().prepare(PrepareSpec(redirect = true));
+    let rejected = SpecificationCreation().prepare(PrepareSpec(redirect = false)).listen(SpecAudit(reject = true));
+    when {
+        Ok(_) <- Warehouse.bind(connection, "keys-markers").create(NewWarehouse("keep", "retained"));
+        Err(Error {code: SpecificationMatchChanged, message: _}) <- redirect.find_or_create(storage, "keys", draft, SpecificationByProduct);
+        Err(Error {code: Rejected, message: _}) <- rejected.find_or_create(storage, "keys", draft, SpecificationByProduct);
+        Ok(1) <- Warehouse.bind(connection, "keys-markers").query().count();
+        Ok(None) <- Specification.bind(connection, "keys").find("key");
+        Ok(0) <- Warehouse.bind(connection, "audit-spec-cup").query().count()
+    } else { _ -> Ok(false) };
+    Ok(true).
+
+/** Existing rows bypass creation hooks and use the unmodified input for updates. */
+prepared(pool: Pool): Bool ->
+    let storage = PooledSession(pool);
+    let audit = SpecAudit(reject = false);
+    let hooks = SpecificationCreation().prepare(PrepareSpec(redirect = false)).listen(audit);
+    let input = NewSpecification("key", "cup", "raw");
+    let edit = NewSpecification("unused", "cup", "edited");
+    when {
+        Ok(true) <- transaction[Bool](pool, recover_preparation);
+        Ok(Some(_)) <- Warehouse.bind(pool, "keys-markers").find("keep");
+        Ok(inserted) <- hooks.update_or_create(storage, "keys", input, SpecificationByProduct);
+        true <- inserted.created and inserted.record.value.note == "prepared";
+        Ok(found) <- hooks.find_or_create(storage, "keys", edit, SpecificationByProduct);
+        true <- not found.created and found.record == inserted.record;
+        Ok(changed) <- hooks.update_or_create_with(storage, "keys", edit, audit, SpecificationByProduct);
+        true <- not changed.created and changed.record.key == inserted.record.key;
+        true <- changed.record.value.note == "edited" and changed.record.revision == 2;
+        Ok(2) <- Warehouse.bind(pool, "keys-markers").query().count();
+        Ok(2) <- Warehouse.bind(pool, "audit-spec-cup").query().count()
+    } else { _ -> false };
+    true.
+
+/** A composite target on an identity table must keep the database-assigned ID. */
+locations(pool: Pool): Bool ->
+    let locations = Stock.bind(pool, "keys");
+    let draft = NewStock("mug", "main");
+    when {
+        Ok(first) <- locations.upsert(draft, None, StockByProductAndWarehouse);
+        Ok(0) <- locations.upsert_many([draft], StockByProductAndWarehouse, only = StockUpdates().warehouse_value("other"));
+        Ok(hit) <- locations.find_or_create(draft, StockByProductAndWarehouse);
+        true <- not hit.created and hit.record == first;
+        Ok(same) <- locations.update_or_create(draft, StockByProductAndWarehouse);
+        true <- not same.created and same.record == first;
+        Err(RevisionConflict) <- locations.upsert(draft, Some(2), StockByProductAndWarehouse);
+        Ok(other) <- locations.find_or_create(NewStock("mug", "other"), StockByProductAndWarehouse);
+        true <- other.created and other.record.key.id != first.key.id;
+        Ok(scoped) <- Stock.bind(pool, "other-keys").find_or_create(draft, StockByProductAndWarehouse);
+        true <- scoped.created and scoped.record.key.id != first.key.id;
+        Ok(0) <- locations.upsert_many([draft, draft], StockByProductAndWarehouse);
+        Ok(2) <- locations.query().count()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    assert(defaults(pool));
+    assert(stale(pool, url));
+    assert(listeners(pool));
+    assert(race(pool, url));
+    assert(match_race(pool, url));
+    assert(ignore_race(pool, url));
+    assert(alternate(pool, url));
+    assert(locations(pool));
+    assert(prepared(pool));
+    true.
+
+assert(run());
+println("Conditional inserts, scoped primary and alternate keys, identity pairs, losing preparation rollback, match protection, defaults, uniqueness and transactional callbacks passed").

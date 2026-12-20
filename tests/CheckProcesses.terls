@@ -1,0 +1,109 @@
+#!/usr/bin/env -S terlc run
+/** Verify native command bounds and deterministic, isolated process substitutions. */
+import std.core.{Result, Unit}.
+import std.core.Int.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import std.io.{Directory, File}.
+import std.system.Process.
+import std.system.Process.{Command, Output, ProcessError, TimedOut, OutputLimitExceeded, InvalidRequest}.
+import std.time.Clock.
+import turlo.runtime.Work.
+import turlo.queue.Queue.
+import turlo.runtime.Operations.{Operation, Observer, Attempt}.
+import turlo.runtime.Processes.{Runner, Executor, ExpectedCommand}.
+
+struct Log { path: String }.
+
+impl Observer for Log {
+    (log: Log) observed(event: Attempt): Unit ->
+        assert(event.origin == None and event.duration_ns >= 0);
+        assert(event.timeout_ms > 0 and event.timeout_ms <= 5000);
+        let status = case event.status { Some(value) -> value.to_string(); None -> "error" };
+        assert(File.append_text(log.path, event.label + " " + event.number.to_string() + " " + status + "\n") == Ok(Unit));
+        Unit.
+}.
+
+type Recovering.
+
+impl Executor for Recovering {
+    (driver: Recovering) execute(command: Command, number: Int): Result[Output, ProcessError] ->
+        assert(command.timeout_ms > 0 and command.timeout_ms <= 5000);
+        if {
+            number == 1 -> Err(ProcessError(code = TimedOut, program = command.program, message = "Timeout"));
+            number == 2 -> Ok(Output(status = 75, stdout = "", stderr = "transient"));
+            _ -> Ok(Output(status = 0, stdout = "ready", stderr = ""))
+        }.
+}.
+
+fake(path: String): Bool ->
+    let command = Process.command("/missing/turlo-test").with_arguments(["private"]);
+    let fake = ExpectedCommand(command = command, output = Output(status = 7, stdout = "fake", stderr = ""));
+    when {
+        Ok(budget) <- Work.within_ms(5000);
+        Ok(policy) <- Queue.retry_policy(3, 1)
+    } else { _ -> false };
+    let op = Operation("convert").listen(Log(path = path)).retry(policy);
+    let runner = Runner(command, op);
+    when {
+        Ok(done) <- runner.using(budget, Recovering);
+        true <- done.stdout == "ready";
+        Ok(other) <- runner.using(budget, fake);
+        true <- other.status == 7 and other.stdout == "fake";
+        Err(mismatch) <- Runner(command.with_stdin("other")).using(budget, fake);
+        true <- mismatch.code == InvalidRequest;
+        Ok(text) <- File.read_text(path);
+        true <- text == "convert 1 error\nconvert 2 75\nconvert 3 0\nconvert 1 7\n";
+        Ok(short) <- Work.within_ms(1)
+    } else { _ -> false };
+    let _wait = Clock.sleep_ms(5);
+    when {
+        Err(reason) <- runner.using(short, fake);
+        true <- reason.code == TimedOut;
+        Ok(unchanged) <- File.read_text(path)
+    } else { _ -> false };
+    unchanged == text.
+
+limits(): Bool ->
+    let command = Process.command("/missing/retries");
+    when {
+        Ok(budget) <- Work.within_ms(5000);
+        Ok(policy) <- Queue.retry_policy(2, 0);
+        Ok(long_delay) <- Queue.retry_policy(4, 60000);
+        Ok(last) <- Runner(command, Operation("limited").retry(policy)).using(budget, Recovering);
+        true <- last.status == 75;
+        Err(first) <- Runner(command, Operation("delay").retry(long_delay)).using(budget, Recovering);
+        true <- first.code == TimedOut
+    } else { _ -> false };
+    budget.active().
+
+native(): Bool ->
+    let cat = Process.command("/bin/cat").with_stdin("hello");
+    let slow = Process.command("/bin/sleep").with_arguments(["2"]);
+    when {
+        Ok(budget) <- Work.within_ms(5000);
+        Ok(output) <- Runner(cat).run(budget);
+        true <- output.stdout == "hello" and output.status == 0;
+        Err(large) <- Runner(cat.with_output_limit_bytes(2)).run(budget);
+        true <- large.code == OutputLimitExceeded;
+        Ok(failed) <- Runner(Process.command("/bin/false")).run(budget);
+        true <- failed.status == 1;
+        Err(timeout) <- Runner(slow.with_timeout_ms(25)).run(budget);
+        true <- timeout.code == TimedOut;
+        Ok(short) <- Work.within_ms(40);
+        Err(late) <- Runner(slow).run(short)
+    } else { _ -> false };
+    late.code == TimedOut and not short.active().
+
+run(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-processes") } else { _ -> false };
+    let passed = fake(root + "/trace");
+    let closed = Directory.remove_all(root);
+    passed and closed == Ok(Unit).
+
+assert(run());
+assert(limits());
+println("Fake command matching, bounded retries, trace order and pre-launch expiry passed");
+assert(native());
+println("Native process stdin, output limits, exit status and command and request deadlines passed").

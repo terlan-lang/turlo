@@ -1,0 +1,88 @@
+#!/usr/bin/env -S terlc run
+/** Resource names, parent parameters, dispatch and OpenAPI use the same routes. */
+import std.collections.Map.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response, Router}.
+import std.http.Router.RouteInfo.
+import std.io.Console.println.
+import turlo.http.OpenApi.
+import turlo.routing.Resources.{Resource, ResourceRoutes, Singleton}.
+import turlo.routing.Middleware.RequestFilter.
+import std.http.Router.{Continue, MiddlewareResult, Respond}.
+import turlo.routing.Routes.{RouteSet, UnknownRoute}.
+import turlo.testing.TestClient.TestClient.
+
+handle(request: Request): Response -> Response().json({method: request.method()}).
+describe(): Json -> Json.encode({responses: {"200": {description: "OK"}}}).
+
+struct Gate { header: String, status: Int }.
+impl RequestFilter for Gate {
+    (gate: Gate) inspect(request: Request): MiddlewareResult ->
+        case request.header(gate.header) {
+            Some("yes") -> Continue;
+            _ -> Respond(Response.text("Denied", gate.status))
+        }.
+}.
+
+check_singleton(): Bool ->
+    let first = Gate(header = "x-first", status = 401);
+    let second = Gate(header = "x-second", status = 403);
+    let profile = Singleton("profile").create(handle, describe).store(handle, describe)
+        .show(handle, describe).edit(handle, describe).update(handle, describe)
+        .replace(handle, describe).destroy(handle, describe);
+    when {
+        Err(missing) <- profile.filter("udpate", first);
+        true <- missing.name == "profile.udpate";
+        Ok(once) <- profile.filter("update", first);
+        Ok(twice) <- once.filter("update", second);
+        Ok(collection) <- Resource("notes").index(handle, describe).store(handle, describe).filter("store", first)
+    } else { _ -> false };
+    let routes = RouteSet().singleton("/projects/:project/profile", twice).resource("/notes", collection);
+    let client = TestClient(routes.mount(Router()));
+    let path = "/projects/a/profile";
+    let params = Map({"project", "a"});
+    assert(routes.url("profile.show", params) == Ok(path));
+    assert(routes.url("profile.edit", params) == Ok(path + "/edit"));
+    assert(routes.url("profile.index", params) == Err(UnknownRoute(name = "profile.index")));
+    assert(client.send(Request(path = path)).status_code() == 200);
+    assert(client.send(Request(path = path + "/other")).status_code() == 404);
+    assert(client.send(Request(path = path, method = "PATCH")).status_code() == 401);
+    assert(client.send(Request(path = path, method = "PATCH", headers = [{"x-first", "yes"}])).status_code() == 403);
+    assert(client.send(Request(path = path, method = "PATCH", headers = [{"x-first", "yes"}, {"x-second", "yes"}])).status_code() == 200);
+    assert(client.send(Request(path = "/notes")).status_code() == 200);
+    assert(client.send(Request(path = "/notes", method = "POST")).status_code() == 401);
+    case OpenApi.paths(Json.object(), routes).get("/projects/{project}/profile") {
+        Ok(operations) -> operations.object_length() == Ok(5);
+        _ -> false
+    }.
+
+assert(check_singleton());
+let read = Resource("projects.products", "code").index(handle, describe).show(handle, describe);
+let actions = read.store(handle, describe).update(handle, describe).replace(handle, describe).destroy(handle, describe);
+let routes = RouteSet().group("/projects/:project", RouteSet().resource("/products", actions));
+let item = Map({"project", "alpha"}, {"code", "a b"});
+assert(routes.url("projects.products.index", item) == Ok("/projects/alpha/products"));
+assert(routes.url("projects.products.update", item) == Ok("/projects/alpha/products/a%20b"));
+assert(RouteSet().resource("/products", read).url("projects.products.store", item)
+    == Err(UnknownRoute(name = "projects.products.store")));
+let router = routes.mount(Router());
+assert(router.routes() == [
+    RouteInfo(method = "GET", path = "/projects/:project/products"),
+    RouteInfo(method = "GET", path = "/projects/:project/products/:code"),
+    RouteInfo(method = "POST", path = "/projects/:project/products"),
+    RouteInfo(method = "PATCH", path = "/projects/:project/products/:code"),
+    RouteInfo(method = "PUT", path = "/projects/:project/products/:code"),
+    RouteInfo(method = "DELETE", path = "/projects/:project/products/:code")
+]);
+let client = TestClient(router);
+let member = "/projects/alpha/products/m6";
+assert(client.send(Request(path = member, method = "PATCH")).body_text() == Some("{\"method\":\"PATCH\"}"));
+assert(client.send(Request(path = member, method = "DELETE")).body_text() == Some("{\"method\":\"DELETE\"}"));
+let paths = OpenApi.paths(Json.object(), routes);
+assert(case paths.get("/projects/{project}/products") { Ok(entry) -> entry.object_length() == Ok(2); _ -> false });
+assert(case paths.get("/projects/{project}/products/{code}") { Ok(entry) -> entry.object_length() == Ok(4); _ -> false });
+let tasks = RouteSet().resource("/tasks", Resource("tasks").update(handle, describe, "edit"));
+assert(tasks.url("tasks.edit", Map({"id", "3"})) == Ok("/tasks/3"));
+println("Resource action selection, names, dispatch and OpenAPI passed").

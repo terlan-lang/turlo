@@ -1,0 +1,93 @@
+#!/usr/bin/env -S terlc run
+import turlo.http.Responses.{CollectionReply, CountedReply, CursorReply, RedirectReply, Reply, SimpleReply}.
+import turlo.http.Failures.FailurePolicy.
+import std.collections.List.
+import std.core.Result.
+import std.core.Result.{Ok, Err}.
+import std.core.Option.{None, Some}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import std.io.Console.println.
+import turlo.http.{Responses, Requests, Output, Accept, Failures}.
+import turlo.http.Output.JsonObject.
+import turlo.http.Parameters.IntegerParameter.
+import turlo.orm.Pagination.Pagination.
+import turlo.http.Problems.JsonProblem.
+import turlo.routing.Routes.Get.
+
+type Row = {id: Int, secret: String}.
+row(id: Int): Row -> {id: id, secret: "hidden"}.
+identifier(value: Row): Int -> value.id.
+missing(): JsonProblem -> JsonProblem(status = 404, description = "Missing", code = "missing", headers = []).
+search(id: Int): Result[List[Row], JsonProblem] ->
+    if { id == 1 -> Ok([row(1), row(2)]); _ -> Err(missing()) }.
+
+pages(shape: JsonObject[Row]): Bool ->
+    let policy = Pagination(default_size = 1, max_size = 3);
+    when {
+        Ok(page) <- policy.read(Request());
+        Ok(counted) <- page.result([row(1)], 2);
+        Ok(simple) <- page.simple([row(1), row(2)]);
+        Ok(cursor) <- policy.cursor(Request());
+        Ok(window) <- cursor.window([row(1), row(2)], identifier, false);
+        Ok(last) <- cursor.window([row(2)], identifier, false)
+    } else { _ -> false };
+    let result = CountedReply(shape, policy);
+    let lookahead = SimpleReply(shape, policy);
+    let seek = CursorReply(shape, policy);
+    result.respond(counted).body_text() == Some(Json.encode({data: [{id: 1}], page: 1, per_page: 1,
+        total: 2, last_page: 2, has_more: true}).to_string())
+        and lookahead.respond(simple).body_text() == Some(Json.encode({data: [{id: 1}], page: 1, per_page: 1, has_more: true}).to_string())
+        and seek.respond(window).body_text() == Some(Json.encode({data: [{id: 1}], per_page: 1, next_cursor: 1}).to_string())
+        and seek.respond(last).body_text() == Some(Json.encode({data: [{id: 2}], per_page: 1, next_cursor: Json.null()}).to_string())
+        and result.schema().to_string().contains("\"maximum\":3")
+        and not lookahead.schema().to_string().contains("total")
+        and seek.schema().to_string().contains("next_cursor").
+
+let offers = ["application/json", "text/plain"];
+assert(Accept.preferred(Request(), offers) == Some("application/json"));
+assert(Accept.preferred(Request(headers = [{"accept", "text/*;q=0.5, application/json;q=0.3"}]), offers) == Some("text/plain"));
+assert(Accept.preferred(Request(headers = [{"accept", "TEXT/PLAIN;Q=1, */*;q=1"}]), offers) == Some("text/plain"));
+assert(Accept.preferred(Request(headers = [{"accept", "application/*;q=0, */*"}]), offers) == Some("text/plain"));
+assert(Accept.preferred(Request(headers = [{"accept", "text/plain;q=0.0001, application/json;q=0"}]), offers) == None);
+assert(Accept.preferred(Request(headers = [{"accept", "image/*"}]), offers) == None);
+let failures = FailurePolicy[Int]().on((id: Int) -> id == 2, missing());
+assert(failures.respond(Request(), "list", 2).status_code() == 404);
+assert(failures.respond(Request(), "list", 3).body_text() == Some("{\"error\":\"internal_error\"}"));
+let private = Response.text("private-diagnostics", 503);
+assert(failures.rejected(Request(), "list", private).body_text() == Some("{\"error\":\"internal_error\"}"));
+let shared = failures.on((id: Int) -> id == 4,
+    JsonProblem(status = 404, description = "Removed", code = "removed", headers = []));
+let errors = shared.document(Json.object()).to_string();
+assert(errors.contains("\"missing\"") and errors.contains("\"removed\"") and errors.contains("anyOf"));
+
+let shape = JsonObject[Row]().integer("id", identifier);
+let created = Reply(shape, "Created", 201);
+assert(not created.with_text((value: Row) -> "public").document(Json.object()).to_string().contains("text/plain"));
+assert(created.respond(row(3)).status_code() == 201);
+assert(created.respond(row(3)).body_text() == Some("{\"id\":3}"));
+assert(pages(shape));
+let reply = CollectionReply(shape);
+assert(reply.respond([]).body_text() == Some("[]"));
+let input = Requests.query("id", IntegerParameter(1));
+let operation = Json.encode({operationId: "list", responses: missing().document(Json.object())});
+let route = reply.route(Get, "/rows", input, operation, search);
+let changed = operation.put("operationId", "another");
+assert(changed.to_string().contains("another"));
+let handle = route.handler;
+let describe = route.describe;
+assert(handle(Request(query_string = "id=1")).body_text() == Some("[{\"id\":1},{\"id\":2}]"));
+assert(handle(Request(query_string = "id=2")).status_code() == 404);
+assert(handle(Request(query_string = "id=0")).status_code() == 422);
+let spec = describe().to_string();
+assert(spec.contains("\"200\"") and spec.contains("\"404\"") and spec.contains("\"422\""));
+assert(spec.contains("\"items\"") and not spec.contains("secret"));
+assert(spec.contains("\"operationId\":\"list\"") and not spec.contains("another"));
+assert(case Responses.local("/reports/1?q=a%20b#lines") {
+    Ok(target) -> RedirectReply().respond(target).header_values("Location") == ["/reports/1?q=a%20b#lines"];
+    _ -> false
+});
+assert(case Responses.local("//other.test") { Err(_) -> true; _ -> false });
+assert(case Responses.local("/\\other.test") { Err(_) -> true; _ -> false });
+assert(case Responses.local("/path\r\nX-Header:1") { Err(_) -> true; _ -> false });
+println("Typed response projections, page metadata, route outcomes and OpenAPI passed").

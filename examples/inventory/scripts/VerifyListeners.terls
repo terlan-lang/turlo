@@ -1,0 +1,151 @@
+#!/usr/bin/env -S terlc run
+/** Exercise generated transactional listeners through model calls and mounted HTTP routes. */
+import inventory.Warehouse.
+import inventory.Warehouse.{Warehouse, NewWarehouse, WarehouseChange, WarehouseRecord, WarehouseNoEvent}.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.db.Postgres.{Connection, batch_execute}.
+import std.http.{Request, Router}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.auth.Members.BearerScope.
+import turlo.database.PostgresSessions.{Session, Updated, Deleted, AfterCommit, Commit, TransactionSession}.
+import turlo.orm.Records.{Loaded, MissingRecord, RevisionConflict, InvalidRevision}.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.RouteSet.
+import turlo.testing.TestClient.TestClient.
+
+type Refused.
+type UnexpectedSnapshot.
+
+/** A second generated insert must share the mutation's commit or rollback. */
+struct Audit { path: String, refuse: Bool }.
+
+record_change(audit: Audit, connection: Connection, code: String, tag: String): Result[Unit, Error] ->
+    when {
+        Ok(_) <- Warehouse.create_in(TransactionSession(connection), "audit-" + code, NewWarehouse(tag, "Recorded"));
+        Ok(_) <- File.append_text(audit.path, tag)
+    } else { _ -> Err(Error(UnexpectedSnapshot, "Could not record change")) };
+    if { audit.refuse -> Err(Error(Refused, "Reject change")); _ -> Ok(Unit) }.
+
+impl Updated[WarehouseRecord] for Audit {
+    (audit: Audit) updated(connection: Connection, previous: WarehouseRecord, saved: WarehouseRecord): Result[Unit, Error] ->
+        when {
+            true <- previous.key == saved.key and previous.revision == 1 and saved.revision == 2;
+            Some(change) <- saved.changed(previous, (place: Warehouse) -> place.label);
+            true <- change.previous == "Old" and change.current == "New";
+            None <- saved.changed(previous, (place: Warehouse) -> place.depot);
+            Ok(Some(found)) <- Warehouse.find_in(TransactionSession(connection), saved.key);
+            true <- found == saved
+        } else { _ -> Err(Error(UnexpectedSnapshot, "Unexpected update")) };
+        record_change(audit, connection, saved.key.depot, "U").
+}.
+
+impl Deleted[WarehouseRecord] for Audit {
+    (audit: Audit) deleted(connection: Connection, removed: WarehouseRecord): Result[Unit, Error] ->
+        when {
+            true <- removed.value.label == "New" and removed.revision == 2;
+            Ok(None) <- Warehouse.find_in(TransactionSession(connection), removed.key)
+        } else { _ -> Err(Error(UnexpectedSnapshot, "Unexpected deletion")) };
+        record_change(audit, connection, removed.key.depot, "D").
+}.
+
+impl AfterCommit[WarehouseRecord] for Audit {
+    (audit: Audit) committed(_saved: WarehouseRecord): Result[Unit, Error] ->
+        case File.append_text(audit.path, "C") {
+            Ok(_) -> Ok(Unit);
+            Err(_) -> Err(Error(UnexpectedSnapshot, "Could not deliver"))
+        }.
+}.
+
+/** Fail at COMMIT after the transactional listener has already written its related row. */
+late_failure(connection: Connection, original: WarehouseRecord, audit: Audit): Result[Commit[WarehouseRecord], Error] ->
+    when {
+        Ok(saved) <- Warehouse.update_with(TransactionSession(connection), original.key, 1, WarehouseChange().set_label("New"), audit);
+        Ok(_) <- batch_execute(connection, "CREATE TEMP TABLE late_edit (id int UNIQUE DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP; "
+            + "INSERT INTO late_edit VALUES (1), (1)")
+    } else { _ -> Err(Error(UnexpectedSnapshot, "Failed before commit")) };
+    Ok(Commit(saved).after_commit(audit)).
+
+/** Rebinding an already pooled session must not open more worker connections. */
+repeat_lookup(storage: Session, record: WarehouseRecord, remaining: Int): Bool ->
+    if {
+        remaining == 0 -> true;
+        _ -> when {
+            Ok(shared) <- storage.pooled(connect);
+            Ok(Some(found)) <- Warehouse.find_in(shared, record.key);
+            true <- found == record
+        } else { _ -> false };
+        repeat_lookup(shared, record, remaining - 1)
+    }.
+
+direct(storage: Session, path: String): Bool ->
+    let audit = Audit(path = path, refuse = false);
+    let refuse = Audit(path = path, refuse = true);
+    let edit = WarehouseChange().set_label("New");
+    when {
+        Ok(original) <- Warehouse.create_in(storage, "events", NewWarehouse("direct", "Old"));
+        true <- repeat_lookup(storage, original, 20);
+        Err(InvalidRevision) <- Warehouse.update_with(storage, original.key, 0, edit, audit);
+        Err(RevisionConflict) <- Warehouse.update_with(storage, original.key, 2, edit, audit);
+        Err(MissingRecord) <- Warehouse.update_with(storage, {tenant: "other", depot: "direct"}, 1, edit, audit);
+        false <- File.exists(path);
+        Err(Error {code: Refused, message: _}) <- Warehouse.update_with(storage, original.key, 1, edit, refuse);
+        Err(Error {code: _, message: message}) <- storage.commit[WarehouseRecord](connect,
+            (connection) -> late_failure(connection, original, audit));
+        true <- message.contains("duplicate key") and File.read_text(path) == Ok("UU");
+        Ok(Some(unchanged)) <- Warehouse.find_in(storage, original.key);
+        true <- unchanged == original;
+        Ok(None) <- Warehouse.find_in(storage, {tenant: "audit-direct", depot: "U"});
+        Ok(saved) <- Warehouse.update_with(storage, original.key, 1, edit, audit);
+        Err(RevisionConflict) <- Warehouse.delete_with(storage, saved.key, 1, audit);
+        Err(Error {code: Refused, message: _}) <- Warehouse.delete_with(storage, saved.key, 2, refuse);
+        Ok(Some(retained)) <- Warehouse.find_in(storage, saved.key);
+        true <- retained == saved;
+        Ok(None) <- Warehouse.find_in(storage, {tenant: "audit-direct", depot: "D"});
+        Ok(removed) <- Warehouse.delete_with(storage, saved.key, 2, audit);
+        Err(MissingRecord) <- Warehouse.delete_with(storage, saved.key, 2, audit);
+        Ok(Some(_)) <- Warehouse.find_in(storage, {tenant: "audit-direct", depot: "U"});
+        Ok(Some(_)) <- Warehouse.find_in(storage, {tenant: "audit-direct", depot: "D"})
+    } else { _ -> false };
+    removed == saved and File.read_text(path) == Ok("UUUDD").
+
+http(storage: Session, path: String): Bool ->
+    let audit = Audit(path = path, refuse = false);
+    let guard = BearerScope(Some("events"), Some(Hash.sha256("inventory-test")));
+    let resource = Warehouse.crud_listening("projects.warehouses", "Warehouse", guard, storage, WarehouseNoEvent(), audit, audit);
+    let routes = RouteSet().resource("/projects/:tenant/warehouses", resource);
+    let client = TestClient(routes.mount(Router()));
+    let url = "/projects/events/warehouses/http";
+    let headers = [{"authorization", "Bearer inventory-test"}];
+    let edit = Json.encode({label: "New", revision: 1}).to_string();
+    let remove = Json.encode({revision: 2}).to_string();
+    when {
+        Ok(_) <- Warehouse.create_in(storage, "events", NewWarehouse("http", "Old"));
+        true <- client.send(Request(method = "PATCH", path = url, body = edit)).status_code() == 401;
+        true <- client.send(Request(method = "PATCH", path = url, headers = headers, body = edit)).status_code() == 200;
+        true <- client.send(Request(method = "PATCH", path = url, headers = headers, body = edit)).status_code() == 409;
+        true <- client.send(Request(method = "DELETE", path = url, headers = headers, body = remove)).status_code() == 200;
+        Ok(None) <- Warehouse.find_in(storage, {tenant: "events", depot: "http"});
+        Ok(Some(_)) <- Warehouse.find_in(storage, {tenant: "audit-http", depot: "U"});
+        Ok(Some(_)) <- Warehouse.find_in(storage, {tenant: "audit-http", depot: "D"})
+    } else { _ -> false };
+    File.read_text(path) == Ok("UD").
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(storage) <- Session(Some(url)).pooled(connect);
+        Ok(root) <- Directory.create_temporary("turlo-listeners")
+    } else { _ -> false };
+    let passed = direct(storage, root + "/direct") and http(Session(Some(url)), root + "/http");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Transactional update and delete snapshots, rollback, deferred delivery and HTTP listeners passed").

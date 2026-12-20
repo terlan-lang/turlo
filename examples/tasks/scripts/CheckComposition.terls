@@ -1,0 +1,40 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Hash.
+import std.io.Console.println.
+import tasks.Access.{ProjectAccess, ProjectEditor, Unauthenticated, Unconfigured}.
+import tasks.Configuration.{ConfigurationError}.
+import tasks.Contracts.
+import tasks.Http.
+import tasks.Contracts.TaskDraft.
+import tasks.Store.
+
+let alpha = Configuration.parse(Some(Hash.sha256("alpha-token")), Some("alpha"), None);
+let beta = Configuration.parse(Some(Hash.sha256("beta-token")), Some("beta"), None);
+let alpha_access = ProjectAccess(settings = alpha.access);
+let beta_access = ProjectAccess(settings = beta.access);
+assert(alpha_access.authenticate(Some("Bearer alpha-token")) == Ok(ProjectEditor(project = "alpha")));
+assert(beta_access.authenticate(Some("Bearer beta-token")) == Ok(ProjectEditor(project = "beta")));
+assert(alpha_access.authenticate(Some("Bearer beta-token")) == Err(Unauthenticated));
+assert(beta_access.authenticate(Some("Bearer alpha-token")) == Err(Unauthenticated));
+assert(alpha_access.authenticate(None) == Err(Unauthenticated));
+let missing = Configuration.parse(None, None, None);
+assert(ProjectAccess(settings = missing.access).authenticate(None) == Err(Unconfigured));
+assert(Configuration.parse(Some("gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"), Some("alpha"), None).access
+    == Err(ConfigurationError(name = "TURLO_TASK_TOKEN_SHA256", problem = "invalid")));
+assert(Configuration.parse(Some("ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"), Some("alpha"), None).access
+    == Err(ConfigurationError(name = "TURLO_TASK_TOKEN_SHA256", problem = "invalid")));
+assert(Configuration.parse(None, Some("alpha"), None).access
+    == Err(ConfigurationError(name = "TURLO_TASK_TOKEN_SHA256", problem = "missing")));
+assert(Configuration.parse(Some(Hash.sha256("alpha-token")), Some("  "), None).access
+    == Err(ConfigurationError(name = "TURLO_TASK_PROJECT", problem = "invalid")));
+let editor = ProjectEditor(project = "alpha");
+let draft = TaskDraft(title = "Isolated write");
+assert(Http.create_task((project, title) -> if {
+    project == "alpha" and title == "Isolated write" -> Ok(41);
+    _ -> Ok(0)
+}, editor, draft) == Ok({id: 41, project: "alpha", title: "Isolated write"}));
+assert(Http.create_task(Store.writer(None), editor, draft) == Err(Contracts.storage_unavailable()));
+assert(Http.router_with(alpha, Store.writer(None), Store.reader(None)).routes().length() == Http.router_with(beta, Store.writer(None), Store.reader(None)).routes().length());
+println("Application configuration, isolated credentials, and injected task writes verified").

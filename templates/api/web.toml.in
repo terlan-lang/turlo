@@ -1,0 +1,3 @@
+
+[web.assets]
+directory = "_build/turlo-ui"

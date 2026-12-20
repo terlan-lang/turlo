@@ -1,0 +1,88 @@
+#!/usr/bin/env -S terlc run
+/** Verify typed storage codecs and authenticated private fields in PostgreSQL. */
+import inventory.Vault.
+import inventory.Vault.{NewVault, VaultNote, VaultBackup, VaultChange}.
+import inventory.Classification.{Internal, Restricted, UnknownClassification}.
+import postgres.Driver.connect.
+import std.core.Error.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.crypto.Entropy.
+import std.data.Json.
+import std.db.Postgres.{Pool, query_one, execute}.
+import std.encoding.Base64.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.ColumnKeys.{ColumnKeys, InvalidColumnKey, UnreadableColumn}.
+import turlo.database.PostgresSessions.PooledSession.
+
+key(): String -> Base64.encode_url_unpadded_bytes(Entropy.bytes(32)).
+
+/** Opening authenticates both the physical column and project. */
+misplaced(pool: Pool, keys: ColumnKeys): Bool ->
+    when {
+        Ok(1) <- execute(pool, "INSERT INTO vault_entries (project, code, category, private_note) SELECT 'other', code, category, private_note FROM vault_entries WHERE project='private' AND code='a'", []);
+        Ok(Some(foreign)) <- Vault.bind(pool, "other").find("a");
+        Err(UnreadableColumn) <- foreign.value.open_note(keys);
+        Ok(1) <- execute(pool, "UPDATE vault_entries SET backup=private_note WHERE project='private' AND code='a'", []);
+        Ok(Some(swapped)) <- Vault.bind(pool, "private").find("a");
+        Err(UnreadableColumn) <- swapped.value.open_backup(keys);
+        Ok(1) <- execute(pool, "UPDATE vault_entries SET private_note=private_note || '!' WHERE project='private' AND code='a'", []);
+        Ok(Some(altered)) <- Vault.bind(pool, "private").find("a");
+        Err(UnreadableColumn) <- altered.value.open_note(keys);
+        Ok(1) <- execute(pool, "UPDATE vault_entries SET category='?' WHERE project='private' AND code='a'", []);
+        Err(Error {code: UnknownClassification, message: _}) <- Vault.bind(pool, "private").find("a")
+    } else { _ -> false };
+    true.
+
+verify(pool: Pool, old: ColumnKeys, active: ColumnKeys, current: ColumnKeys): Bool ->
+    let storage = PooledSession(pool);
+    let scope = "private";
+    let entries = Vault.bind(pool, scope);
+    let text = "shelf café";
+    let first = NewVault("a", Internal, VaultNote(old, scope, text));
+    let second = NewVault("b", Restricted, VaultNote(old, scope, text))
+        .with_backup(Some(VaultBackup(old, scope, "temporary")));
+    when {
+        Some(Internal) <- first.category();
+        Ok([a, b]) <- Vault.create_many_in(storage, scope, [first, second]);
+        Ok("shelf café") <- a.value.open_note(active);
+        Ok(None) <- a.value.open_backup(active);
+        Ok(Some("temporary")) <- b.value.open_backup(active);
+        Err(UnreadableColumn) <- b.value.open_note(current);
+        Ok([Restricted]) <- entries.query([Vault.by_code("b")]).select(Vault.column_category());
+        Ok(Some(row)) <- query_one(pool, "SELECT count(DISTINCT private_note) AS n, bool_and(private_note <> $1 AND category IN ('I', 'R')) AS encoded FROM vault_entries WHERE project='private'", [Json.string(text)]);
+        Ok(2) <- row.int("n");
+        Ok(true) <- row.bool("encoded");
+        Ok(fields) <- Vault.public_json(a).keys();
+        true <- fields.length() == 2;
+        Ok(code) <- Vault.public_json(a).get("code");
+        Ok("a") <- code.as_string();
+        Ok(revision) <- Vault.public_json(a).get("revision");
+        true <- revision.as_int() == Ok(a.revision);
+        false <- Vault.public_schema().to_string().contains("note");
+        Ok(updated) <- Vault.update_in(storage, b.key, b.revision,
+            VaultChange().set_note(VaultNote(active, scope, "new")).set_backup(None).set_category(Internal));
+        Ok("new") <- updated.value.open_note(current);
+        Err(UnreadableColumn) <- updated.value.open_note(old);
+        Ok(None) <- updated.value.open_backup(active);
+        true <- updated.value.category == Internal
+    } else { _ -> false };
+    misplaced(pool, active).
+
+run(): Bool ->
+    let retired = key();
+    let primary = key();
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Err(InvalidColumnKey) <- ColumnKeys("bad");
+        Err(InvalidColumnKey) <- ColumnKeys(primary, ["bad"]);
+        Ok(old) <- ColumnKeys(retired);
+        Ok(active) <- ColumnKeys(primary, [retired]);
+        Ok(current) <- ColumnKeys(primary)
+    } else { _ -> false };
+    verify(pool, old, active, current).
+
+assert(run());
+println("Typed text codecs, scoped encryption, nullable values, key rotation and projection boundaries passed").

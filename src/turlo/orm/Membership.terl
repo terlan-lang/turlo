@@ -1,0 +1,60 @@
+/** Compare submitted values with a scoped selection in one PostgreSQL statement. */
+module turlo.orm.Membership.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, Row}.
+import turlo.orm.Patterns.{TextCase, CaseSensitive, IgnoreCase}.
+import turlo.orm.QueryEvents.QueryEvents.
+import turlo.orm.Subqueries.Deferred.
+
+/** Return positions whose values occur in the selected rows. */
+pub type Present.
+/** Return positions whose values do not occur in the selected rows. */
+pub type Absent.
+/** Choose which side of a membership check to return. */
+pub type Match = Present | Absent.
+
+/** A generated value selection and its equality semantics. */
+pub struct Probe { #plan: Deferred, #mode: TextCase }.
+
+/** Capture a scoped selection without executing its query. */
+pub constructor Probe {
+    /** Use IgnoreCase only for text selections. */
+    (selection: {plan: Deferred, mode: TextCase}): Probe ->
+        Probe { #plan: selection.plan, #mode: selection.mode }
+}.
+
+/** PostgreSQL returns positions in descending order so prepending restores input order. */
+positions(rows: List[Row], found: List[Int]): Result[List[Int], Error] ->
+    case rows {
+        [] -> Ok(found);
+        [row | rest] ->
+            when { Ok(index) <- row.int("__index") } else { Err(error) -> Err(error) };
+            positions(rest, [index | found])
+    }.
+
+/** A candidate provider must supply a JSON array. */
+type InvalidCandidates.
+
+/** Return zero-based positions in input order, including duplicates. Bind the scope
+ * first and the JSON array second. Selection filters allocate subsequent slots.
+ * The caller's pool or borrowed connection owns the read. Empty arrays skip SQL.
+ */
+pub (probe: Probe) indexes(target: Pool | Connection, events: QueryEvents, scope: Json, values: Json,
+    side: Match): Result[List[Int], Error] ->
+    when { Ok(size) <- values.length() } else { Err(_) -> Err(Error(InvalidCandidates, "Expected a validation array")) };
+    when { false <- size == 0 } else { true -> Ok([]) };
+    let source = probe.#plan.statement([scope, Json.string(values.to_string())]);
+    let condition = case side { Absent -> "NOT EXISTS"; Present -> "EXISTS" };
+    let comparison = case probe.#mode {
+        CaseSensitive -> "to_jsonb(selected.__value) = candidate.item";
+        IgnoreCase -> "lower(selected.__value) = lower(candidate.item #>> '{}')"
+    };
+    let sql = "SELECT candidate.slot - 1 AS __index FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS candidate(item, slot)"
+        + " WHERE " + condition + " (SELECT 1 FROM (" + source.sql + ") AS selected"
+        + " WHERE " + comparison + ") ORDER BY candidate.slot DESC";
+    when { Ok(rows) <- events.rows(target, sql, source.params) } else { Err(error) -> Err(error) };
+    positions(rows, []).

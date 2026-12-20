@@ -1,0 +1,56 @@
+#!/usr/bin/env -S terlc run
+/** Check prefix operators on generated columns and composed expressions. */
+import inventory.Product.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, batch_execute, transaction}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Subqueries.{UnaryOperator, BinaryOperator, SqlBigInt, SqlText}.
+
+type Unexpected.
+
+/** A transaction-local operator changes the result type from integer to text. */
+local_operator(connection: Connection): Result[Unit, Error] ->
+    when {
+        Ok(_) <- batch_execute(connection, "CREATE FUNCTION pg_temp.tag(bigint) RETURNS text LANGUAGE sql AS 'SELECT concat(chr(35), $1)'");
+        Ok(_) <- batch_execute(connection, "CREATE OPERATOR pg_temp.## (RIGHTARG = bigint, FUNCTION = pg_temp.tag)");
+        Ok(prefix) <- UnaryOperator("##", SqlBigInt(), SqlText(), schema = "pg_temp");
+        Ok([{"d", Some("#6")}]) <- Product.bind(connection, "gamma").query().filter(Product.by_code("d"))
+            .select(Product.column_code(), Product.field_quantity().apply_operator(prefix))
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Missing transaction-local prefix result")) };
+    Ok(Unit).
+
+verify(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Err(_) <- UnaryOperator("--", SqlBigInt(), SqlBigInt());
+        Err(_) <- UnaryOperator("-", SqlBigInt(), SqlBigInt(), schema = "bad.schema");
+        Ok(negate) <- UnaryOperator("-", SqlBigInt(), SqlBigInt());
+        Ok(invert) <- UnaryOperator("~", SqlBigInt(), SqlBigInt());
+        Ok(mask) <- BinaryOperator("&", SqlBigInt(), SqlBigInt(), SqlBigInt())
+    } else { _ -> false };
+    let rows = Product.bind(pool, "gamma").query();
+    let codes = Product.column_code();
+    let odd = Product.field_quantity().apply_operator(mask, 1);
+    let shortage = Product.field_quantity().minus(7).apply_operator(negate);
+    when {
+        Ok([{"d", Some(1)}]) <- rows.filter(shortage.less_than(2)).select(codes, shortage);
+        Ok(["d", "a", "b", "c"]) <- rows.order_by(shortage).select(codes);
+        Ok([{"a", Some(inverted)}]) <- rows.filter(Product.by_code("a")).select(codes, odd.apply_operator(invert));
+        true <- inverted == -2;
+        Ok([{"a", None}]) <- rows.filter(Product.by_code("a")).select(codes, Product.field_backup().length().apply_operator(negate));
+        Ok([group]) <- rows.group_by(Product.column_warehouse()).having(shortage.sum().greater_than(3)).select(shortage.total());
+        Some(total) <- group.value;
+        true <- group.key == "main" and total.text() == "4";
+        Ok([]) <- Product.bind(pool, "missing").query().filter(shortage.greater_than(0)).select(codes);
+        Ok(_) <- transaction[Unit](pool, local_operator)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+assert(verify());
+println("Prefix operators, calculated operands, grouped totals and transaction-local result types passed").

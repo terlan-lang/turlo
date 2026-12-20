@@ -1,0 +1,161 @@
+/** Durable checkpoints. Definitions compute the next wait and journals commit it. */
+module turlo.workflows.Workflows.
+
+import std.core.{Error, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+
+/** Suspend until a signal with this name, the current definition version and the expected
+ * revision arrives.
+ */
+pub type WaitingFor = {Atom["waiting_for"], signal: String}.
+/** Suspend until a Wake event arrives at or after this absolute millisecond timestamp. Use a
+ * clock shared by the workers and journal.
+ */
+pub type SleepingUntil = {Atom["sleeping_until"], at_ms: Int}.
+/** The run finished successfully. Later events cannot advance it. */
+pub type WorkflowCompleted.
+/** The run was cancelled. No later signal or timer can restart it. */
+pub type WorkflowCancelled.
+/** A persisted checkpoint either awaits a named signal, waits for time to pass or records a
+ * terminal outcome.
+ */
+pub type State = WaitingFor | SleepingUntil | WorkflowCompleted | WorkflowCancelled.
+/** A named external event addressed to one workflow version and revision. Authenticate the
+ * sender before submitting it.
+ */
+pub type Signal = {Atom["signal"], version: Int, revision: Int, name: String}.
+/** Ask a sleeping workflow to resume. Early delivery returns StillWaiting without writing a
+ * checkpoint.
+ */
+pub type Wake.
+/** Request cancellation of a waiting or sleeping run. A competing transition may win the
+ * next revision.
+ */
+pub type Cancel.
+/** The supported inputs to a workflow transition. Signals carry version and revision
+ * information.
+ */
+pub type Event = Signal | Wake | Cancel.
+/** A workflow snapshot with a positive stable ID, definition version, one-based revision and
+ * current state. Reload it from the journal after conflicts.
+ */
+pub struct Run { id: Int, version: Int, revision: Int, state: State }.
+
+/** A checkpoint contains an invalid identifier, revision, version, blank signal or negative
+ * wake time, or the next revision would overflow.
+ */
+pub type InvalidCheckpoint.
+/** The supplied definition or incoming signal targets a different version from the stored
+ * run.
+ */
+pub type UnsupportedVersion.
+/** The signal targets a different revision. Inspect the current state before sending another
+ * signal.
+ */
+pub type StaleSignal.
+/** The event kind or signal name does not match the current wait. */
+pub type UnexpectedEvent.
+/** A wake event arrived before the stored timer deadline. Leave the existing checkpoint in
+ * place.
+ */
+pub type StillWaiting.
+/** The run is already completed or cancelled and cannot accept further transitions. */
+pub type RunEnded.
+/** The journal declined the next revision. Reload the latest checkpoint before deciding
+ * whether to retry.
+ */
+pub type ConcurrentAdvance.
+
+/** Versioned application logic that computes the next checkpoint. Keep it free of external
+ * side effects because competing workers can evaluate it concurrently.
+ */
+pub trait Definition[Program] {
+    /** Return the positive version understood by this implementation. Preserve that version
+     * throughout a run.
+     */
+    (program: Program) version(): Int.
+    /** Compute the next state for a matched wait using the supplied time. Return an error to
+     * leave the journal unchanged.
+     */
+    (program: Program) resume(run: Run, now_ms: Int): Result[State, Error].
+}.
+
+/** Durable storage for ordered workflow revisions and any local effects committed with them. */
+pub trait Journal[Store] {
+    /** Atomically append the next revision and its local effects. Return true on commit, false
+     * for a conflicting revision and Err for a storage failure.
+     */
+    (store: Store) append_run(run: Run): Result[Bool, Error].
+}.
+
+/** Require a nonblank signal or a nonnegative wake time. Both terminal states are valid
+ * checkpoints.
+ */
+valid(state: State): Bool ->
+    case state {
+        WaitingFor(name) -> name.trim() != "";
+        SleepingUntil(at) -> at >= 0;
+        _ -> true
+    }.
+
+/** Validate checkpoint fields and delegate the atomic append. Translate a declined write
+ * into ConcurrentAdvance.
+ */
+persist(run: Run, store: Journal): Result[Run, Error] ->
+    if {
+        run.id < 1 or run.version < 1 or run.revision < 1 or not valid(run.state) ->
+            Err(Error(InvalidCheckpoint, "Invalid workflow checkpoint"));
+        _ -> case store.append_run(run) {
+            Ok(true) -> Ok(run);
+            Ok(false) -> Err(Error(ConcurrentAdvance, "Workflow revision already claimed"));
+            Err(reason) -> Err(reason)
+        }
+    }.
+
+/** Persist revision one under a positive application-selected ID using the definition's
+ * version. Reusing an existing ID must be rejected by the journal.
+ */
+pub start(id: Int, initial: State, program: Definition, store: Journal): Result[Run, Error] ->
+    persist(Run(id = id, version = program.version(), revision = 1, state = initial), store).
+
+/** Validate the event against the current wait and clock. Handle cancellation directly and
+ * invoke the definition only for a matching signal or due timer.
+ */
+next(run: Run, event: Event, now_ms: Int, program: Definition): Result[State, Error] ->
+    case run.state {
+        WorkflowCompleted -> Err(Error(RunEnded, "Workflow already completed"));
+        WorkflowCancelled -> Err(Error(RunEnded, "Workflow already cancelled"));
+        WaitingFor(expected) -> case event {
+            Cancel -> Ok(WorkflowCancelled);
+            Signal(version, revision, name) -> if {
+                version != run.version -> Err(Error(UnsupportedVersion, "Unsupported signal version"));
+                revision != run.revision -> Err(Error(StaleSignal, "Stale workflow signal"));
+                name != expected -> Err(Error(UnexpectedEvent, "Unexpected workflow signal"));
+                _ -> program.resume(run, now_ms)
+            };
+            _ -> Err(Error(UnexpectedEvent, "Workflow requires a signal"))
+        };
+        SleepingUntil(at) -> case event {
+            Cancel -> Ok(WorkflowCancelled);
+            Wake -> if {
+                now_ms < at -> Err(Error(StillWaiting, "Workflow timer is not due"));
+                _ -> program.resume(run, now_ms)
+            };
+            _ -> Err(Error(UnexpectedEvent, "Workflow requires a timer"))
+        }
+    }.
+
+/** Validate the stored version, revision and event, compute the next state and commit one
+ * new revision. Return the committed snapshot. On ConcurrentAdvance reload the journal.
+ * Terminal runs reject all events.
+ */
+pub (run: Run) advance(event: Event, now_ms: Int, program: Definition, store: Journal): Result[Run, Error] ->
+    if {
+        run.version != program.version() -> Err(Error(UnsupportedVersion, "Unsupported workflow version"));
+        run.revision < 1 or not valid(run.state) -> Err(Error(InvalidCheckpoint, "Invalid workflow checkpoint"));
+        _ -> when { Some(revision) <- run.revision.checked_add(1) }
+            else { None -> Err(Error(InvalidCheckpoint, "Workflow revision overflow")) };
+            when { Ok(state) <- next(run, event, now_ms, program) } else { Err(reason) -> Err(reason) };
+            persist(Run(id = run.id, version = run.version, revision = revision, state = state), store)
+    }.

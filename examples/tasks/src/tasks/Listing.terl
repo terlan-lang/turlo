@@ -1,0 +1,95 @@
+module tasks.Listing.
+
+import std.core.Result.{Err, Ok}.
+import std.core.{Result, String}.
+import std.core.Option.{None, Some}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import tasks.Access.ProjectAccess.
+import tasks.Contracts.
+import tasks.Store.
+import tasks.TaskRow.{contains_title, TaskRowDescending}.
+import tasks.Store.{ReadTasks, Task, TaskQuery}.
+import turlo.auth.Auth.
+import turlo.routing.Filters.authorize.
+import turlo.http.Responses.{CountedReply, CursorReply}.
+import turlo.http.Responses.
+import turlo.orm.Pagination.{Pagination, PageBody, error_response}.
+import turlo.http.Output.JsonSuccess.
+
+/** Counted task response with project and title for each visible row. */
+pub type ListingBody = PageBody[Task].
+
+listing_success(): JsonSuccess -> JsonSuccess(status = 200, description = "Tasks ordered by id").
+
+selection(project: String, request: Request): Result[TaskQuery, Response] ->
+    let base = Store.tasks(project);
+    let filtered = case request.query("title") {
+        None -> base;
+        Some(text) -> base.filter(contains_title(text))
+    };
+    case request.query("sort") {
+        None -> Ok(filtered);
+        Some("id") -> Ok(filtered);
+        Some("-id") -> Ok(filtered.order_by(TaskRowDescending));
+        _ -> Err(Response().with_status(422).json({error: "invalid_sort", field: "sort"}))
+    }.
+
+task_id(task: Task): Int -> task.id.
+
+cursor_listing[Provider](reader: ReadTasks[Provider], query: TaskQuery, request: Request): Response ->
+    when { Ok(cursor) <- Pagination().cursor(request) } else { Err(error) -> error_response(error) };
+    when {
+        Ok(items) <- reader.seek(query, cursor);
+        Ok(result) <- cursor.window(items, task_id, query.order == TaskRowDescending)
+    } else { _ -> Contracts.storage_unavailable().respond() };
+    CursorReply(Contracts.task_fields(), Pagination()).respond(result).
+
+/** Check project access before reading filters or fetching a counted or cursor page. */
+pub index[Provider](access: ProjectAccess, reader: ReadTasks[Provider], request: Request): Response ->
+    case authorize(access, request) {
+        Err(response) -> response;
+        Ok(editor) -> when { Ok(query) <- selection(editor.project, request) }
+        else { Err(error) -> error };
+        case request.query("cursor") {
+          Some(_) -> cursor_listing(reader, query, request);
+          None -> case Pagination().read(request) {
+            Err(error) -> error_response(error);
+            Ok(page) -> case reader.counted(query, page) {
+                Err(_) -> Contracts.storage_unavailable().respond();
+                Ok(result) -> case page.result(result.data, result.total) {
+                    Err(_) -> Contracts.storage_unavailable().respond();
+                    Ok(result) -> CountedReply(Contracts.task_fields(), Pagination()).respond(result)
+                }
+            }
+          }
+        }
+    }.
+
+/** Describe the task-specific ordering, title filter and both page formats. */
+pub describe(): Json ->
+    let pagination = Pagination();
+    let item = Contracts.task_fields();
+    let counted = CountedReply(item, pagination).schema();
+    let cursor = CursorReply(item, pagination).schema();
+    let schema = Json.encode({oneOf: [counted, cursor]});
+    let responses = listing_success().document(Json.encode({
+        "422": {description: "Invalid pagination or ordering", content: {"application/json": {schema: {
+            oneOf: [Json.encode({"type": "object", required: ["error", "field"], properties: {
+                error: {"type": "string", "const": "invalid_pagination"}, field: {"type": "string", "enum": ["page", "per_page", "cursor"]}
+            }}), Json.encode({"type": "object", required: ["error", "field"], properties: {
+                error: {"type": "string", "const": "invalid_sort"}, field: {"type": "string", "const": "sort"}
+            }})]
+        }}}}
+    }), schema);
+    Json.encode({operationId: "listTasks", security: [{bearer: Json.array()}],
+        parameters: [
+            Json.encode({name: "project", required: true, schema: {"type": "string"}}).put("in", "path"),
+            Json.encode({name: "page", schema: {"type": "integer", minimum: 1, "default": 1}}).put("in", "query"),
+            Json.encode({name: "cursor", description: "Use start or the last returned ID. Omit page and keep the same filters and sort.", schema: {"type": "string", pattern: "^(start|[1-9][0-9]*)$"}}).put("in", "query"),
+            Json.encode({name: "per_page", schema: {"type": "integer", minimum: 1, maximum: pagination.max_size, "default": pagination.default_size}}).put("in", "query"),
+            Json.encode({name: "title", description: "Case-sensitive literal substring", schema: {"type": "string"}}).put("in", "query"),
+            Json.encode({name: "sort", schema: {"type": "string", "enum": ["id", "-id"], "default": "id"}}).put("in", "query")
+        ], responses: Contracts.auth_unavailable().document(
+            Auth.access_denied().document(Auth.bearer_required().document(responses)), ["storage_unavailable"])
+    }).

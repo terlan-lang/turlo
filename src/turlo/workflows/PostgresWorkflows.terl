@@ -1,0 +1,396 @@
+/** Durable versioned workflows with transactionally replayable named steps. */
+module turlo.workflows.PostgresWorkflows.
+
+import std.collections.List.
+import turlo.runtime.Tasks.Parallel.
+import turlo.runtime.Work.Budget.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Pool, Connection, Row, transaction}.
+import turlo.database.PostgresSessions.
+import turlo.orm.ReadModels.{Relation, SortKey, Predicate, Source, SkipDuplicate, ScopedUpdates}.
+import turlo.orm.Locks.{RowLock, ForShare, ForUpdate}.
+import turlo.orm.Queries.Query.
+import turlo.queue.Queue.{RetryPolicy, RetryAfter, Quarantined}.
+import turlo.workflows.Workflows.{Run, State, Event, Definition, Journal, WaitingFor, SleepingUntil,
+    WorkflowCompleted, WorkflowCancelled, InvalidCheckpoint, ConcurrentAdvance, UnsupportedVersion, Wake, advance, start}.
+
+/** Bind one actor's pool to the workflow ledger. Run IDs are unique across the database. */
+pub struct Ledger { pool: Pool, workflow: String }.
+/** No checkpoint exists under this ID. */
+pub type MissingRun.
+/** An unfinished step prevents normal advancement. Cancellation is still available. */
+pub type UnfinishedStep.
+
+/** Translate checkpoint variants into stable storage labels. */
+label(state: State): String ->
+    case state {
+        WaitingFor(_) -> "waiting";
+        SleepingUntil(_) -> "sleeping";
+        WorkflowCompleted -> "completed";
+        WorkflowCancelled -> "cancelled"
+    }.
+
+/** All claims and transitions require the requested version and active head.
+ * The correlated lookup leaves immutable revisions outside the lock target. */
+active_head(runs: Relation[Run], workflow: String, run: Run, number: Int): Query[Source[Run], Predicate[Run], List[SortKey[Run]]] ->
+    let revisions = Relation[Run]("turlo_revisions");
+    let id = runs.integer("id");
+    let head = runs.integer("revision");
+    let state = revisions.text("state");
+    let active = revisions.has(revisions.integer("id").same_as(id),
+        [revisions.integer("revision").same_as(head), state.equal_to("waiting").or_where(state.equal_to("sleeping"))]);
+    runs.scoped(runs.text("workflow").equal_to(workflow))
+        .filter(id.equal_to(run.id)).filter(runs.integer("version").equal_to(run.version))
+        .filter(head.equal_to(number)).filter(active).
+
+/** Hold the shared or exclusive lock until the owning transaction ends. */
+lock_head(lock: RowLock, workflow: String, run: Run, number: Int): Result[Bool, Error] ->
+    let runs = Relation[Run]("turlo_runs");
+    let query = active_head(runs, workflow, run, number);
+    case runs.fields(["id"]).first_locked(lock, query, (row: Row) -> row.int("id")) {
+        Ok(Some(_)) -> Ok(true);
+        Ok(None) -> Ok(false);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Read the deadline and step status after acquiring the exclusive head lock. */
+struct Prior { state: String, due: Bool, pending: Bool }.
+
+/** Decode the two flags observed in the same statement. */
+prior_state(row: Row): Result[Prior, Error] ->
+    when {
+        Ok(state) <- row.string("state");
+        Ok(due) <- row.bool("due");
+        Ok(pending) <- row.bool("pending")
+    } else { Err(reason) -> Err(reason) };
+    Ok(Prior(state = state, due = due, pending = pending)).
+
+/** Inspect the prior checkpoint on the locked connection using a fresh snapshot. */
+prior_checkpoint(connection: Connection, key: Int, number: Int): Result[Option[Prior], Error] ->
+    let revisions = Relation[Run]("turlo_revisions");
+    let steps = Relation[Run]("turlo_steps");
+    let id = revisions.integer("id");
+    let revision = revisions.integer("revision");
+    let pending = steps.has(steps.integer("id").same_as(id),
+        [steps.integer("revision").same_as(revision), steps.text("state").not_equal_to("done")]);
+    let query = revisions.scoped(id.equal_to(key)).filter(revision.equal_to(number));
+    revisions.fields(["state"]).with_flag("pending", pending).with_flag("due", revisions.integer("wake_ms").due())
+        .first_in(connection, query, prior_state).
+
+/** Acquire an exclusive head lock before examining pending steps so that a concurrent
+ * step finishes before the pending-step query takes its snapshot.
+ */
+move_head(connection: Connection, workflow: String, run: Run): Result[Bool, Error] ->
+    let runs = Relation[Run]("turlo_runs");
+    let id = runs.integer("id");
+    let owner = runs.text("workflow");
+    let version = runs.integer("version");
+    let revision = runs.integer("revision");
+    when { false <- run.revision == 1 } else {
+        true -> case runs.insert_in(connection, [id.set(run.id), owner.set(workflow), version.set(run.version),
+            revision.set(run.revision)], conflict = SkipDuplicate) {
+            Ok(count) -> Ok(count == 1);
+            Err(reason) -> Err(reason)
+        }
+    };
+    let number = run.revision - 1;
+    when { Ok(true) <- lock_head(RowLock(connection, ForUpdate), workflow, run, number) }
+    else { Err(reason) -> Err(reason); _ -> Ok(false) };
+    let cancel = run.state == WorkflowCancelled;
+    when { Ok(prior) <- prior_checkpoint(connection, run.id, number) }
+    else { Err(reason) -> Err(reason) };
+    when { Some(row) <- prior } else { None -> Ok(false) };
+    let current = runs.scoped(owner.equal_to(workflow)).filter(id.equal_to(run.id))
+        .filter(version.equal_to(run.version)).filter(revision.equal_to(number));
+    if {
+        row.state == "sleeping" and not row.due and not cancel -> Ok(false);
+        row.pending and not cancel -> Err(Error(UnfinishedStep, "Workflow has unfinished steps"));
+        _ -> case current.update_in(connection, [revision.set(run.revision)]) {
+            Ok(count) -> Ok(count == 1);
+            Err(reason) -> Err(reason)
+        }
+    }.
+
+/** Commit the head pointer together with its immutable revision. */
+append_checkpoint(connection: Connection, workflow: String, run: Run): Result[Bool, Error] ->
+    when { Ok(moved) <- move_head(connection, workflow, run) } else { Err(reason) -> Err(reason) };
+    when { true <- moved } else { false -> Ok(false) };
+    let signal = case run.state { WaitingFor(name) -> name; _ -> "" };
+    let wake = case run.state { SleepingUntil(at) -> at; _ -> 0 };
+    let revisions = Relation[Run]("turlo_revisions");
+    case revisions.insert_in(connection, [revisions.integer("id").set(run.id), revisions.integer("revision").set(run.revision),
+        revisions.text("state").set(label(run.state)), revisions.text("signal").set(signal), revisions.integer("wake_ms").set(wake)]) {
+        Ok(1) -> Ok(true);
+        Ok(_) -> Err(Error(InvalidCheckpoint, "Missing workflow revision"));
+        Err(reason) -> Err(reason)
+    }.
+
+/** Use Workflows.start and Run.advance to validate events before writing. */
+pub impl Journal for Ledger {
+    /** Append a validated revision and reject stale writers under the head lock. */
+    (store: Ledger) append_run(run: Run): Result[Bool, Error] ->
+        transaction[Bool](store.pool, (connection) -> append_checkpoint(connection, store.workflow, run)).
+}.
+
+/** Observe the checkpoint and server clock in the same statement. */
+struct Snapshot { run: Run, now_ms: Int }.
+/** Select a run at its committed head. */
+type Latest = {Atom["latest"], id: Int}.
+/** Select an immutable checkpoint by revision. */
+type Historical = {Atom["historical"], id: Int, revision: Int}.
+/** Select the earliest eligible timer for an installed workflow version. */
+type Due = {Atom["due"], version: Int}.
+/** The supported checkpoint lookups all require a workflow scope. */
+type Lookup = Latest | Historical | Due.
+
+/** Every read starts inside the ledger's workflow. Only historical reads
+ * may select a revision other than the one identified by the head. */
+snapshot(store: Ledger, lookup: Lookup): Result[Option[Snapshot], Error] ->
+    let runs = Relation[Run]("turlo_runs");
+    let revisions = Relation[Run]("turlo_revisions");
+    let steps = Relation[Run]("turlo_steps");
+    let id = runs.integer("id");
+    let head = runs.integer("revision");
+    let revision = revisions.integer("revision");
+    let wake = revisions.integer("wake_ms");
+    let fields = runs.fields(["id", "version"]).and_select(revisions.fields(["revision", "state", "signal", "wake_ms"])).with_clock();
+    let scoped = runs.join_scoped(revisions, id, revisions.integer("id"), runs.text("workflow").equal_to(store.workflow));
+    let latest = scoped.filter(head.same_as(revision));
+    let selection = case lookup {
+        Latest(key) -> latest.filter(id.equal_to(key));
+        Historical(key, number) -> scoped.filter(id.equal_to(key)).filter(revision.equal_to(number));
+        Due(version) -> latest.filter(runs.integer("version").equal_to(version))
+            .filter(revisions.text("state").equal_to("sleeping")).filter(wake.due())
+            .filter(steps.without(steps.integer("id").same_as(id),
+                [steps.integer("revision").same_as(head), steps.text("state").not_equal_to("done")]))
+            .order_by([wake.ascending(), id.ascending()])
+    };
+    fields.first(store.pool, selection, decode).
+
+/** Decode a validated storage row. */
+decode(row: Row): Result[Snapshot, Error] ->
+    when {
+        Ok(id) <- row.int("id");
+        Ok(version) <- row.int("version");
+        Ok(revision) <- row.int("revision");
+        Ok(status) <- row.string("state");
+        Ok(signal) <- row.string("signal");
+        Ok(wake) <- row.int("wake_ms");
+        Ok(now) <- row.int("now_ms")
+    } else { Err(reason) -> Err(reason) };
+    when { Ok(state) <- decode_state(status, signal, wake) } else { Err(reason) -> Err(reason) };
+    Ok(Snapshot(run = Run(id = id, version = version, revision = revision, state = state), now_ms = now)).
+
+/** Decode only known checkpoint tags so newer states cannot appear cancelled. */
+decode_state(status: String, signal: String, wake: Int): Result[State, Error] ->
+    case status {
+        "waiting" -> Ok(WaitingFor(signal));
+        "sleeping" -> Ok(SleepingUntil(wake));
+        "completed" -> Ok(WorkflowCompleted);
+        "cancelled" -> Ok(WorkflowCancelled);
+        _ -> Err(Error(InvalidCheckpoint, "Unknown workflow state"))
+    }.
+
+/** Load the latest committed snapshot or report an unknown run. */
+current(store: Ledger, id: Int): Result[Snapshot, Error] ->
+    case snapshot(store, Latest(id)) {
+        Ok(Some(row)) -> Ok(row);
+        Ok(None) -> Err(Error(MissingRun, "Unknown workflow run"));
+        Err(reason) -> Err(reason)
+    }.
+
+/** Inspect the latest checkpoint even if its definition is no longer installed. */
+pub (store: Ledger) inspect(id: Int): Result[Run, Error] ->
+    when { Ok(row) <- current(store, id) } else { Err(reason) -> Err(reason) };
+    Ok(row.run).
+
+/** Start a run or return its latest checkpoint after a competing start commits.
+ * The first valid initial state wins. Reuse requires the same workflow and version.
+ * IDs held by another workflow return MissingRun without exposing its checkpoint.
+ */
+pub (store: Ledger) start_once(id: Int, initial: State, program: Definition): Result[Run, Error] ->
+    case start(id, initial, program, store) {
+        Ok(run) -> Ok(run);
+        Err(Error {code: ConcurrentAdvance, message: _}) ->
+            when { Ok(existing) <- store.inspect(id) } else { Err(reason) -> Err(reason) };
+            if {
+                existing.version == program.version() -> Ok(existing);
+                _ -> Err(Error(UnsupportedVersion, "Unsupported workflow version"))
+            };
+        Err(reason) -> Err(reason)
+    }.
+
+/** Read one immutable checkpoint by its one-based revision number. */
+pub (store: Ledger) revision(id: Int, revision: Int): Result[Option[Run], Error] ->
+    case snapshot(store, Historical(id, revision)) {
+        Ok(Some(row)) -> Ok(Some(row.run));
+        Ok(None) -> Ok(None);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Deliver a signal, cancellation or timer using database time. */
+pub (store: Ledger) send(id: Int, event: Event, program: Definition): Result[Run, Error] ->
+    when { Ok(row) <- current(store, id) } else { Err(reason) -> Err(reason) };
+    row.run.advance(event, row.now_ms, program, store).
+
+/** Wake one due timer for the supplied version. A concurrent winner returns ConcurrentAdvance. */
+pub (store: Ledger) wake_due(program: Definition): Result[Option[Run], Error] ->
+    when { Ok(found) <- snapshot(store, Due(program.version())) } else { Err(reason) -> Err(reason) };
+    when { Some(row) <- found } else { None -> Ok(None) };
+    when { Ok(next) <- row.run.advance(Wake, row.now_ms, program, store) } else { Err(reason) -> Err(reason) };
+    Ok(Some(next)).
+
+/** A successful result retained for every replay of the same step. */
+pub type StepDone = {Atom["step_done"], output: String}.
+/** The earliest database timestamp in milliseconds for the next attempt. */
+pub type StepRetry = {Atom["step_retry"], at_ms: Int}.
+/** The retry policy is exhausted. Further calls return this decision without executing. */
+pub type StepFailed.
+/** The step was reserved but has no committed attempt yet. */
+pub type StepPending.
+/** Durable disposition of a named operation. */
+pub type StepResult = StepPending | StepDone | StepRetry | StepFailed.
+/** A persisted operation's attempt count and latest decision. */
+pub struct StepInfo { attempts: Int, result: StepResult }.
+/** Step names must be stable, nonempty and free of surrounding whitespace. */
+pub type InvalidWorkflowStep.
+
+/** Application effects run under a savepoint on the supplied transaction. */
+pub trait StepHandler[Target] {
+    /** Return the result to persist. Returning an error rolls back the writes and consumes one attempt. */
+    (target: Target) perform(connection: Connection, run: Run, name: String): Result[String, Error].
+}.
+
+/** Decode a committed step record, including reservations made before parallel dispatch. */
+step_info(row: Row): Result[StepInfo, Error] ->
+    when {
+        Ok(attempts) <- row.int("attempts");
+        Ok(state) <- row.string("state");
+        Ok(output) <- row.string("output");
+        Ok(retry) <- row.int("retry_ms")
+    } else { Err(reason) -> Err(reason) };
+    when { Ok(result) <- decode_step(state, output, retry) } else { Err(reason) -> Err(reason) };
+    Ok(StepInfo(attempts = attempts, result = result)).
+
+/** Read a known operation tag with its corresponding payload. */
+decode_step(state: String, output: String, retry: Int): Result[StepResult, Error] ->
+    case state {
+        "pending" -> Ok(StepPending);
+        "done" -> Ok(StepDone(output));
+        "retry" -> Ok(StepRetry(retry));
+        "failed" -> Ok(StepFailed);
+        _ -> Err(Error(InvalidWorkflowStep, "Unknown workflow step state"))
+    }.
+
+/** Look up a named result at any checkpoint, including completed and cancelled runs. */
+pub (store: Ledger) inspect_step(run: Run, name: String): Result[Option[StepInfo], Error] ->
+    let runs = Relation[StepInfo]("turlo_runs");
+    let steps = Relation[StepInfo]("turlo_steps");
+    let id = runs.integer("id");
+    let query = runs.join_scoped(steps, id, steps.integer("id"), runs.text("workflow").equal_to(store.workflow))
+        .filter(id.equal_to(run.id)).filter(runs.integer("version").equal_to(run.version))
+        .filter(steps.integer("revision").equal_to(run.revision)).filter(steps.text("name").equal_to(name));
+    steps.fields(["attempts", "state", "output", "retry_ms"]).first(store.pool, query, step_info).
+
+/** Atomically save output or schedule a retry relative to the database clock. */
+record_step(connection: Connection, run: Run, name: String, policy: RetryPolicy, attempt: Int, result: Result[String, Error]): Result[StepResult, Error] ->
+    let steps = Relation[StepInfo]("turlo_steps");
+    let query = steps.scoped(steps.integer("id").equal_to(run.id))
+        .filter(steps.integer("revision").equal_to(run.revision)).filter(steps.text("name").equal_to(name));
+    let fields = steps.fields(["attempts", "state", "output", "retry_ms"]);
+    let retry = steps.integer("retry_ms");
+    let state = steps.text("state");
+    let output = steps.text("output");
+    let outcome = case result {
+        Ok(value) -> [state.set("done"), output.set(value), retry.set(0)];
+        Err(_) -> case policy.after_failure(attempt) {
+            RetryAfter(delay) -> [state.set("retry"), output.set(""), retry.set_after_ms(delay)];
+            Quarantined -> [state.set("failed"), output.set(""), retry.set(0)]
+        }
+    };
+    let edits = [steps.integer("attempts").increment_by(1) | outcome];
+    when { Ok([info]) <- query.update_returning_in(connection, fields, edits, step_info) }
+    else { Err(reason) -> Err(reason); _ -> Err(Error(InvalidWorkflowStep, "Lost workflow step")) };
+    Ok(info.result).
+
+/** The locked step and retry eligibility observed on the same connection. */
+struct Claim { info: StepInfo, due: Bool }.
+
+/** Reuse the inspection decoder for both pending and completed attempts. */
+decode_claim(row: Row): Result[Claim, Error] ->
+    when {
+        Ok(info) <- step_info(row);
+        Ok(due) <- row.bool("due")
+    } else { Err(reason) -> Err(reason) };
+    Ok(Claim(info = info, due = due)).
+
+/** Lock the current revision in shared mode. Distinct names can proceed concurrently.
+ * A conflicting advance or cancellation must wait for the running steps.
+ */
+claim_step(connection: Connection, workflow: String, run: Run, name: String): Result[Claim, Error] ->
+    when { Ok(true) <- lock_head(RowLock(connection, ForShare), workflow, run, run.revision) }
+    else { Err(reason) -> Err(reason); _ -> Err(Error(ConcurrentAdvance, "Workflow checkpoint is no longer active")) };
+    let steps = Relation[StepInfo]("turlo_steps");
+    let id = steps.integer("id");
+    let revision = steps.integer("revision");
+    let key = steps.text("name");
+    let query = steps.scoped(id.equal_to(run.id)).filter(revision.equal_to(run.revision)).filter(key.equal_to(name));
+    let fields = steps.fields(["attempts", "state", "output", "retry_ms"]).with_flag("due", steps.integer("retry_ms").due());
+    when {
+        Ok(_) <- steps.insert_in(connection, [id.set(run.id), revision.set(run.revision), key.set(name)], conflict = SkipDuplicate);
+        Ok(saved) <- fields.first_locked(RowLock(connection, ForUpdate), query, decode_claim)
+    } else { Err(reason) -> Err(reason) };
+    case saved { Some(row) -> Ok(row); None -> Err(Error(InvalidWorkflowStep, "Missing workflow step")) }.
+
+/** Replay saved results before entering application code. Failed attempts leave no local effects. */
+attempt_step(connection: Connection, workflow: String, run: Run, name: String, policy: RetryPolicy, handler: StepHandler): Result[StepResult, Error] ->
+    when { Ok(claim) <- claim_step(connection, workflow, run, name) } else { Err(reason) -> Err(reason) };
+    let ready = case claim.info.result { StepPending -> true; StepRetry(_) -> claim.due; _ -> false };
+    when { true <- ready } else { false -> Ok(claim.info.result) };
+    let attempt = PostgresSessions.savepoint[Result[String, Error]](connection,
+        (active) -> Ok(handler.perform(active, run, name)),
+        (result) -> case result { Ok(_) -> true; Err(_) -> false });
+    case attempt {
+        Err(reason) -> Err(reason);
+        Ok(result) -> record_step(connection, run, name, policy, claim.info.attempts + 1, result)
+    }.
+
+/** Execute or replay one named operation at the active checkpoint. Retry by calling again
+ * after StepRetry's timestamp. Storage failures roll back the entire attempt.
+ */
+pub (store: Ledger) step(run: Run, name: String, policy: RetryPolicy, handler: StepHandler): Result[StepResult, Error] ->
+    if {
+        name == "" or name.trim() != name -> Err(Error(InvalidWorkflowStep, "Invalid step name"));
+        _ -> transaction[StepResult](store.pool, (connection) -> attempt_step(connection, store.workflow, run, name, policy, handler))
+    }.
+
+/** Reserve a whole group before starting workers. A signal or timer cannot advance
+ * past a reserved step even if the worker crashes before its first attempt.
+ * Registering the same group again preserves results and retry times.
+ */
+pub (store: Ledger) plan(run: Run, names: List[String]): Result[Unit, Error] ->
+    when { [] <- [name | name <- names, name == "" or name.trim() != name] }
+    else { _ -> Err(Error(InvalidWorkflowStep, "Invalid step name")) };
+    let runs = Relation[Run]("turlo_runs");
+    let steps = Relation[StepInfo]("turlo_steps");
+    let head = active_head(runs, store.workflow, run, run.revision);
+    let keys = [steps.integer("id").from_parent(runs.integer("id")),
+        steps.integer("revision").from_parent(runs.integer("revision"))];
+    case steps.text("name").insert_missing_for(store.pool, head, keys, names) {
+        Ok(true) -> Ok(Unit);
+        Ok(false) -> Err(Error(ConcurrentAdvance, "Workflow checkpoint is no longer active"));
+        Err(reason) -> Err(reason)
+    }.
+
+/** Run named steps concurrently with one actor-local ledger per child. Supply a factory
+ * using owned configuration. Never capture a parent pool in the factory or handler.
+ * Results follow input order. Retry the group to recover already committed siblings.
+ */
+pub (store: Ledger) parallel_steps(scope: Parallel, budget: Budget, open_store: () -> Result[Ledger, Error],
+    run: Run, names: List[String], policy: RetryPolicy, handler: StepHandler): Result[List[StepResult], Error] ->
+    when { Ok(_) <- store.plan(run, names) } else { Err(reason) -> Err(reason) };
+    scope.map[String, StepResult](names, budget, (name: String, current: Budget) ->
+        when { Ok(child) <- open_store() } else { Err(reason) -> Err(reason) };
+        child.step(run, name, policy, handler)).

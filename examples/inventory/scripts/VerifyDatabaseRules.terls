@@ -1,0 +1,261 @@
+#!/usr/bin/env -S terlc run
+/** Check field validation against the migrated PostgreSQL inventory. */
+import turlo.http.Requests.JsonBody.
+import turlo.validation.JsonRules.TextRule.
+import inventory.{Product, Warehouse}.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, execute}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.http.Request.
+import turlo.http.Requests.
+import turlo.validation.JsonRules.
+import turlo.http.Parameters.TextParameter.
+import std.system.Environment.
+import turlo.validation.DatabaseRules.
+import turlo.validation.DatabaseRules.Checks.
+import turlo.validation.DatabaseRules.Candidates.
+import turlo.database.PostgresSessions.transaction.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+import turlo.validation.Validation.{FieldError, Validation}.
+
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (trace: Capture) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** The same mapped warehouse label belongs to only one authorized scope. */
+scopes(pool: Pool): Bool ->
+    let names = Warehouse.field_label().values();
+    let products = Product.field_code().values();
+    let north = DatabaseRules.bind(pool, "alpha");
+    let south = DatabaseRules.bind(pool, "beta");
+    when {
+        Ok("North") <- north.exists("label", "North", names).unique("label", "South", names).finish("North");
+        Ok(7) <- south.exists("label", "South", names).unique("label", "North", names).finish(7);
+        Ok(true) <- north.exists("code", "Sam's bolt", products).finish(true);
+        Err(reason) <- north.exists("label", "South", names).unique("code", "Sam's bolt", products).finish(true)
+    } else { _ -> false };
+    let response = DatabaseRules.error_response(reason);
+    response.status_code() == 422 and response.body_text() == Some(Json.encode({error: "invalid_fields",
+        errors: [{field: "label", code: "exists"}, {field: "code", code: "unique"}]}).to_string()).
+
+/** Exact matching remains the default. Fold only text, leave wildcards
+ * literal and exclude the current row by its trusted scoped key. */
+folded(pool: Pool): Bool ->
+    let north = DatabaseRules.bind(pool, "alpha");
+    let labels = Warehouse.field_label().values();
+    let other = Warehouse.field_label().values([Warehouse.field_depot().not_equal_to("main")]);
+    let codes = Product.field_code().values().ignore_case();
+    let descriptions = Product.field_description().values().ignore_case();
+    when {
+        Ok(true) <- north.exists("label", "nOrTh", labels.ignore_case()).finish(true);
+        Err(Validation {errors: missing}) <- north.exists("label", "NORTH", labels)
+            .exists("foreign", "south", labels.ignore_case())
+            .exists("excluded", "North", other.ignore_case()).finish(true);
+        true <- [issue.field | issue <- missing] == ["label", "foreign", "excluded"];
+        Ok(true) <- north.unique("label", "NORTH", labels).finish(true);
+        Ok(true) <- north.unique("label", "south", labels.ignore_case()).finish(true);
+        Ok(true) <- north.unique("label", "nOrTh", other.ignore_case()).finish(true);
+        Ok(true) <- north.unique("code", "SAM'S %", codes).unique("code", "Sam's bol_", codes).finish(true);
+        Ok(true) <- north.unique("description", "", descriptions).finish(true);
+        Err(Validation {errors: blank}) <- DatabaseRules.bind(pool, "beta").unique("description", "", descriptions).finish(true);
+        true <- blank == [FieldError(field = "description", code = "unique", message = "")];
+        Err(Validation {errors: errors}) <- north.unique("label", "nOrTh", labels.ignore_case(), "Name taken")
+            .unique("code", "SAM'S BOLT", codes, "Duplicate code").finish(true)
+    } else { _ -> false };
+    errors == [
+        FieldError(field = "label", code = "unique", message = "Name taken"),
+        FieldError(field = "code", code = "unique", message = "Duplicate code")
+    ].
+
+/** Grouped filters stay inside the scope. A caller cannot widen the lookup
+ * by matching an alternative branch from another tenant. */
+filtered(pool: Pool): Bool ->
+    let checks = DatabaseRules.bind(pool, "gamma");
+    let within = Product.by_warehouse("main").or_where(Product.by_project("alpha"));
+    let selected = Product.field_code().values([within, Product.by_quantity(5)]);
+    let nulls = Product.field_code().values([Product.by_description(None)]);
+    let remaining = Product.field_code().values([within, Product.field_code().not_equal_to("b")]);
+    when {
+        Ok(true) <- checks.exists("code", "c", nulls).unique("code", "A", nulls.ignore_case()).finish(true);
+        Ok(true) <- checks.unique("code", "B", remaining.ignore_case()).finish(true);
+        Err(Validation {errors: other}) <- checks.unique("code", "C", remaining.ignore_case()).finish(true);
+        true <- other == [FieldError(field = "code", code = "unique", message = "")];
+        Ok(true) <- checks.exists("code", "b", selected).unique("code", "A", selected.ignore_case()).finish(true);
+        Ok(true) <- checks.unique("code", "SAM'S BOLT", selected.ignore_case()).finish(true);
+        Err(Validation {errors: issues}) <- checks.exists("wrong_scope", "Sam's bolt", selected, "Not available")
+            .exists("wrong_warehouse", "a", selected, "Wrong warehouse")
+            .unique("duplicate", "B", selected.ignore_case(), "Already used").finish(true)
+    } else { _ -> false };
+    issues == [
+        FieldError(field = "wrong_scope", code = "exists", message = "Not available"),
+        FieldError(field = "wrong_warehouse", code = "exists", message = "Wrong warehouse"),
+        FieldError(field = "duplicate", code = "unique", message = "Already used")
+    ].
+
+/** One query for repeated case variants, with indexed errors and no values in SQL. */
+folded_batch(pool: Pool, path: String): Bool ->
+    let source = Product.field_code().values([Product.by_warehouse("main")]).ignore_case();
+    let checks = DatabaseRules.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path)));
+    when {
+        Ok(true) <- checks.unique_each("items", List[String](), source).finish(true);
+        Err(Validation {errors: errors}) <- checks.unique_each("items", ["B", "A", "b", "C", "Sam's bolt"], source,
+            "code", "Code taken").finish(true);
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    errors == [
+        FieldError(field = "items.0.code", code = "unique", message = "Code taken"),
+        FieldError(field = "items.2.code", code = "unique", message = "Code taken"),
+        FieldError(field = "items.3.code", code = "unique", message = "Code taken")
+    ] and sql.split("\n").length() == 2 and sql.starts_with("3 SELECT")
+        and sql.contains("lower(selected.__value)") and sql.contains("$3")
+        and not sql.contains("gamma") and not sql.contains("main") and not sql.contains("Sam's bolt").
+
+/** Verify one query, filtered column bindings, missing duplicates and empty input. */
+folded_exists(pool: Pool, path: String): Bool ->
+    let codes = Product.field_code().values([Product.by_warehouse("main")]).ignore_case();
+    let checks = DatabaseRules.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path)));
+    when {
+        Ok(true) <- checks.exists_each("lines", List[String](), codes).finish(true);
+        Err(Validation {errors: errors}) <- checks.exists_each("lines", ["B", "A", "b", "C", "a", "%", "_"], codes,
+            "sku", "Unknown product").finish(true);
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    errors == [
+        FieldError(field = "lines.1.sku", code = "exists", message = "Unknown product"),
+        FieldError(field = "lines.4.sku", code = "exists", message = "Unknown product"),
+        FieldError(field = "lines.5.sku", code = "exists", message = "Unknown product"),
+        FieldError(field = "lines.6.sku", code = "exists", message = "Unknown product")
+    ] and sql.split("\n").length() == 2 and sql.starts_with("3 SELECT")
+        and sql.contains("lower(selected.__value)") and sql.contains("$3")
+        and not sql.contains("gamma") and not sql.contains("main").
+
+/** Verify exact existence checks with bound predicates and repeated missing values. */
+batches(pool: Pool, path: String): Bool ->
+    let selection = Product.field_code().values([Product.by_warehouse("main")]);
+    let checks = DatabaseRules.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path)));
+    let empty = List[String]();
+    when {
+        Ok(true) <- checks.exists_each("lines", empty, selection).finish(true);
+        Err(Validation {errors: errors}) <- checks.exists_each("lines", ["a", "b", "a", "' OR true --"], selection,
+            "sku", "Unknown product").finish(true);
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    errors == [
+        FieldError(field = "lines.0.sku", code = "exists", message = "Unknown product"),
+        FieldError(field = "lines.2.sku", code = "exists", message = "Unknown product"),
+        FieldError(field = "lines.3.sku", code = "exists", message = "Unknown product")
+    ] and sql.split("\n").length() == 2 and sql.starts_with("3 SELECT")
+        and sql.contains("$3") and not sql.contains("gamma") and not sql.contains("main") and not sql.contains("OR true").
+
+integers(pool: Pool): Bool ->
+    let values = Product.field_quantity().values();
+    let checks = DatabaseRules.bind(pool, "gamma");
+    when {
+        Ok(true) <- checks.exists("quantity", 6, values).finish(true);
+        Err(Validation {errors: errors}) <- checks.unique_each("sizes", [7, 5, 6], values).finish(true)
+    } else { _ -> false };
+    errors == [FieldError(field = "sizes.1", code = "unique"), FieldError(field = "sizes.2", code = "unique")].
+
+type Selection = {warehouse: String, codes: List[String]}.
+
+selection(warehouse: String, codes: List[String]): Selection ->
+    {warehouse: warehouse, codes: codes}.
+
+available(checks: Checks[String], input: Selection): Checks[String] ->
+    checks.exists_each("codes", input.codes,
+        Product.field_code().values([Product.by_warehouse(input.warehouse)]), "", "Unknown product").
+
+/** Observe the exact query count across rejected, missing and accepted inputs. */
+requests(pool: Pool, path: String): Bool ->
+    let checks = DatabaseRules.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path)));
+    let contract = Requests.path("warehouse", TextParameter)
+        .combine(JsonBody(TextRule().list().required("codes")), selection);
+    let headers = [{"content-type", "application/json"}];
+    let params = [{"warehouse", "main"}];
+    when {
+        Err(invalid) <- checks.read(Request(headers = headers, params = params, body = "{\"codes\":[0]}"), contract, available);
+        true <- invalid.status_code() == 422;
+        Err(_) <- File.read_text(path);
+        Err(missing) <- checks.read(Request(headers = headers, params = params, body = "{\"codes\":[\"b\",\"a\"]}"), contract, available);
+        true <- missing.status_code() == 422;
+        Some(body) <- missing.body_text();
+        Ok(value) <- checks.read(Request(headers = headers, params = params, body = "{\"codes\":[\"b\"]}"), contract, available);
+        Ok(trace) <- File.read_text(path)
+    } else { _ -> false };
+    value == selection("main", ["b"]) and trace.split("\n").length() == 3
+        and body == Json.encode({error: "invalid_fields", errors: [
+            {field: "codes.1", code: "exists", message: "Unknown product"}
+        ]}).to_string().
+
+type RollBack.
+
+/** A borrowed connection must see its own uncommitted changes. */
+changed(connection: Connection): Result[Unit, Error] ->
+    when {
+        Ok(1) <- execute(connection, "UPDATE warehouses SET display_name = 'Pending' WHERE project = 'alpha' AND code = 'main'", []);
+        Ok(true) <- DatabaseRules.bind(connection, "alpha").exists("label", "Pending", Warehouse.field_label().values()).finish(true);
+        Err(Validation {errors: [_]}) <- DatabaseRules.bind(connection, "alpha").unique("label", "PENDING", Warehouse.field_label().values().ignore_case()).finish(true)
+    } else { _ -> Err(Error(RollBack, "failed")) };
+    Err(Error(RollBack, "read uncommitted")).
+
+/** Force a real query error inside a transaction that will roll back. */
+unavailable(connection: Connection): Result[Unit, Error] ->
+    when {
+        Ok(_) <- execute(connection, "ALTER TABLE warehouses RENAME COLUMN display_name TO temporary_name", []);
+        Err(reason) <- DatabaseRules.bind(connection, "alpha").exists("label", "North", Warehouse.field_label().values()).finish(true)
+    } else { _ -> Err(Error(RollBack, "failed")) };
+    let response = DatabaseRules.error_response(reason);
+    if {
+        response.status_code() == 503 and response.body_text() == Some("{\"error\":\"storage_unavailable\"}") -> Err(Error(RollBack, "safe"));
+        _ -> Err(Error(RollBack, "failed"))
+    }.
+
+/** A failed folded query must report a storage failure, not a free value. */
+unavailable_unique(connection: Connection): Result[Unit, Error] ->
+    when {
+        Ok(_) <- execute(connection, "ALTER TABLE warehouses RENAME COLUMN display_name TO temporary_name", []);
+        Err(reason) <- DatabaseRules.bind(connection, "alpha").unique("label", "NORTH", Warehouse.field_label().values().ignore_case()).finish(true)
+    } else { _ -> Err(Error(RollBack, "failed")) };
+    let response = DatabaseRules.error_response(reason);
+    if {
+        response.status_code() == 503 and response.body_text() == Some("{\"error\":\"storage_unavailable\"}") -> Err(Error(RollBack, "safe"));
+        _ -> Err(Error(RollBack, "failed"))
+    }.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-rules")
+    } else { _ -> false };
+    assert(scopes(pool));
+    assert(folded(pool));
+    assert(filtered(pool));
+    assert(folded_batch(pool, root + "/folded"));
+    assert(folded_exists(pool, root + "/exists"));
+    assert(batches(pool, root + "/trace"));
+    assert(integers(pool));
+    assert(requests(pool, root + "/requests"));
+    assert(Directory.remove_all(root) == Ok(Unit));
+    when {
+        Err(first) <- transaction[Unit](pool, changed);
+        true <- first.message == "read uncommitted";
+        Err(second) <- transaction[Unit](pool, unavailable);
+        true <- second.message == "safe";
+        Err(third) <- transaction[Unit](pool, unavailable_unique);
+        true <- third.message == "safe"
+    } else { _ -> false };
+    scopes(pool).
+
+assert(run());
+println("Scoped exact and folded existence and uniqueness, grouped exclusions, batched indexes, redaction, rollback and safe database failures passed").

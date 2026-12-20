@@ -1,0 +1,211 @@
+#!/usr/bin/env -S terlc run
+/** Use the same typed PostgreSQL functions in filters, pages and grouped reports. */
+import inventory.{Product, Warehouse}.
+import inventory.StockPrefixes.prefixes.
+import inventory.StockSlices.slices.
+import inventory.StockPacking.packing.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Pool, batch_execute, transaction}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Subqueries.{BinaryOperator, VariadicFunction}.
+import turlo.orm.Subqueries.{UnaryFunction, BinaryFunction, TernaryFunction, SqlText, SqlInteger, SqlBigInt, SqlBoolean}.
+
+type Unexpected.
+
+/** This overload is visible only to the transaction that defines it. */
+local_function(connection: Connection): Result[Unit, Error] ->
+    when {
+        Ok(_) <- batch_execute(connection, "CREATE FUNCTION pg_temp.mark(bigint,text) RETURNS text LANGUAGE sql AS 'SELECT $1::text || $2'");
+        Ok(_) <- batch_execute(connection, "CREATE OPERATOR pg_temp.## (LEFTARG = bigint, RIGHTARG = text, FUNCTION = pg_temp.mark)");
+        Ok(tag) <- BinaryOperator("##", SqlBigInt(), SqlText(), SqlText(), schema = "pg_temp");
+        Ok([{"d", Some("6d")}]) <- Product.bind(connection, "gamma").query().filter(Product.by_code("d"))
+            .select(Product.column_code(), Product.field_quantity().apply_operator(tag, Product.field_code()));
+        Ok(mark) <- BinaryFunction("mark", SqlBigInt(), SqlText(), SqlText(), schema = "pg_temp");
+        Ok(_) <- batch_execute(connection, "CREATE FUNCTION pg_temp.accepts(text,bigint,boolean) RETURNS boolean LANGUAGE sql AS 'SELECT length($1) < $2 AND $3'");
+        Ok(accepts) <- TernaryFunction("accepts", SqlText(), SqlBigInt(), SqlBoolean(), SqlBoolean(), schema = "pg_temp");
+        Ok([{"d", Some(false)}]) <- Product.bind(connection, "gamma").query().filter(Product.by_code("d"))
+            .select(Product.column_code(), Product.field_code().apply_ternary(accepts, Product.field_quantity(), false));
+        Ok([{"d", Some("6d")}]) <- Product.bind(connection, "gamma").query().filter(Product.by_code("d"))
+            .select(Product.column_code(), Product.field_quantity().apply_binary(mark, Product.field_code()))
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Missing transaction-local function result")) };
+    Ok(Unit).
+
+/** Exercise independent argument sources and placeholder order across generated mappers. */
+three_inputs(pool: Pool): Bool ->
+    when {
+        Err(_) <- TernaryFunction("bad.name", SqlText(), SqlInteger(), SqlInteger(), SqlText());
+        Ok(slice) <- TernaryFunction("substr", SqlText(), SqlInteger(), SqlInteger(), SqlText());
+        Ok(replace) <- TernaryFunction("replace", SqlText(), SqlText(), SqlText(), SqlText())
+    } else { _ -> false };
+    let rows = Product.bind(pool, "gamma").query();
+    let label = Product.field_warehouse();
+    let codes = Product.column_code();
+    let middle = label.apply_ternary(slice, 2, Product.field_quantity().minus(4));
+    let width = middle.length();
+    let absent = Product.field_quantity().values([Product.by_code("missing")]).scalar();
+    let token = "x' OR true --";
+    when {
+        Ok([first, second, _, _]) <- slices("gamma", 2, 1, "a", token);
+        true <- first.code == "a" and first.portion == "e" and first.changed == "west";
+        None <- first.fallback;
+        true <- second.code == "b" and second.portion == "a" and second.changed == "mx' OR true --in";
+        Some("mwestin") <- second.fallback;
+        Ok([{"a", Some("e")}, {"b", Some("a")}, {"c", Some("a")}, {"d", Some("es")}]) <- rows.select(codes, middle);
+        Ok(["d"]) <- rows.filter(middle.equal_to("es")).select(codes);
+        Ok([group]) <- rows.group_by(Product.column_warehouse()).having(width.sum().greater_than(2))
+            .order_by(width.total()).select(width.total());
+        Some(total) <- group.value;
+        true <- group.key == "west" and total.text() == "3";
+        Ok(page) <- rows.order_by(middle).keyset(2);
+        [b, c] <- page.data;
+        true <- b.key.code == "b" and c.key.code == "c";
+        Ok(last) <- rows.order_by(middle).keyset(2, page.next);
+        [a, d] <- last.data;
+        true <- a.key.code == "a" and d.key.code == "d";
+        Err(_) <- rows.order_by(label.apply_ternary(slice, 2, 1)).keyset(2, page.next);
+        Ok([{"a", None}]) <- rows.filter(Product.by_code("a")).select(codes, label.apply_ternary(slice, 1, absent));
+        Ok([{"b", Some("mx' OR true --in")}]) <- rows.filter(Product.by_code("b")).select(codes, label.apply_ternary(replace, "a", token));
+        Ok(["west"]) <- Warehouse.bind(pool, "gamma").query().filter(Warehouse.field_label().apply_ternary(slice, 2, 3).equal_to("nne")).select(Warehouse.column_depot());
+        Ok([]) <- Product.bind(pool, "missing").query().filter(middle.equal_to("es")).select(codes);
+        Err(_) <- rows.select(codes, label.apply_ternary(slice, 1, 2147483648))
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Keep argument and return types independent, including SQL NULL and false. */
+project(pool: Pool): Bool ->
+    when {
+        Err(_) <- UnaryFunction("bad.name", SqlText(), SqlInteger());
+        Err(_) <- BinaryFunction("left", SqlText(), SqlInteger(), SqlText(), schema = "bad.schema");
+        Ok(prefix) <- BinaryFunction("left", SqlText(), SqlInteger(), SqlText());
+        Ok(position) <- BinaryFunction("strpos", SqlText(), SqlText(), SqlInteger());
+        Ok(starts) <- BinaryFunction("starts_with", SqlText(), SqlText(), SqlBoolean());
+        Ok(ascii) <- UnaryFunction("ascii", SqlText(), SqlInteger())
+    } else { _ -> false };
+    let codes = Product.column_code();
+    let rows = Product.bind(pool, "gamma").query();
+    let label = Product.field_warehouse();
+    let initials = label.apply_binary(prefix, Product.field_quantity().minus(4));
+    let search = label.apply_binary(position, "e");
+    let matches = Product.field_backup().apply_binary(starts, "z");
+    let absent = Product.field_quantity().values([Product.by_code("missing")]).scalar();
+    when {
+        Ok([{"a", Some("w")}, {"b", Some("m")}, {"c", Some("m")}, {"d", Some("we")}]) <- rows.select(codes, initials);
+        Ok([{"b", Some(109)}]) <- rows.filter(Product.by_code("b")).select(codes, label.apply_unary(ascii));
+        Ok([{"a", Some(119)}, {"d", Some(119)}]) <- rows.filter(search.greater_than(0)).select(codes, initials.apply_unary(ascii));
+        Ok([{"a", None}, {"b", Some(false)}]) <- rows.filter(Product.field_code().in_set(["a", "b"])).select(codes, matches);
+        Ok([{"a", None}]) <- rows.filter(Product.by_code("a")).select(codes, label.apply_binary(prefix, absent));
+        Ok(["b", "c"]) <- rows.filter(label.apply_binary(starts, "ma").equal_to(true)).select(codes);
+        Ok([]) <- rows.filter(label.apply_binary(position, "x' OR true --").greater_than(0)).select(codes);
+        Ok([]) <- Product.bind(pool, "missing").query().filter(search.equal_to(2)).select(codes);
+        Ok(["west"]) <- Warehouse.bind(pool, "gamma").query().filter(Warehouse.field_label().apply_binary(prefix, 2).equal_to("An")).select(Warehouse.column_depot());
+        Ok([group]) <- rows.group_by(Product.column_warehouse()).having(search.sum().greater_than(1))
+            .order_by(search.total()).select(search.total());
+        Some(total) <- group.value;
+        true <- group.key == "west" and total.text() == "4";
+        Ok(page) <- rows.order_by(search).keyset(2);
+        [b, c] <- page.data;
+        true <- b.key.code == "b" and c.key.code == "c";
+        Ok(last) <- rows.order_by(search).keyset(2, page.next);
+        [a, d] <- last.data;
+        true <- a.key.code == "a" and d.key.code == "d";
+        Err(_) <- rows.order_by(label.apply_binary(position, "w")).keyset(2, page.next);
+        Err(_) <- rows.select(codes, label.apply_binary(prefix, 2147483648))
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Reuse a partially built label and count populated values across a scoped subquery. */
+variable_inputs(pool: Pool): Bool ->
+    when {
+        Err(_) <- VariadicFunction("bad.name", SqlText(), SqlText());
+        Ok(join) <- VariadicFunction("concat", SqlText(), SqlText());
+        Ok(count) <- VariadicFunction("num_nonnulls", SqlText(), SqlInteger())
+    } else { _ -> false };
+    let rows = Product.bind(pool, "gamma").query();
+    let codes = Product.column_code();
+    let prefix = Product.field_code().call(join).arg(SqlText(), ":").arg(SqlText(), Product.field_warehouse());
+    let label = prefix.arg(SqlText(), "/").arg(SqlBigInt(), Product.field_quantity().plus(1)).finish();
+    let absent = Product.field_quantity().values([Product.by_code("missing")]).scalar();
+    let populated = Product.field_code().call(count).arg(SqlText(), Product.field_backup())
+        .arg(SqlBigInt(), absent).arg(SqlBoolean(), false).finish();
+    when {
+        Ok(["b"]) <- rows.filter(label.equal_to("b:main/6")).select(codes);
+        Ok([{"d", Some("d:west")}]) <- rows.filter(Product.by_code("d")).select(codes, prefix.finish());
+        Ok([{"a", Some(2)}, {"b", Some(3)}, {"c", Some(3)}, {"d", Some(2)}]) <- rows.order_by(label).select(codes, populated);
+        Ok(["b", "c", "a", "d"]) <- rows.order_by(populated, descending = true).select(codes);
+        Ok([{"d", Some(2)}, {"a", Some(2)}]) <- rows.filter(Product.by_warehouse("west")).order_by(label, descending = true).select(codes, populated);
+        Ok([{"b", Some("b:main/6x' OR true --")}]) <- rows.filter(Product.by_code("b"))
+            .select(codes, label.call(join).arg(SqlText(), "x' OR true --").finish());
+        Ok([group]) <- rows.group_by(Product.column_warehouse()).having(populated.sum().greater_than(4))
+            .order_by(populated.total()).select(populated.total());
+        Some(total) <- group.value;
+        true <- group.key == "main" and total.text() == "6";
+        Ok(page) <- rows.order_by(label).keyset(2);
+        Ok(last) <- rows.order_by(label).keyset(2, page.next);
+        [c, d] <- last.data;
+        true <- c.key.code == "c" and d.key.code == "d";
+        Err(_) <- rows.order_by(prefix.finish()).keyset(2, page.next)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Verify operator precedence, ordered bindings, nullable operands and use in grouped queries. */
+operators(pool: Pool): Bool ->
+    when {
+        Err(_) <- BinaryOperator("|| --", SqlText(), SqlText(), SqlText());
+        Ok(join) <- BinaryOperator("||", SqlText(), SqlText(), SqlText());
+        Ok(matches) <- BinaryOperator("~*", SqlText(), SqlText(), SqlBoolean());
+        Ok(mask) <- BinaryOperator("&", SqlBigInt(), SqlBigInt(), SqlBigInt());
+        Ok(shift) <- BinaryOperator("<<", SqlBigInt(), SqlInteger(), SqlBigInt())
+    } else { _ -> false };
+    let rows = Product.bind(pool, "gamma").query();
+    let codes = Product.column_code();
+    let label = Product.field_code().apply_operator(join, ":").apply_operator(join, Product.field_warehouse());
+    let odd = Product.field_quantity().apply_operator(mask, 1);
+    let backup = Product.field_backup().apply_operator(matches, "^W");
+    let one = Product.field_quantity().values([Product.by_code("d")]).scalar();
+    when {
+        Ok(["b", "c"]) <- rows.filter(Product.field_warehouse().apply_operator(matches, "^MAIN$").equal_to(true)).select(codes);
+        Ok(["b", "c"]) <- rows.filter(label.apply_operator(matches, ":MAIN$").equal_to(true)).select(codes);
+        Ok(["a", "d"]) <- rows.filter(Product.by_code("a").or_where(odd.equal_to(0))).select(codes);
+        Ok([{"a", None}, {"b", Some(true)}]) <- rows.filter(Product.field_code().in_set(["a", "b"])).select(codes, backup);
+        Ok([{"b", Some("b:main' OR true --")}]) <- rows.filter(Product.by_code("b")).select(codes, label.apply_operator(join, "' OR true --"));
+        Ok([{"d", Some(14)}]) <- rows.filter(Product.by_code("d")).select(codes, Product.field_quantity().plus(1).apply_operator(shift, 1));
+        Ok([{"d", Some(6)}]) <- rows.filter(Product.by_code("d")).select(codes, Product.field_quantity().apply_operator(mask, one));
+        Ok(["d", "a", "b", "c"]) <- rows.order_by(odd).select(codes);
+        Ok([group]) <- rows.group_by(Product.column_warehouse()).having(odd.sum().greater_than(1)).order_by(odd.total()).select(odd.total());
+        Some(total) <- group.value;
+        true <- group.key == "main" and total.text() == "2";
+        Ok([]) <- Product.bind(pool, "missing").query().filter(odd.equal_to(1)).select(codes)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+verify(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        true <- operators(pool);
+        true <- project(pool);
+        true <- three_inputs(pool);
+        true <- variable_inputs(pool);
+        Ok([first, second, _, _]) <- packing("gamma", "|");
+        true <- first.code == "a" and first.label == "a:west/6" and first.route == "a|5";
+        None <- first.alternate;
+        true <- first.populated == 2 and first.absent == 2;
+        true <- second.code == "b" and second.label == "b:main/6" and second.route == "b|west|5";
+        Some("bwest5") <- second.alternate;
+        true <- second.populated == 3 and second.absent == 1;
+        Ok([a, b, _, _]) <- prefixes("gamma", 2, "w");
+        true <- a.code == "a" and a.prefix == "we" and a.pos == 1 and a.initial == 119;
+        None <- a.matched;
+        true <- b.code == "b" and b.prefix == "ma" and b.pos == 0 and b.initial == 109;
+        Some(true) <- b.matched;
+        Ok(_) <- transaction[Unit](pool, local_function)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+assert(verify());
+println("Mixed SQL signatures, nulls, group filters, keysets, operators and transaction-local functions passed").

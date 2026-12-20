@@ -1,0 +1,113 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.io.Console.{println, eprintln}.
+import std.system.{Environment, Process}.
+import postgres.Driver.connect.
+import tasks.Approvals.{Approval, Approvals}.
+import turlo.workflows.Workflows.{Cancel, ConcurrentAdvance, RunEnded, Signal, SleepingUntil,
+    StaleSignal, UnsupportedVersion, Wake}.
+
+failure(message: String): Bool -> let _printed = eprintln(message); false.
+
+cli(arguments: List[String], expected: String): Bool ->
+    case Process.command("../../bin/turlo").with_arguments(arguments).with_timeout_ms(240_000).run() {
+        Err(reason) -> failure(reason.message);
+        Ok(output) -> if {
+            output.status == 0 and output.stdout.contains(expected) -> true;
+            _ -> failure(output.stdout + output.stderr)
+        }
+    }.
+
+restart(store: Approvals): Bool ->
+    when {
+        true <- cli(["workflow", "start", "41"], "Run 41 revision 1");
+        Err(stale) <- store.send(41, Signal(1, 2, "approve"));
+        Err(unsupported) <- store.send(41, Signal(2, 1, "approve"));
+        true <- cli(["workflow", "signal", "41", "1", "1", "approve"], "Run 41 revision 2");
+        true <- cli(["workflow", "show", "41"], "sleeping");
+        true <- cli(["workflow", "cancel", "41"], "Run 41 revision 3");
+        Err(ended) <- store.send(41, Wake);
+        Ok(history) <- store.history(41);
+        Ok(document) <- Json.parse(history);
+        Ok(3) <- document.length();
+        Ok(last) <- document.at(2);
+        Ok(state) <- last.get("state")
+    } else { _ -> failure("Workflow restart or cancellation failed") };
+    stale.code == StaleSignal and unsupported.code == UnsupportedVersion
+        and ended.code == RunEnded and state.as_string() == Ok("cancelled").
+
+effects(pool: Pool, revisions: Int, expected: Int): Bool ->
+    let sql = "SELECT (SELECT count(*) FROM approval_journal WHERE run_id=42) AS revisions, "
+        + "(SELECT count(*) FROM tasks WHERE project='approvals') AS tasks, "
+        + "(SELECT count(*) FROM task_outbox WHERE message_version=1) AS events, "
+        + "(SELECT count(*) FROM task_spans WHERE run_id=42) AS steps";
+    when {
+        Ok(Some(row)) <- pool.query_one(sql, []);
+        Ok(saved) <- row.int("revisions");
+        Ok(steps) <- row.int("steps");
+        Ok(tasks) <- row.int("tasks");
+        Ok(events) <- row.int("events")
+    } else { _ -> false };
+    saved == revisions and steps == revisions and tasks == expected and events == expected.
+
+/** Follow persisted parents after separate CLI processes resume and consume the run. */
+trace_chain(pool: Pool): Bool ->
+    let sql = "WITH RECURSIVE chain AS (SELECT span_id,trace_id,operation,1 AS depth FROM task_spans "
+        + "WHERE run_id=42 AND revision=1 AND parent_span_id IS NULL UNION ALL "
+        + "SELECT s.span_id,s.trace_id,s.operation,c.depth+1 FROM chain c JOIN task_spans s "
+        + "ON s.parent_span_id=c.span_id AND s.trace_id=c.trace_id WHERE c.depth<6) "
+        + "SELECT string_agg(operation,',' ORDER BY depth) AS path FROM chain";
+    when {
+        Ok(Some(row)) <- pool.query_one(sql, []);
+        Ok(path) <- row.string("path")
+    } else { _ -> failure("Missing workflow trace") };
+    path == "workflow.waiting,workflow.sleeping,workflow.completed,queue.enqueue,queue.processed".
+
+completion(store: Approvals): Bool ->
+    when {
+        Ok(started) <- store.start(42);
+        Err(duplicate) <- store.start(42);
+        Ok(sleeping) <- started.advance(Signal(1, 1, "approve"), 0, Approval, store);
+        SleepingUntil(60000) <- sleeping.state;
+        Err(lost) <- started.advance(Cancel, 1, Approval, store);
+        Ok(_) <- store.pool.execute("ALTER TABLE task_outbox ADD CONSTRAINT reject_completion CHECK (false) NOT VALID", []);
+        Err(_) <- store.work();
+        true <- effects(store.pool, 2, 0);
+        Ok(_) <- store.pool.execute("ALTER TABLE task_outbox DROP CONSTRAINT reject_completion", []);
+        true <- cli(["workflow", "work", "--once"], "Run 42 revision 3");
+        Err(replayed) <- sleeping.advance(Wake, 60000, Approval, store);
+        Ok(None) <- store.work();
+        true <- effects(store.pool, 3, 1)
+    } else { _ -> failure("Workflow recovery failed") };
+    duplicate.code == ConcurrentAdvance and lost.code == ConcurrentAdvance and replayed.code == ConcurrentAdvance.
+
+versions(store: Approvals): Bool ->
+    when {
+        Ok(_) <- store.pool.execute("INSERT INTO approval_journal(run_id,version,revision,state) VALUES (43,2,1,'sleeping')", []);
+        Ok(None) <- store.work();
+        Err(future) <- store.send(43, Cancel);
+        Ok(_) <- store.pool.execute("WITH t AS (INSERT INTO tasks(project,title) VALUES ('future','future') RETURNING id) "
+            + "INSERT INTO task_outbox(task_id,kind,message_version,available_at) SELECT id,'task.created',2,'epoch' FROM t", []);
+        true <- cli(["queue", "work", "--once"], "Processed a task event");
+        Ok(Some(row)) <- store.pool.query_one("SELECT count(*) FILTER (WHERE message_version=1 AND processed_at IS NOT NULL) AS done, "
+            + "count(*) FILTER (WHERE message_version=2 AND attempts=0 AND processed_at IS NULL) AS untouched FROM task_outbox", []);
+        Ok(1) <- row.int("done");
+        Ok(1) <- row.int("untouched")
+    } else { _ -> failure("Version isolation failed") };
+    future.code == UnsupportedVersion.
+
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url)
+    } else { _ -> false };
+    let store = Approvals(pool = pool);
+    restart(store) and completion(store) and versions(store) and trace_chain(pool).
+
+assert(run());
+println("Workflow restart, signals, cancellation, atomic completion, replay and version isolation passed").

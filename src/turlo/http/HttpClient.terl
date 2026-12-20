@@ -1,0 +1,261 @@
+/** Configured outbound text and JSON requests with per-attempt tracing and a shared deadline. */
+module turlo.http.HttpClient.
+
+import std.collections.List.
+import std.core.{Error, Int, Option, Result, String}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.data.Json.JsonEncodable.
+import std.net.Uri.
+import std.system.Process.
+import std.system.Process.{Command, TimedOut, OutputLimitExceeded}.
+import turlo.runtime.Streams.{Transfer, Sink, Source}.
+import std.time.Clock.
+import turlo.runtime.Operations.Operation.
+import turlo.runtime.Work.Budget.
+
+/** Configuration, header or relative target failed validation before dispatch. */
+pub type InvalidCall.
+/** The request deadline expired or a single transport attempt timed out. */
+pub type CallTimeout.
+/** The transport could not complete the exchange. */
+pub type HttpUnavailable.
+/** The transport returned malformed output or a response exceeded the configured bound. */
+pub type InvalidReply.
+
+/** Immutable configuration for a single trusted origin. Configure limits in milliseconds and bytes. */
+pub struct Client {
+    #base: String, #headers: List[String], #operation: Operation, #timeout: Int, #limit: Int,
+}.
+
+/** A prepared call. Keep URL, headers and body out of logs. */
+pub struct Call { #client: Client, #method: String, #path: String, #body: String }.
+
+/** One request handed to an injected transport after validation and deadline capping. */
+pub struct Exchange {
+    method: String, url: String, headers: List[String], body: String, timeout_ms: Int, limit: Int, number: Int,
+}.
+
+/** A bounded textual HTTP response. Status codes outside 2xx are returned to the caller. */
+pub struct Reply { status: Int, body: String }.
+
+/** Inspect a response status without decoding its body. */
+pub (reply: Reply) successful(): Bool -> reply.status >= 200 and reply.status < 300.
+
+/** Decode a JSON response explicitly, preserving parse failures. */
+pub (reply: Reply) json(): Result[Json, Json.JsonError] -> Json.parse(reply.body).
+
+/** An injectable transport for exactly one attempt. */
+pub trait Transport[Driver] {
+    /** Honor the request timeout and byte limit, and never forward credentials to another origin. */
+    (driver: Driver) exchange(request: Exchange): Result[Reply, Error].
+}.
+
+/** Reject control characters before formatting a request. */
+single_line(value: String): Bool ->
+    [c | c <- value.codepoints(), c < 32 or c == 127].is_empty().
+
+/** Require an HTTP(S) origin with no path, query, fragment, credentials or whitespace. */
+origin(base: String): Bool ->
+    when {
+        Some({scheme, authority}) <- base.split_once("://");
+        true <- scheme == "http" or scheme == "https";
+        true <- authority != "" and single_line(authority);
+        false <- authority.contains("/") or authority.contains("@") or authority.contains("\\")
+            or authority.contains(" ") or authority.contains("?") or authority.contains("#") or authority.contains("%");
+        Ok(uri) <- Uri.parse(base);
+        Some(_) <- uri.host()
+    } else { _ -> false };
+    true.
+
+/** Select a trusted origin, operation metadata, per-attempt timeout and maximum response size.
+ * The curl adapter also needs three bytes for status framing within the VM output ceiling.
+ */
+pub client(base: String, operation: Operation, timeout_ms: Int = 30000, limit: Int = 1048576): Result[Client, Error] ->
+    if {
+        not origin(base) or timeout_ms < 1 or limit < 1 -> Err(Error(InvalidCall, "Invalid origin or limits"));
+        _ -> Ok(Client { #base: base, #headers: [], #operation: operation, #timeout: timeout_ms, #limit: limit })
+    }.
+
+/** Accept ordinary header names and leave authority and framing to the transport. */
+header_name(name: String): Bool ->
+    let lower = name.lowercase();
+    name != "" and lower != "host" and lower != "content-length" and lower != "transfer-encoding"
+        and lower != "connection" and lower != "content-type"
+        and [c | c <- lower.codepoints(), not ((c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45)].is_empty().
+
+/** Return a new client with one additional header. Reject invalid values before contacting a provider. */
+pub (client: Client) header(name: String, value: String): Result[Client, Error] ->
+    when { true <- header_name(name) and single_line(value) and value.trim() != "" }
+    else { _ -> Err(Error(InvalidCall, "Invalid request header")) };
+    Ok(Client { #base: client.#base, #headers: client.#headers.concat([name + ": " + value]),
+        #operation: client.#operation, #timeout: client.#timeout, #limit: client.#limit }).
+
+/** Prepare a GET for an origin-relative path with optional query. Only GET permits retries. */
+pub (client: Client) get(path: String): Call ->
+    Call { #client: client, #method: "GET", #path: path, #body: "" }.
+
+/** Prepare one JSON POST. The framework supplies Content-Type and never automatically replays the body. */
+pub (client: Client) post(path: String, value: JsonEncodable): Call ->
+    Call { #client: client, #method: "POST", #path: path, #body: Json.encode(value).to_string() }.
+
+/** The curl executable on the trusted host PATH, launched through std.system.Process. */
+pub type Curl.
+
+/** Quote one curl configuration value. The configuration travels through stdin. */
+quoted(value: String): String ->
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") + "\"".
+
+/** Separate the three trailing status digits without interpreting the body as a line protocol. */
+unframe(text: String): Result[Reply, Error] ->
+    let size = text.byte_size() - 3;
+    when {
+        true <- size >= 0;
+        Some(code) <- Int.from_string(text.utf8_slice(size, 3));
+        true <- code >= 100 and code <= 599
+    } else { _ -> Err(Error(InvalidReply, "Invalid HTTP status")) };
+    Ok(Reply(status = code, body = text.utf8_slice(0, size))).
+
+/** Prepare one bounded curl invocation. For streaming, keep the status on the separate stderr pipe. */
+curl_command(request: Exchange, streaming: Bool): Result[Command, Error] ->
+    let trailer = if { streaming -> "%{stderr}%{http_code}"; _ -> "%{http_code}" };
+    let limits = Process.limits();
+    when { true <- request.limit <= limits.maximum_output_bytes - 3 and request.timeout_ms <= limits.maximum_timeout_ms }
+    else { _ -> Err(Error(InvalidCall, "Transport limits exceeded")) };
+    let headers = String.join(["header = " + quoted(header) + "\n" | header <- request.headers], "");
+    let data = if { request.method == "POST" -> "data-raw = " + quoted(request.body) + "\n"; _ -> "" };
+    let input = "url = " + quoted(request.url) + "\n" + headers + data;
+    when { true <- input.byte_size() <= limits.maximum_stdin_bytes }
+    else { _ -> Err(Error(InvalidCall, "Request exceeds transport limit")) };
+    let command = Process.command("curl").with_arguments(["--disable", "--silent", "--no-buffer", "--globoff",
+        "--proto", "=http,https", "--noproxy", "*", "--write-out", trailer, "--config", "-"])
+        .with_stdin(input).with_timeout_ms(request.timeout_ms).with_output_limit_bytes(request.limit + 3);
+    Ok(command).
+
+/** Execute one request without configuration files, URL globbing, redirects, proxies or shell expansion. */
+pub impl Transport for Curl {
+    /** Keep URL, headers and JSON out of argv. Hide curl diagnostics from application errors. */
+    (driver: Curl) exchange(request: Exchange): Result[Reply, Error] ->
+        when { Ok(command) <- curl_command(request, false) } else { Err(reason) -> Err(reason) };
+        case command.run() {
+            Err(reason) -> if {
+                reason.code == TimedOut -> Err(Error(CallTimeout, "HTTP timeout"));
+                reason.code == OutputLimitExceeded -> Err(Error(InvalidReply, "Response limit exceeded"));
+                _ -> Err(Error(InvalidCall, "Cannot run HTTP transport"))
+            };
+            Ok(output) -> if {
+                output.status == 0 -> unframe(output.stdout);
+                output.status == 28 -> Err(Error(CallTimeout, "HTTP timeout"));
+                output.status == 6 or output.status == 7 or output.status == 18 or output.status == 52
+                    or output.status == 55 or output.status == 56 -> Err(Error(HttpUnavailable, "HTTP exchange failed"));
+                _ -> Err(Error(InvalidCall, "HTTP transport refused the exchange"))
+            }
+        }.
+}.
+
+/** A local fake that fails closed on any unexpected request method, URL or body. */
+pub struct ExpectedRequest { method: String, url: String, body: String, reply: Reply }.
+
+/** Respond locally and never delegate unrecognized calls to the network. */
+pub impl Transport for ExpectedRequest {
+    /** Return the configured reply only when all expected request fields match. */
+    (fake: ExpectedRequest) exchange(request: Exchange): Result[Reply, Error] ->
+        if {
+            fake.method == request.method and fake.url == request.url and fake.body == request.body -> Ok(fake.reply);
+            _ -> Err(Error(InvalidCall, "Unexpected HTTP request"))
+        }.
+}.
+
+/** Classify retryable transport errors and temporary upstream failures. */
+transient(result: Result[Reply, Error]): Bool ->
+    case result {
+        Err(reason) -> reason.code == HttpUnavailable or reason.code == CallTimeout;
+        Ok(reply) -> reply.status == 502 or reply.status == 503 or reply.status == 504
+    }.
+
+/** Only expose numeric response status to listeners. */
+status(result: Result[Reply, Error]): Option[Int] ->
+    case result { Err(_) -> None; Ok(reply) -> Some(reply.status) }.
+
+/** Apply status and body limits to all providers including test doubles. */
+bounded(result: Result[Reply, Error], limit: Int): Result[Reply, Error] ->
+    case result {
+        Err(reason) -> Err(reason);
+        Ok(reply) -> if {
+            reply.status < 100 or reply.status > 599 or reply.body.byte_size() > limit ->
+                Err(Error(InvalidReply, "Invalid or oversized response"));
+            _ -> Ok(reply)
+        }
+    }.
+
+/** Resolve the origin, method and headers for a single attempt. */
+prepare(call: Call, number: Int, timeout: Int): Exchange ->
+    let client = call.#client;
+    let headers = if {
+        call.#method == "POST" -> client.#headers.concat(["Content-Type: application/json"]);
+        _ -> client.#headers
+    };
+    Exchange(method = call.#method, url = client.#base + call.#path, body = call.#body,
+        headers = headers, number = number, timeout_ms = timeout, limit = client.#limit).
+
+/** Recalculate the time available before every attempt and discard late completions. */
+attempt(call: Call, budget: Budget, transport: Transport, number: Int): Result[Reply, Error] ->
+    let client = call.#client;
+    let op = client.#operation;
+    let left = budget.remaining_ms();
+    when { true <- left > 0 } else { _ -> Err(Error(CallTimeout, "HTTP deadline exceeded")) };
+    let timeout = if { left < client.#timeout -> left; _ -> client.#timeout };
+    let request = prepare(call, number, timeout);
+    let start = Clock.monotonic_time_ns();
+    let result = bounded(transport.exchange(request), client.#limit);
+    _ <- op.completed(number, start, timeout, status(result), budget);
+    if {
+        not budget.active() -> Err(Error(CallTimeout, "HTTP deadline exceeded"));
+        call.#method == "GET" and transient(result) and op.retry_ready(number, budget) ->
+            attempt(call, budget, transport, number + 1);
+        _ -> result
+    }.
+
+/** Validate the same relative path for all transports. */
+valid_path(path: String): Bool ->
+    path.starts_with("/") and not path.starts_with("//") and not path.contains("\\")
+        and not path.contains(" ") and not path.contains("#") and single_line(path).
+
+/** Validate an origin-relative target before invoking even a fake transport. */
+pub (call: Call) using(budget: Budget, transport: Transport): Result[Reply, Error] ->
+    if {
+        valid_path(call.#path) ->
+            attempt(call, budget, transport, 1);
+        _ -> Err(Error(InvalidCall, "Invalid request path"))
+    }.
+
+/** Submit through the local curl adapter with the active request budget. */
+pub (call: Call) send(budget: Budget): Result[Reply, Error] -> call.using(budget, Curl).
+
+/** Deliver HTTP body bytes while curl receives them, then return the final status.
+ * A non-2xx response may have delivered a body. Stage irreversible effects until
+ * the status is accepted. No automatic retries occur on this path.
+ */
+pub (call: Call) stream(budget: Budget, chunk_bytes: Int, sink: Sink): Result[Int, Error] ->
+    let client = call.#client;
+    when { true <- valid_path(call.#path) } else { _ -> Err(Error(InvalidCall, "Invalid request path")) };
+    let left = budget.remaining_ms();
+    when { true <- left > 0 } else { _ -> Err(Error(CallTimeout, "HTTP deadline exceeded")) };
+    let timeout = if { left < client.#timeout -> left; _ -> client.#timeout };
+    when { Ok(command) <- curl_command(prepare(call, 1, timeout), true) } else { Err(reason) -> Err(reason) };
+    let flow = Transfer(operation = client.#operation, budget = budget, maximum = client.#limit,
+        chunk_bytes = chunk_bytes, http = true);
+    flow.run(command, sink).
+
+/** Consume an injected HTTP source. Use stdout for body bytes, stderr for the three
+ * ASCII status digits and a zero exit for a successful transport. The source owns no network defaults.
+ */
+pub (call: Call) stream_from(budget: Budget, chunk_bytes: Int, source: Source, sink: Sink): Result[Int, Error] ->
+    let client = call.#client;
+    when { true <- valid_path(call.#path) } else {
+        _ -> let _closed = source.close_output(); Err(Error(InvalidCall, "Invalid request path"))
+    };
+    let flow = Transfer(operation = client.#operation, budget = budget, maximum = client.#limit,
+        chunk_bytes = chunk_bytes, http = true);
+    flow.using(source, sink).

@@ -1,0 +1,244 @@
+/** Decode bounded browser multipart forms while preserving uploaded bytes. */
+module turlo.http.Multipart.
+
+import std.collections.List.
+import std.core.{Option, Result, String}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Err, Ok}.
+import std.encoding.Base64.
+import std.http.{Request, Response}.
+import std.io.File.
+import std.io.File.LimitExceeded.
+import std.regex.Regex.
+import std.vm.Bytes.
+import turlo.http.Parameters.ParameterCodec.
+import turlo.validation.Validation.FieldError.
+
+/** The request declared another media type or supplied no Content-Type. */
+pub type UnsupportedForm.
+/** The boundary, headers or UTF-8 text are malformed. */
+pub type InvalidForm.
+/** The body, part count, header block or individual content exceeds a limit. */
+pub type FormTooLarge.
+/** The upload cannot be read from the server-owned temporary file. */
+pub type UploadUnavailable.
+/** Multipart parsing failures occur before application field validation. */
+pub type FormError = UnsupportedForm | InvalidForm | FormTooLarge | UploadUnavailable.
+
+/** Map failures to fixed HTTP errors without reflecting input or filesystem paths. */
+pub error_response(error: FormError): Response ->
+    case error {
+        UnsupportedForm -> Response().with_status(415).json({error: "expected_multipart"});
+        InvalidForm -> Response().with_status(400).json({error: "invalid_multipart"});
+        FormTooLarge -> Response().with_status(413).json({error: "multipart_too_large"});
+        UploadUnavailable -> Response().with_status(503).json({error: "upload_unavailable"})
+    }.
+
+/** Byte and part-count budgets for one complete multipart request. */
+pub struct Limits { total: Int, file: Int, text: Int, parts: Int }.
+/** Configure limits before reading the request. */
+pub constructor Limits {
+    /** Default to 8 MiB per request, 4 MiB per file, 64 KiB per text value and 64 parts. */
+    (total: Int = 8388608, file: Int = 4194304, text: Int = 65536, parts: Int = 64): Limits ->
+        Limits { total: total, file: file, text: text, parts: parts }
+}.
+
+/** A binary part. Client-supplied filename and content type are untrusted display metadata. */
+pub struct Upload { field: String, filename: String, content_type: String, bytes: Bytes }.
+/** Return the exact file length in bytes, excluding the multipart framing. */
+pub (upload: Upload) size(): Int -> upload.bytes.length().
+
+/** Parsed fields and uploads are kept separate even when their names match. */
+pub struct Form { #fields: List[{String, String}], #files: List[Upload] }.
+
+/** Return matching text values in submission order, preserving empty fields. */
+pub (form: Form) texts(name: String): List[String] ->
+    [value | {key, value} <- form.#fields, key == name].
+
+/** Return matching binary files in submission order. */
+pub (form: Form) files(name: String): List[Upload] ->
+    [file | file <- form.#files, file.field == name].
+
+/** Decode one required text field with the same typed codecs used for paths and queries.
+ * Repeated scalar names are ambiguous. Use texts to accept all values explicitly.
+ */
+pub (form: Form) required[Codec, Value](name: String, codec: ParameterCodec[Codec, Value]): Result[Value, FieldError] ->
+    case form.texts(name) {
+        [text] -> case codec.parse_parameter(text) {
+            Ok(value) -> Ok(value);
+            Err(code) -> Err(FieldError(field = name, code = code))
+        };
+        [] -> Err(FieldError(field = name, code = "required"));
+        _ -> Err(FieldError(field = name, code = "multiple"))
+    }.
+
+/** Require exactly one file and reject duplicate submissions for a scalar field. */
+pub (form: Form) file(name: String): Result[Upload, FieldError] ->
+    case form.files(name) {
+        [item] -> Ok(item);
+        [] -> Err(FieldError(field = name, code = "required"));
+        _ -> Err(FieldError(field = name, code = "multiple"))
+    }.
+
+/** Decode only bounded headers and text. Binary file bytes never enter a string. */
+utf8(value: Bytes): Result[String, FormError] ->
+    case Base64.decode(Base64.encode_bytes(value)) {
+        Ok(text) -> Ok(text);
+        Err(_) -> Err(InvalidForm)
+    }.
+
+/** Accept a single, optionally quoted MIME boundary of at most 70 ASCII bytes. */
+boundary(content: Option[String]): Result[String, FormError] ->
+    when { Some(header) <- content; [media | params] <- header.split(";");
+        true <- media.trim().lowercase() == "multipart/form-data" }
+    else { _ -> Err(UnsupportedForm) };
+    when {
+        [pair] <- params;
+        Some({key, raw}) <- pair.split_once("=");
+        true <- key.trim().lowercase() == "boundary"
+    } else { _ -> Err(InvalidForm) };
+    let token = raw.trim();
+    let value = if {
+        token.byte_size() >= 2 and token.starts_with("\"") and token.ends_with("\"") ->
+            token.utf8_slice(1, token.byte_size() - 2);
+        _ -> token
+    };
+    when { Ok(pattern) <- Regex.compile("^[A-Za-z0-9'()+_,./:=?-]{1,70}$"); true <- pattern.is_match(value) }
+    else { _ -> Err(InvalidForm) };
+    Ok(value).
+
+/** Find the first possible start in a range known to contain the complete marker. */
+locate(data: Bytes, marker: Bytes, low: Int, high: Int): Int ->
+    if {
+        low == high -> low;
+        _ ->
+            let mid = low + (high - low) div 2;
+            if {
+                data.slice(low, mid - low + marker.length()).contains(marker) -> locate(data, marker, low, mid);
+                _ -> locate(data, marker, mid + 1, high)
+            }
+    }.
+
+/** Grow disjoint windows with enough overlap to match a delimiter split across windows. */
+search(data: Bytes, marker: Bytes, start: Int, end: Int, window: Int): Option[Int] ->
+    if {
+        end - start < marker.length() -> None;
+        _ ->
+            let count = if { window < end - start -> window; _ -> end - start };
+            let last = start + count - marker.length();
+            if {
+                data.slice(start, count).contains(marker) -> Some(locate(data, marker, start, last));
+                _ -> search(data, marker, last + 1, end, window * 2)
+            }
+    }.
+
+/** Parsed disposition and optional media type for one part. */
+struct Metadata { name: String, filename: Option[String], media: String }.
+
+/** Parse the browser form-data disposition, retaining quoted semicolons in filenames. */
+disposition(value: String, media: String): Result[Metadata, FormError] ->
+    when {
+        Ok(pattern) <- Regex.compile("(?i)^form-data[ \\t]*;[ \\t]*name=\"([^\"\\x00-\\x1F]+)\"(?:[ \\t]*;[ \\t]*filename=\"([^\"\\x00-\\x1F]*)\")?$");
+        Some(name) <- pattern.capture(value, 1)
+    } else { _ -> Err(InvalidForm) };
+    Ok(Metadata(name = name, filename = pattern.capture(value, 2), media = media)).
+
+/** Reject ambiguous disposition and content type headers and unsupported transfer encodings. */
+headers(lines: List[String], info: Option[String], media: Option[String]): Result[Metadata, FormError] ->
+    case lines {
+        [] -> when { Some(data) <- info } else { _ -> Err(InvalidForm) };
+            disposition(data, case media { Some(kind) -> kind; _ -> "application/octet-stream" });
+        [line | rest] ->
+            when { Some({key, raw}) <- line.split_once(":"); false <- raw.trim().is_empty() }
+            else { _ -> Err(InvalidForm) };
+            case {key.lowercase(), info, media} {
+                {"content-disposition", None, _} -> headers(rest, Some(raw.trim()), media);
+                {"content-type", _, None} -> headers(rest, info, Some(raw.trim()));
+                _ -> Err(InvalidForm)
+            }
+    }.
+
+/** Delimiters used by every part of one request. */
+struct Frame { separator: Bytes, closing: Bytes, gap: Bytes, end: Int }.
+
+/** Match a complete suffix without decoding the request body. */
+ends(data: Bytes, marker: Bytes): Bool ->
+    let size = marker.length();
+    if {
+        data.length() < size -> false;
+        _ -> data.slice(data.length() - size, size).starts_with(marker)
+    }.
+
+/** Validate framing before emitting any values. An ending CRLF is optional. */
+framing(data: Bytes, token: String): Result[Frame, FormError] ->
+    let close = "\r\n--" + token + "--";
+    let marker = Bytes.from_utf8(close);
+    let ending = Bytes.from_utf8(close + "\r\n");
+    let remove = if { ends(data, ending) -> ending.length(); ends(data, marker) -> marker.length(); _ -> 0 };
+    if {
+        remove == 0 -> Err(InvalidForm);
+        _ -> Ok(Frame(separator = Bytes.from_utf8("\r\n--" + token + "\r\n"), closing = ending,
+            gap = Bytes.from_utf8("\r\n\r\n"), end = data.length() - remove))
+    }.
+
+/** Append exactly one value, retaining duplicate names and original file bytes. */
+append(form: Form, meta: Metadata, value: Bytes): Result[Form, FormError] ->
+    case meta.filename {
+        None ->
+            when { Ok(text) <- utf8(value) } else { Err(error) -> Err(error) };
+            Ok(Form { #fields: form.#fields.concat([{meta.name, text}]), #files: form.#files });
+        Some("") -> if { value.length() == 0 -> Ok(form); _ -> Err(InvalidForm) };
+        Some(filename) ->
+            let upload = Upload(field = meta.name, filename = filename, content_type = meta.media, bytes = value);
+            Ok(Form { #fields: form.#fields, #files: form.#files.concat([upload]) })
+    }.
+
+/** Limit header scanning to 8 KiB per part, including the terminating blank line. */
+parts(data: Bytes, frame: Frame, limits: Limits, start: Int, remaining: Int, form: Form): Result[Form, FormError] ->
+    when { true <- remaining > 0 } else { _ -> Err(FormTooLarge) };
+    let cap = if { frame.end - start > 8192 -> start + 8192; _ -> frame.end };
+    when { Some(split) <- search(data, frame.gap, start, cap, 512) }
+    else { _ -> Err(if { cap < frame.end -> FormTooLarge; _ -> InvalidForm }) };
+    when {
+        Ok(block) <- utf8(data.slice(start, split - start));
+        Ok(meta) <- headers(block.split("\r\n"), None, None)
+    } else { Err(error) -> Err(error) };
+    let offset = split + frame.gap.length();
+    let stop = case search(data, frame.separator, offset, frame.end, 1024) {
+        Some(pos) -> pos;
+        None -> frame.end
+    };
+    let maximum = case meta.filename { Some(_) -> limits.file; _ -> limits.text };
+    when { true <- stop - offset <= maximum } else { _ -> Err(FormTooLarge) };
+    let value = data.slice(offset, stop - offset);
+    when { false <- value.contains(frame.closing) } else { _ -> Err(InvalidForm) };
+    when { Ok(next) <- append(form, meta, value) } else { Err(error) -> Err(error) };
+    if {
+        stop == frame.end -> Ok(next);
+        _ -> parts(data, frame, limits, stop + frame.separator.length(), remaining - 1, next)
+    }.
+
+/** Parse only a single browser multipart entity. No preamble, epilogue or nested encoding. */
+parse(data: Bytes, limits: Limits, token: String): Result[Form, FormError] ->
+    when { true <- data.length() <= limits.total } else { _ -> Err(FormTooLarge) };
+    let first = Bytes.from_utf8("--" + token + "\r\n");
+    when {
+        true <- data.starts_with(first);
+        Ok(frame) <- framing(data, token);
+        true <- frame.end > first.length()
+    } else { _ -> Err(InvalidForm) };
+    parts(data, frame, limits, first.length(), limits.parts, Form { #fields: [], #files: [] }).
+
+/** Parse an in-memory request, including arbitrary binary file values. */
+pub (limits: Limits) decode(content_type: String, data: Bytes): Result[Form, FormError] ->
+    when { Ok(token) <- boundary(Some(content_type)) } else { Err(error) -> Err(error) };
+    parse(data, limits, token).
+
+/** Read the server's temporary upload before the handler returns. Never accept a client path. */
+pub (limits: Limits) read(request: Request): Result[Form, FormError] ->
+    let path = request.body_file_path();
+    when { Ok(token) <- boundary(request.header("content-type")) } else { Err(error) -> Err(error) };
+    case File.read_bytes_bounded(path, limits.total) {
+        Ok(data) -> parse(data, limits, token);
+        Err(reason) -> case reason.code { LimitExceeded -> Err(FormTooLarge); _ -> Err(UploadUnavailable) }
+    }.

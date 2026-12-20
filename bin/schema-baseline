@@ -1,0 +1,98 @@
+#!/bin/sh
+# Produce a PostgreSQL schema plus the independent planner's checked history.
+set -eu
+action=$1
+directory=$2
+file=$3
+fail() { echo "turlo: $*" >&2; exit 1; }
+
+# libpq does not expand URLs in PGDATABASE. Keep the password out of argv.
+url=$TERLAN_DATABASE_URL
+case "$url" in postgres://*|postgresql://*) ;; *) fail 'expected a PostgreSQL connection URL' ;; esac
+case "$url" in
+    *\?*) case "${url#*\?}" in
+        sslmode=disable|sslmode=allow|sslmode=prefer|sslmode=require|sslmode=verify-ca|sslmode=verify-full) ;;
+        *) fail 'baseline URLs support only sslmode as a query parameter' ;;
+    esac ;;
+esac
+authority=${url#*://}
+case "${authority#*/}" in *@*) fail 'expected a database path without unescaped @' ;; esac
+authority=${authority%%/*}
+case "$authority" in
+    *@*)
+        login=${authority%@*}
+        case "$login" in *@*) fail 'invalid PostgreSQL URL authority' ;; esac
+        case "$login" in
+            *:*)
+                PGPASSWORD=${login#*:}
+                case "$PGPASSWORD" in *%*) fail 'use PGPASSWORD or .pgpass for an encoded password' ;; esac
+                export PGPASSWORD
+                url="${url%%://*}://${login%%:*}@${url#*@}"
+                ;;
+        esac
+        ;;
+esac
+unset TERLAN_DATABASE_URL
+psql_db() { psql -X -w --dbname="$url" -v ON_ERROR_STOP=1 "$@"; }
+
+case "$action" in
+    install)
+        [ -f "$file" ] || fail 'expected a trusted baseline file'
+        work=$(mktemp -d)
+        ;;
+    squash)
+        [ ! -e "$file" ] || fail "refusing to replace $file"
+        work=$(mktemp -d "$(dirname -- "$file")/.turlo-baseline.XXXXXXXX")
+        ;;
+    *) fail 'unknown baseline operation' ;;
+esac
+trap 'rm -r -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ "$action" = install ]; then
+    cp -- "$file" "$work/baseline.sql"
+    sed -n '1s/^-- turlo-history-v1 //p' "$work/baseline.sql" >"$work/history.json"
+    [ -s "$work/history.json" ] || fail 'missing Turlo migration history'
+    "$TERLAN_MIGRATIONS" plan "$directory" --history "$work/history.json" >/dev/null
+    # Check the target inside the same transaction that restores the dump.
+    cat >"$work/guard.sql" <<'SQL'
+DO $guard$
+BEGIN
+    IF NOT pg_try_advisory_xact_lock(1413829196, 1296648018) THEN
+        RAISE EXCEPTION 'another migration command holds the lock';
+    END IF;
+    IF EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace)
+        OR EXISTS (SELECT FROM pg_proc WHERE pronamespace = 'public'::regnamespace)
+        OR EXISTS (SELECT FROM pg_type WHERE typnamespace = 'public'::regnamespace) THEN
+        RAISE EXCEPTION 'baseline installation requires an empty public schema';
+    END IF;
+END $guard$;
+SQL
+    psql_db --single-transaction -q -f "$work/guard.sql" -f "$work/baseline.sql" >/dev/null || fail "baseline installation failed"
+    exit 0
+fi
+
+capture_history() {
+    psql_db -At <<'SQL'
+SELECT COALESCE(json_agg(h ORDER BY h.version)::text, '[]')
+FROM (SELECT version, name, checksum,
+    to_char(applied_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS applied_at
+    FROM public.terlan_schema_migrations) h;
+SQL
+}
+capture_history >"$work/history.json"
+plan=$("$TERLAN_MIGRATIONS" plan "$directory" --history "$work/history.json")
+case "$plan" in *'"pending":[]'*) ;; *) fail 'apply pending migrations before squashing' ;; esac
+pg_dump -w --dbname="$url" --schema-only --schema=public --no-owner --no-acl >"$work/schema.sql"
+pg_dump -w --dbname="$url" --data-only --table=public.terlan_schema_migrations --no-owner --no-acl >"$work/rows.sql"
+capture_history >"$work/after.json"
+cmp -s "$work/history.json" "$work/after.json" || fail 'migration history changed during capture'
+{
+    printf '%s' '-- turlo-history-v1 '
+    cat "$work/history.json"
+    # Standard new PostgreSQL databases already have the public schema.
+    awk '!seen && $0 == "CREATE SCHEMA public;" { print "CREATE SCHEMA IF NOT EXISTS public;"; seen=1; next } { print }' "$work/schema.sql"
+    cat "$work/rows.sql"
+} >"$work/result.sql"
+ln -- "$work/result.sql" "$file"
+echo "wrote schema baseline $file"

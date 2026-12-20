@@ -1,0 +1,210 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.io.{Directory, File}.
+import std.io.Console.{eprintln, println}.
+import std.system.{Arguments, Environment, Process}.
+
+command(executable: String, args: List[String], directory: String, status: Int): Bool ->
+    let request = Process.command(executable).with_arguments(args)
+        .with_working_directory(directory).with_timeout_ms(180_000);
+    case request.run() {
+        Err(error) -> let _reported = eprintln(error.message); false;
+        Ok(output) ->
+            if {
+                output.status == status -> true;
+                _ -> let _reported = eprintln(output.stderr + output.stdout); false
+            }
+    }.
+
+fixture(root: String, db: String): Bool ->
+    let name = "terlan-" + db;
+    let repository = root + "/" + name;
+    let src = repository + "/src/" + db;
+    let manifest = "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\nnamespace = \"" + db
+        + "\"\n[build]\nsource_roots = [\"src\"]\nartifact = \"library\"\n";
+    let pool = if { db == "postgres" -> "std.db.Postgres.Pool"; _ -> "String" };
+    let driver = "module " + db + ".Driver.\nimport std.core.{Error, Result}.\nimport std.core.Result.Err.\n"
+        + "pub type Pool = " + pool + ".\npub type Probe.\npub connect(url: String): Result[Pool, Error] -> Err(Error(Probe, url)).\n";
+    when {
+        Ok(_) <- Directory.create_all(src);
+        Ok(_) <- File.write_text(repository + "/terlan.toml", manifest);
+        Ok(_) <- File.write_text(src + "/Driver.terl", driver)
+    } else { _ -> false };
+    command("git", ["init", "--quiet"], repository, 0)
+        and command("git", ["remote", "add", "origin", "https://github.com/terlan-lang/" + name + ".git"], repository, 0)
+        and command("git", ["add", "src", "terlan.toml"], repository, 0)
+        and command("git", ["-c", "user.name=Turlo Test", "-c", "user.email=test@example.invalid",
+            "commit", "--quiet", "--no-gpg-sign", "-m", "Scaffold contract fixture"], repository, 0).
+
+/** Check the generated driver's stable error code and message with a deliberately
+ * invalid URL. An unregistered name must fail before the driver parses the URL.
+ */
+driver_script(app_module: String, default_check: String): String ->
+    "import " + app_module + ".Database.{connect_default, connect_driver, UnregisteredDriver}.\n"
+        + "import std.core.Result.{Err, Ok}.\n"
+        + default_check
+        + "assert(case connect_driver(\"missing\", \"fixture-url\") {\n"
+        + "    Err(error) -> error.code == UnregisteredDriver and error.message == \"Database driver 'missing' is not registered in this application\";\n"
+        + "    _ -> false\n});\nUnit.\n".
+
+selected(root: String, db: String): Bool ->
+    let cli = Environment.current_directory() + "/bin/turlo";
+    let app = root + "/test-" + db;
+    let args = ["new", app, "--database", db, "--checkout", root + "/terlan-" + db];
+    when {
+        true <- fixture(root, db);
+        true <- command(cli, ["new", app, "--database", db, "--frontend", "react"], root, 2);
+        true <- command(cli, ["new", app, "--database", db, "--css", "bootstrap"], root, 2);
+        false <- File.exists(app);
+        true <- command(cli, args, root, 0);
+        false <- File.exists(app + "/frontend");
+        false <- File.exists(app + "/package.json");
+        false <- File.exists(app + "/assets");
+        false <- File.exists(app + "/ui/index.js");
+        Ok(workspace) <- File.read_text(app + "/ui/Workspace.terl");
+        true <- workspace.contains("pub screen(");
+        Ok(browser) <- File.read_text(app + "/vendor/turlo/browser/workspace.js");
+        true <- browser.contains("vendor/turlo/browser/angular-ts.esm.js");
+        true <- File.exists(app + "/vendor/turlo/browser/angular-ts.esm.js");
+        true <- File.exists(app + "/vendor/turlo/browser/LICENSE");
+        true <- browser.contains("app.router(routes)");
+        Ok(web) <- File.read_text(app + "/web.toml");
+        false <- web.contains("npm");
+        false <- File.exists(app + "/src/.terlan");
+        true <- command(cli, ["frontend", "contracts"], app, 2);
+        Ok(manifest) <- File.read_text(app + "/terlan.toml");
+        Ok(lock) <- File.read_text(app + "/terlan.lock");
+        Ok(bootstrap) <- File.read_text(app + "/src/test_" + db + "/Database.terl");
+        Some(compiler) <- Environment.get("TERLC");
+        Ok(_) <- File.write_text(app + "/scripts/DriverSelection.terls",
+            driver_script("test_" + db, "assert(case connect_default(\"fixture-url\") { Err(error) -> error.message == \"fixture-url\"; _ -> false });\n"))
+    } else { _ -> false };
+    let url = "https://github.com/terlan-lang/terlan-" + db + ".git";
+    manifest.contains("terlan-" + db + " = { git = \"" + url + "\", rev = \"")
+        and (db != "postgres" or manifest.contains("sql_verifier = \"terlan-postgres\""))
+        and lock.contains("url = \"" + url + "\"")
+        and bootstrap.contains("import " + db + ".Driver.{Pool, connect}.")
+        and command(compiler, ["run", "scripts/DriverSelection.terls"], app, 0)
+        and command(cli, args, root, 1).
+
+/** Exercise the installed release offline, using the schema fixture from
+ * the same Git tree as the generated application's driver and verifier. */
+postgres_query(root: String, cli: String): Bool ->
+    let app = root + "/inventory";
+    let query = app + "/src/inventory/Lookup.terl";
+    let source = "module inventory.Lookup.\nimport std.core.{Result, Option, Error}.\n"
+        + "pub struct Row { id: Int }.\npub find(id: Int): Result[Option[Row], Error] ->\n"
+        + "    sql[Row] {SELECT id FROM users WHERE id = $" + "{id} LIMIT 1}.\n";
+    when {
+        Some(compiler) <- Environment.get("TERLC");
+        Some(home) <- Environment.get("TURLO_HOME");
+        Ok(pin) <- File.read_text(home + "/distribution/terlan-postgres.rev");
+        true <- command(cli, ["new", app], root, 0);
+        false <- File.exists(app + "/turlo");
+        Ok(lock) <- File.read_text(app + "/terlan.lock");
+        true <- lock.contains("url = \"https://github.com/terlan-lang/terlan-postgres.git\"");
+        true <- lock.contains("rev = \"" + pin.trim() + "\"");
+        true <- command(compiler, ["check", "scripts/Migrate.terls"], app, 0);
+        Ok(_) <- File.write_text(app + "/scripts/DriverSelection.terls", driver_script("inventory", ""));
+        true <- command(compiler, ["run", "scripts/DriverSelection.terls"], app, 0);
+        Ok(_) <- File.write_text(query, source);
+        true <- command(compiler, ["check", "."], app, 0);
+        Ok(_) <- File.write_text(query, source.replace("id = $", "id = name$"));
+        true <- rejected_query(compiler, app, query, "bound parameter $1 is missing");
+        Ok(_) <- File.write_text(query, source.replace("WHERE id = $", "LIMIT $")
+            .replace("{id} LIMIT 1", "{true}").replace("Result[Option[Row]", "Result[List[Row]"));
+        true <- rejected_query(compiler, app, query, "type Bool in LIMIT");
+        Ok(_) <- File.write_text(query, source);
+        Ok(manifest) <- File.read_text(app + "/terlan.toml");
+        Ok(_) <- File.write_text(app + "/terlan.toml",
+            manifest.replace("sql_verifier = \"terlan-postgres\"", "sql_verifier = \"missing-provider\""));
+        true <- rejected_check(compiler, app, query,
+            "build.sql_verifier `missing-provider` must name a direct pinned Git dependency", "terlan.toml:");
+        Ok(_) <- File.write_text(app + "/terlan.toml",
+            manifest.replace("sql_verifier = \"terlan-postgres\"", ""));
+        true <- rejected_query(compiler, app, query, "SQL templates require package analysis");
+        Ok(_) <- File.write_text(app + "/terlan.toml", manifest);
+        Ok(snapshot) <- File.read_text(app + "/.terlan/packages/git/" + pin.trim() + "/tests/fixtures/schema-v1.json")
+    } else { _ -> false };
+    schema_checks(compiler, app, query, source, snapshot).
+
+/** Warm the generated application's cache without a snapshot. Adding only the
+ * provider's catalog must invalidate that successful check and locate the
+ * missing column at the template. The same query on the table has a valid id.
+ */
+schema_checks(compiler: String, app: String, query: String, source: String, snapshot: String): Bool ->
+    let tuple = source.replace("users", "snapshot_probe").replace("[Row]", "[{String, Option[Int], Int}]")
+        .replace("SELECT id", "SELECT name, size, id");
+    when {
+        Ok(_) <- File.write_text(query, source.replace("users", "snapshot_names"));
+        true <- command(compiler, ["check", query], app, 0);
+        Ok(_) <- Directory.create_all(app + "/db");
+        Ok(_) <- File.write_text(app + "/db/schema.snapshot.json", snapshot);
+        true <- rejected_query(compiler, app, query, "unknown column `id` on relation `public.snapshot_names`");
+        Ok(_) <- File.write_text(query, tuple);
+        true <- command(compiler, ["check", query], app, 0);
+        Ok(_) <- File.write_text(query, tuple.replace("String, Option[Int], Int", "String, Int, Int"));
+        true <- rejected_query(compiler, app, query, "column `size` decodes as Option[Int], but tuple row field 2 has type Int");
+        Ok(_) <- File.write_text(query, tuple.replace("SELECT name, size, id", "SELECT id, size, name"));
+        true <- rejected_query(compiler, app, query, "column `id` decodes as Int, but tuple row field 1 has type Binary");
+        Ok(_) <- File.write_text(query, tuple.replace("SELECT name, size, id", "SELECT name, size"));
+        true <- rejected_query(compiler, app, query, "SQL projection has 2 column(s)");
+        true <- shared_rows(compiler, app, query);
+        Ok(_) <- File.write_text(query, source.replace("users", "snapshot_probe"))
+    } else { _ -> false };
+    command(compiler, ["check", query], app, 0).
+
+/** Field lookup must use the imported declaration even when the caller
+ * declares another Entry. Only the provider can write its private fields. */
+shared_rows(compiler: String, app: String, query: String): Bool ->
+    let rows = "module inventory.ReportRows.\npub struct Entry[T] { id: Int, value: T }.\n"
+        + "pub struct Hidden { id: Int, #value: Int }.\n";
+    let source = "module inventory.Lookup.\nimport std.core.{Result, Option, Error}.\n"
+        + "import inventory.ReportRows.\nstruct Entry { other: Bool }.\n"
+        + "pub find(): Result[Option[ReportRows.Entry[Option[Int]]], Error] ->\n"
+        + "    sql[ReportRows.Entry[Option[Int]]] {SELECT size AS value, id FROM snapshot_probe LIMIT 1}.\n";
+    when {
+        Ok(_) <- File.write_text(app + "/src/inventory/ReportRows.terl", rows);
+        Ok(_) <- File.write_text(query, source);
+        true <- command(compiler, ["check", query], app, 0);
+        Ok(_) <- File.write_text(query, source.replace("Entry[Option[Int]]", "Entry[Int]"));
+        true <- rejected_check(compiler, app, query, "column `value` decodes as Option[Int]", "Lookup.terl:6:");
+        Ok(_) <- File.write_text(query, source.replace("size AS value", "size AS missing"));
+        true <- rejected_check(compiler, app, query, "SQL selected column `missing` is not a field", "Lookup.terl:6:");
+        Ok(_) <- File.write_text(query, source.replace("Entry[Option[Int]]", "Hidden").replace("size AS value", "id AS value"));
+        true <- rejected_check(compiler, app, query, "private field value on imported struct", "Lookup.terl:6:")
+    } else { _ -> false };
+    true.
+
+rejected_query(compiler: String, app: String, query: String, expected: String): Bool ->
+    rejected_check(compiler, app, query, expected, "Lookup.terl:5:").
+
+rejected_check(compiler: String, app: String, query: String, expected: String, location: String): Bool ->
+    case Process.command(compiler).with_arguments(["check", query])
+        .with_working_directory(app).with_timeout_ms(180_000).run() {
+        Err(error) -> let _reported = eprintln(error.message); false;
+        Ok(output) ->
+            let message = output.stderr + output.stdout;
+            if {
+                output.status == 1 and message.contains(expected) and message.contains(location) -> true;
+                _ -> let _reported = eprintln(message); false
+            }
+    }.
+
+check_new(): Bool ->
+    case Directory.create_temporary("turlo-new-test") {
+        Err(error) -> let _reported = eprintln(error.message); false;
+        Ok(root) ->
+            let passed = case Arguments.get(0) {
+                Some(cli) -> postgres_query(root, cli);
+                None -> selected(root, "postgres") and selected(root, "mysql")
+            };
+            let removed = Directory.remove_all(root);
+            passed and removed == Ok(Unit)
+    }.
+
+assert(check_new());
+println("Turlo Git database template selection passed").

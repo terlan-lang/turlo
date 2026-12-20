@@ -1,0 +1,29 @@
+/** Transaction isolation for PostgreSQL feature tests. */
+module turlo.testing.DatabaseTesting.
+
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Pool, Connection, transaction}.
+
+/** Signal a successful test that still requires rollback. */
+type TestRollback.
+
+/** Guard against a transaction provider committing a rollback request. */
+type UnexpectedCommit.
+
+/** Convert only successful callbacks into a private rollback request. */
+finish(connection: Connection, body: (Connection) -> Result[Unit, Error]): Result[Unit, Error] ->
+    case body(connection) {
+        Err(reason) -> Err(reason);
+        Ok(_) -> Err(Error(TestRollback, "Roll back test changes"))
+    }.
+
+/** Run a test on one connection. Both success and failure roll back. Rollback errors propagate.
+ * Use the supplied connection for all writes. Separate connections and sequences are outside this scope.
+ */
+pub isolated(pool: Pool, body: (Connection) -> Result[Unit, Error]): Result[Unit, Error] ->
+    case transaction[Unit](pool, (connection) -> finish(connection, body)) {
+        Err(Error {code: TestRollback, message: _}) -> Ok(Unit);
+        Err(reason) -> Err(reason);
+        Ok(_) -> Err(Error(UnexpectedCommit, "Test transaction unexpectedly committed"))
+    }.

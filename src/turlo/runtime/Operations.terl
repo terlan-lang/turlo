@@ -1,0 +1,70 @@
+/** Shared deadline, retry and tracing policy for outbound calls and child processes. */
+module turlo.runtime.Operations.
+
+import std.collections.List.
+import std.core.{Option, Unit}.
+import std.core.Option.{None, Some}.
+import std.time.Clock.
+import turlo.queue.Queue.{RetryPolicy, RetryAfter, Quarantined}.
+import turlo.observability.Tracing.
+import turlo.observability.Tracing.Origin.
+import turlo.runtime.Work.Budget.
+
+/** A completed attempt. Only the application label, sampled origin, status and timings are exposed.
+ * Status is absent on transport failure. A nonzero process exit is still a completed command.
+ */
+pub struct Attempt {
+    label: String, origin: Option[Origin], number: Int, timeout_ms: Int,
+    duration_ns: Int, status: Option[Int], expired: Bool,
+}.
+
+/** An application observer for outbound attempts. */
+pub trait Observer[Target] {
+    /** Record metadata synchronously without delaying the next attempt. */
+    (target: Target) observed(event: Attempt): Unit.
+}.
+
+/** Immutable outbound operation settings. Keep labels constant and free of request values. */
+pub struct Operation { #label: String, #retry: Option[RetryPolicy], #hooks: List[(Attempt) -> Unit] }.
+
+/** Configure a single attempt without observers. */
+pub constructor Operation {
+    /** Choose a diagnostic name such as invoice.render or orders.fetch. */
+    (label: String): Operation -> Operation { #label: label, #retry: None, #hooks: [] }
+}.
+
+/** Enable bounded retries for a replay-safe operation. The adapter classifies transient failures. */
+pub (op: Operation) retry(policy: RetryPolicy): Operation ->
+    Operation { #label: op.#label, #retry: Some(policy), #hooks: op.#hooks }.
+
+/** Add a listener without changing any previously configured operation. */
+pub (op: Operation) listen[Target](observer: Observer[Target]): Operation ->
+    Operation { #label: op.#label, #retry: op.#retry,
+        #hooks: op.#hooks.concat([(event: Attempt) -> observer.observed(event)]) }.
+
+/** Deliver each trace once to each registered observer in registration order. */
+emit(hooks: List[(Attempt) -> Unit], event: Attempt): Unit ->
+    case hooks {
+        [] -> Unit;
+        [notify | rest] -> _ <- notify(event);
+            emit(rest, event)
+    }.
+
+/** Record one completed attempt using a monotonic start timestamp and the effective timeout.
+ * Call before deciding whether to retry. No request or response contents enter the event.
+ */
+pub (op: Operation) completed(number: Int, start_ns: Int, timeout_ms: Int, status: Option[Int], budget: Budget): Unit ->
+    when { false <- op.#hooks.is_empty() } else { _ -> Unit };
+    let duration = Clock.monotonic_time_ns() - start_ns;
+    emit(op.#hooks, Attempt(label = op.#label, origin = Tracing.current(), number = number,
+        timeout_ms = timeout_ms, duration_ns = duration, status = status, expired = not budget.active())).
+
+/** After a transient failure, wait only when the policy and shared deadline permit another attempt.
+ * False preserves the caller's final result. Check the budget again before starting any I/O.
+ */
+pub (op: Operation) retry_ready(number: Int, budget: Budget): Bool ->
+    when { Some(policy) <- op.#retry } else { _ -> false };
+    case policy.after_failure(number) {
+        Quarantined -> false;
+        RetryAfter(delay) -> budget.allows_delay(delay) and (delay == 0 or Clock.sleep_ms(delay)) and budget.active()
+    }.

@@ -1,0 +1,40 @@
+/** Exercise normal routed multipart handling with the packaged HTTP server. */
+module uploads.Http.
+
+import std.core.Result.{Err, Ok}.
+import std.encoding.Base64.
+import std.http.{Request, Response, Router}.
+import turlo.http.Multipart.
+import turlo.http.Multipart.Limits.
+import turlo.http.Multipart.Upload.
+import turlo.http.Requests.FilePart.
+import turlo.http.Requests.
+import turlo.http.Parameters.{TextParameter, IntegerParameter}.
+import turlo.validation.Validation.Validation.
+
+/** Return the small test upload as Base64 to verify the exact bytes on the wire. */
+pub receive(request: Request): Response ->
+    when { Ok(form) <- Limits(total = 16384, file = 8192, text = 256, parts = 8).read(request) }
+    else { Err(error) -> Multipart.error_response(error) };
+    when { Ok(upload) <- form.file("attachment") }
+    else { Err(error) -> Response().with_status(422).json(Validation(errors = [error]).error_body()) };
+    Response().json({filename: upload.filename, media: upload.content_type, size: upload.size(),
+        payload: Base64.encode_bytes(upload.bytes), title: form.texts("title"), text: form.texts("attachment")}).
+
+type Attachment = {label: String, file: Upload}.
+type Submission = {id: Int, attachment: Attachment}.
+
+attachment(label: String, file: Upload): Attachment -> {label: label, file: file}.
+submission(id: Int, item: Attachment): Submission -> {id: id, attachment: item}.
+
+/** Decode path, text and binary inputs with a single multipart parse. */
+pub typed(request: Request): Response ->
+    let fields = Requests.part("label", TextParameter).combine(FilePart("attachment"), attachment);
+    let contract = Requests.path("id", IntegerParameter(1)).combine(fields, submission);
+    when { Ok(value) <- contract.read_limited(request, Limits(total = 16384, file = 8192)) }
+    else { Err(response) -> response };
+    Response().json({id: value.id, label: value.attachment.label,
+        payload: Base64.encode_bytes(value.attachment.file.bytes)}).
+
+/** Register both the repeated-field and typed scalar upload examples. */
+pub router(): Router -> Router().post("/uploads", receive).post("/uploads/:id", typed).

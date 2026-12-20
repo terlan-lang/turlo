@@ -1,0 +1,121 @@
+/** Incremental delivery from a live process or a test source. */
+module turlo.runtime.Streams.
+
+import std.collections.List.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.system.Process.{Command, Stream, Chunk, ProcessError, TimedOut, OutputLimitExceeded}.
+import std.time.Clock.
+import std.vm.Bytes.
+import turlo.runtime.Operations.Operation.
+import turlo.runtime.Work.Budget.
+
+/** The active budget or the producer's timeout elapsed. */
+pub type StreamExpired.
+/** The producer failed, returned an invalid event or exceeded an output limit. */
+pub type StreamFailure.
+/** A single-use source of output events. */
+pub trait Source[Reader] {
+    /** Return stdout, stderr, pending or exit. Index starts at zero and advances on each event. */
+    (reader: Reader) read_output(index: Int): Result[Chunk, Error].
+    /** Release all producer resources, including on early termination. */
+    (reader: Reader) close_output(): Result[Unit, Error].
+}.
+
+/** A synchronous consumer of binary chunks. The next read waits for acknowledgment. */
+pub trait Sink[Target] {
+    /** Consume one nonempty block from stdout, stderr or an HTTP body. Return Err to stop immediately. */
+    (target: Target) accept_chunk(source: String, data: Bytes): Result[Unit, Error].
+}.
+
+/** A live child owned by this actor. */
+pub struct Child { handle: Stream }.
+
+/** Normalize native errors without copying the attempted executable or its diagnostic. */
+failure(reason: ProcessError): Error ->
+    if {
+        reason.code == TimedOut -> Error(StreamExpired, "Stream deadline exceeded");
+        reason.code == OutputLimitExceeded -> Error(StreamFailure, "Stream limit exceeded");
+        _ -> Error(StreamFailure, "Stream operation failed")
+    }.
+
+/** Adapt the Terlan process stream to the same contract as injected sources. */
+pub impl Source for Child {
+    /** Read at most one bounded event. */
+    (child: Child) read_output(index: Int): Result[Chunk, Error] ->
+        case child.handle.next_chunk() { Ok(chunk) -> Ok(chunk); Err(reason) -> Err(failure(reason)) }.
+    /** Stop the owned child and wait for the reader to exit. */
+    (child: Child) close_output(): Result[Unit, Error] ->
+        case child.handle.close() { Ok(_) -> Ok(Unit); Err(reason) -> Err(failure(reason)) }.
+}.
+
+/** A single transfer. HTTP mode reserves stderr for the curl status trailer. */
+pub struct Transfer { operation: Operation, budget: Budget, maximum: Int, chunk_bytes: Int, http: Bool }.
+
+/** Validate the three ASCII digits written separately from the response body. */
+http_status(digits: List[Int], exit: Int): Result[Int, Error] ->
+    when {
+        0 <- exit;
+        [a, b, c] <- digits;
+        true <- a >= 49 and a <= 53 and b >= 48 and b <= 57 and c >= 48 and c <= 57
+    } else { _ -> Err(Error(StreamFailure, "Incomplete HTTP stream")) };
+    Ok((a - 48) * 100 + (b - 48) * 10 + c - 48).
+
+/** Apply transport limits before calling a sink. Keep only the status trailer between HTTP reads. */
+pump(flow: Transfer, reader: Source, sink: Sink, index: Int, left: Int, digits: List[Int]): Result[Int, Error] ->
+    when { true <- flow.maximum > 0 and flow.chunk_bytes > 0 and flow.chunk_bytes <= 65536 }
+    else { _ -> Err(Error(StreamFailure, "Invalid stream bounds")) };
+    when { true <- flow.budget.active() } else { _ -> Err(Error(StreamExpired, "Stream deadline exceeded")) };
+    when { Ok(chunk) <- reader.read_output(index) } else { Err(reason) -> Err(reason) };
+    when { true <- flow.budget.active() } else { _ -> Err(Error(StreamExpired, "Stream deadline exceeded")) };
+    let size = chunk.data.length();
+    if {
+        chunk.source == "pending" and size == 0 -> pump(flow, reader, sink, index + 1, left, digits);
+        chunk.source == "exit" and size == 0 ->
+            if { flow.http -> http_status(digits, chunk.status); _ -> Ok(chunk.status) };
+        size == 0 or size > flow.chunk_bytes or (chunk.source != "stdout" and chunk.source != "stderr") ->
+            Err(Error(StreamFailure, "Invalid stream chunk"));
+        flow.http and chunk.source == "stderr" ->
+            when { true <- size + digits.length() <= 3 } else { _ -> Err(Error(StreamFailure, "Invalid status trailer")) };
+            pump(flow, reader, sink, index + 1, left, digits.concat(chunk.data.to_list()));
+        size > left -> Err(Error(StreamFailure, "Stream limit exceeded"));
+        _ ->
+            let source = if { flow.http -> "body"; _ -> chunk.source };
+            when { Ok(_) <- sink.accept_chunk(source, chunk.data) } else { Err(reason) -> Err(reason) };
+            pump(flow, reader, sink, index + 1, left - size, digits)
+    }.
+
+/** Trace a single terminal outcome. A stream never replays previously delivered bytes. */
+finish(flow: Transfer, start: Int, timeout: Int, result: Result[Int, Error]): Result[Int, Error] ->
+    let status = case result { Ok(code) -> Some(code); Err(_) -> None };
+    _ <- flow.operation.completed(1, start, timeout, status, flow.budget);
+    result.
+
+/** Release one source independently of the concrete sink type. */
+release(source: Source): Result[Unit, Error] -> source.close_output().
+
+/** Run one read loop and close exactly once. Preserve a sink failure over a cleanup failure. */
+consume(flow: Transfer, source: Source, sink: Sink, start: Int, timeout: Int): Result[Int, Error] ->
+    let result = pump(flow, source, sink, 0, flow.maximum, []);
+    let closed = release(source);
+    let outcome = case {result, closed} {
+        {Ok(_), Err(reason)} -> Err(reason);
+        _ -> result
+    };
+    finish(flow, start, timeout, outcome).
+
+/** Consume an injected source, taking ownership of cleanup even when the budget has expired. */
+pub (flow: Transfer) using(source: Source, sink: Sink): Result[Int, Error] ->
+    consume(flow, source, sink, Clock.monotonic_time_ns(), flow.budget.remaining_ms()).
+
+/** Launch and consume one bounded command without buffering its output. */
+pub (flow: Transfer) run(command: Command, sink: Sink): Result[Int, Error] ->
+    let left = flow.budget.remaining_ms();
+    when { true <- left > 0 } else { _ -> Err(Error(StreamExpired, "Stream deadline exceeded")) };
+    let timeout = if { left < command.timeout_ms -> left; _ -> command.timeout_ms };
+    let start = Clock.monotonic_time_ns();
+    case command.with_timeout_ms(timeout).stream(flow.chunk_bytes) {
+        Err(reason) -> finish(flow, start, timeout, Err(failure(reason)));
+        Ok(stream) -> consume(flow, Child(handle = stream), sink, start, timeout)
+    }.

@@ -1,0 +1,28 @@
+/** Select optional services once for HTTP, console and application use. */
+module providers.Startup.
+
+import std.collections.Map.
+import std.core.{Error, Result, Unit}.
+import std.data.Json.
+import status_extension.Status.StatusPage.
+import status_extension.Release.Release.
+import turlo.foundation.Application.Bootstrap.
+import turlo.foundation.Extensions.{Packages, Provided}.
+import turlo.http.OpenApi.
+import turlo.routing.Routes.RouteSet.
+
+/** Expose the same routes used for HTTP dispatch to console inspection. */
+pub routes(installed: Provided[Release]): RouteSet -> installed.routes.
+
+/** Build the example's contract from its installed packages. */
+pub document(installed: Provided[Release]): Json ->
+    OpenApi.document("providers", "0.1.0", OpenApi.paths(Json.object(), installed.routes), Json.object()).
+
+/** The release identity is available to application code. Status contributes
+ * declarations only. Both participate in the same boot and shutdown. */
+pub application(environment: Map[String, String], version: String = "0.1.0"): Result[Bootstrap[Unit, Provided[Release]], Error] ->
+    application(environment, Release(version)).
+
+/** Install a release with application-selected presentation settings. */
+pub application(environment: Map[String, String], release: Release): Result[Bootstrap[Unit, Provided[Release]], Error] ->
+    Packages().service(release).add(StatusPage).bootstrap(environment).

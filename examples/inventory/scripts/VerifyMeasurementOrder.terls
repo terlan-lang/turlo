@@ -1,0 +1,130 @@
+#!/usr/bin/env -S terlc run
+/** Numeric ordering across direct reads, text projections and cursor boundaries. */
+import inventory.Measurement.
+import inventory.Measurement.{MeasurementChange, MeasurementLocks}.
+import postgres.Driver.connect.
+import std.core.Option.{None, Some}.
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Entropy.
+import std.db.Postgres.{Connection, Pool, batch_execute, transaction}.
+import std.encoding.Base64.
+import std.http.Request.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.CursorPages.CursorPages.
+import turlo.orm.Locks.ForUpdate.
+import turlo.orm.Pagination.Pagination.
+
+/** Include ties, negative values, adjacent large decimals and SQL NULL. */
+seed(pool: Pool): Bool ->
+    when { Ok(_) <- batch_execute(pool,
+        "INSERT INTO measurements (project,code,bucket,amount,reading,weight) VALUES "
+        + "('sort','z','low',-10,-10,-10),('sort','y','low',-2,-2,-2),"
+        + "('sort','a','tie',2.00,1.0000000000000002,0.1),('sort','b','tie',2.0,1,0.1),"
+        + "('sort','c','high',10,10,10),('sort','e','high',9007199254740993.124,2,2),"
+        + "('sort','d','high',9007199254740993.125,20,20),('sort','n','empty',NULL,NULL,NULL),"
+        + "('unrelated','u','low',0,0,0)") } else { _ -> false };
+    true.
+
+/** Equal values with different scales must resume at the local key. */
+decimal_pages(pool: Pool): Bool ->
+    let all = Measurement.bind(pool, "sort").query().order_by_amount();
+    when {
+        Ok(["z","y","a","b","c","e","d","n"]) <- all.select(Measurement.column_code());
+        Ok(records) <- all.get();
+        true <- [r.key.code | r <- records] == ["z","y","a","b","c","e","d","n"];
+        Ok(first) <- all.keyset(3);
+        true <- [r.key.code | r <- first.data] == ["z","y","a"];
+        Err(_) <- all.order_by_amount(true).keyset(2, first.next);
+        Ok(second) <- all.keyset(3, first.next);
+        true <- [r.key.code | r <- second.data] == ["b","c","e"];
+        Ok(labels) <- all.keyset_projected(3, Measurement.column_code(), first.next);
+        ["b","c","e"] <- labels.data;
+        Ok(tail) <- all.keyset_projected(2, Measurement.column_code(), labels.next);
+        ["d","n"] <- tail.data;
+        Ok(previous) <- all.keyset_before_projected(3, Measurement.column_code(), tail.previous);
+        true <- previous.data == labels.data;
+        Ok(last) <- all.keyset(3, second.next);
+        true <- [r.key.code | r <- last.data] == ["d","n"];
+        None <- last.next;
+        Ok(back) <- all.keyset_before(3, last.previous);
+        true <- [r.key.code | r <- back.data] == ["b","c","e"];
+        Ok(page) <- Pagination(default_size = 3).page(2);
+        Ok(counted) <- all.fetch(page);
+        true <- [r.key.code | r <- counted.body().data] == ["b","c","e"];
+        Ok(mixed) <- all.order_by_reading().simple(page);
+        true <- [r.key.code | r <- mixed.data] == ["a","c","e"]
+    } else { _ -> false };
+    true.
+
+/** Exercise single-precision ties, a binary64 neighbor and descending nulls. */
+floating_pages(pool: Pool): Bool ->
+    let base = Measurement.bind(pool, "sort").query();
+    let descending = base.order_by_weight(true);
+    let reading = base.order_by_reading();
+    when {
+        Ok(top) <- descending.keyset(1);
+        true <- [r.key.code | r <- top.data] == ["n"];
+        Ok(middle) <- descending.keyset(4, top.next);
+        true <- [r.key.code | r <- middle.data] == ["d","c","e","a"];
+        Ok(tail) <- descending.keyset(4, middle.next);
+        true <- [r.key.code | r <- tail.data] == ["b","y","z"];
+        Ok(start) <- reading.keyset(3);
+        true <- [r.key.code | r <- start.data] == ["z","y","b"];
+        Ok(next) <- reading.keyset(2, start.next);
+        true <- [r.key.code | r <- next.data] == ["a","e"];
+        Ok(reverse) <- reading.keyset_before(3, next.previous);
+        true <- [r.key.code | r <- reverse.data] == ["z","y","b"]
+    } else { _ -> false };
+    true.
+
+/** The authenticated boundary must preserve a large decimal as text. */
+web(pool: Pool): Bool ->
+    let pages = CursorPages(Base64.encode_url_unpadded_bytes(Entropy.bytes(32)), default_size = 2);
+    let query = Measurement.bind(pool, "sort").query([Measurement.by_bucket("high")]).order_by_amount();
+    when {
+        Ok(first) <- query.paginate(Request(path = "/measurements"), pages);
+        true <- [r.key.code | r <- first.data] == ["c","e"];
+        Some(token) <- first.next_cursor;
+        Ok(next) <- query.paginate(Request(path = "/measurements", query_string = "cursor=" + token), pages);
+        true <- [r.key.code | r <- next.data] == ["d"];
+        None <- next.next_cursor;
+        Some(back) <- next.prev_cursor;
+        Ok(previous) <- query.paginate(Request(path = "/measurements", query_string = "cursor=" + back), pages);
+        true <- [r.key.code | r <- previous.data] == ["c","e"]
+    } else { _ -> false };
+    true.
+
+/** A locked full row projects decimal text with the same name as the
+ * physical column. PostgreSQL must use the numeric value for the limit. */
+locked(connection: Connection): Result[Bool, Error] ->
+    let locks = MeasurementLocks(connection, "sort", ForUpdate).order_by_amount();
+    when {
+        Ok(rows) <- locks.take(4);
+        Ok(keys) <- locks.order_by_amount(true).select(Measurement.column_code(), 4)
+    } else { Err(reason) -> Err(reason) };
+    Ok([r.key.code | r <- rows] == ["z","y","a","b"] and keys == ["n","d","e","c"]).
+
+/** Returning projections may hide their order column behind a generated alias. */
+writes(pool: Pool): Bool ->
+    let query = Measurement.bind(pool, "sort").query().order_by_amount();
+    let change = MeasurementChange().set_bucket("changed");
+    when {
+        Ok(["z","y","a","b","c","e","d","n"]) <- query.update_returning(change, Measurement.column_code());
+        Ok(rows) <- query.order_by_amount(true).update_returning(change)
+    } else { _ -> false };
+    [r.key.code | r <- rows] == ["n","d","e","c","a","b","y","z"].
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    assert(seed(pool));
+    assert(decimal_pages(pool));
+    assert(floating_pages(pool));
+    assert(web(pool));
+    assert(transaction[Bool](pool, locked) == Ok(true));
+    writes(pool).
+
+assert(run());
+println("Numeric ordering, bidirectional keysets, HTTP cursors and ordered write results passed").

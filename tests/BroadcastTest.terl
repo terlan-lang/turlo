@@ -1,0 +1,50 @@
+/** Check codec rejection and normalization independently of the live transport. */
+module tests.BroadcastTest.
+
+import std.core.Option.
+import std.core.Option.{Some, None}.
+import turlo.events.Broadcast.
+import turlo.events.Broadcast.Protocol.
+import turlo.events.Broadcast.Topic.
+import turlo.events.PostgresBroadcast.Feed.
+import turlo.events.PostgresBroadcast.InvalidFeed.
+import std.core.Error.
+import std.core.Result.{Err, Ok}.
+
+/** An application can accept a narrow set of typed actions. */
+type RefreshRequested.
+
+/** Attach trusted, per-topic state to a single protocol instance. */
+struct RefreshCodec { scope: String }.
+
+/** Accept one explicit command and generate a canonical scoped response. */
+impl Protocol[RefreshRequested] for RefreshCodec {
+    /** Ignore unknown commands. */
+    (codec: RefreshCodec) decode(frame: String): Option[RefreshRequested] ->
+        if { frame == "refresh" -> Some(RefreshRequested); _ -> None }.
+    /** Keep caller input out of the selected scope. */
+    (codec: RefreshCodec) encode(event: RefreshRequested): String -> codec.scope + ".changed".
+}.
+
+/** Rejection must skip encoding. Accepted events retain each provider's scope. */
+@test
+pub codec_selects_only_authorized_payload_fields(): Bool ->
+    let first = RefreshCodec(scope = "alpha");
+    let second = RefreshCodec(scope = "beta");
+    Broadcast.publication(first, "beta.changed") == ""
+        and Broadcast.publication(first, "refresh") == "alpha.changed"
+        and Broadcast.publication(second, "refresh") == "beta.changed".
+
+/** Reject ambiguous names and configurations that cannot fit a subscriber and a relay. */
+@test
+pub private_feed_validates_limits(): Bool ->
+    let topic = Topic(name = "orders.v1", capacity = 2, pending = 2, max_bytes = 512);
+    when {
+        Ok(_) <- Feed(topic, 1);
+        Err(Error {code: InvalidFeed, message: _}) <- Feed(topic, 0);
+        Err(_) <- Feed(Topic(name = " x", capacity = 2, pending = 1, max_bytes = 512), 2);
+        Err(_) <- Feed(Topic(name = "x", capacity = 1, pending = 1, max_bytes = 512), 2);
+        Err(_) <- Feed(Topic(name = "x", capacity = 2, pending = 0, max_bytes = 512), 2);
+        Err(_) <- Feed(Topic(name = "x", capacity = 2, pending = 1, max_bytes = 64), 2)
+    } else { _ -> false };
+    true.

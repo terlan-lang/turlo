@@ -1,0 +1,76 @@
+#!/usr/bin/env -S terlc run
+/** Replace both dependencies and exercise recovery without a database. */
+import std.core.{Error, Result, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response, Router}.
+import std.io.Console.println.
+import turlo.auth.AccountFlows.{Challenge, ChallengeQueue, Flows}.
+import turlo.auth.Recovery.{AccountStore, Purpose, EmailVerification, PasswordReset}.
+import turlo.testing.TestClient.TestClient.
+import turlo.http.OpenApi.
+
+type StoreDown.
+type RejectQueue.
+type CaptureQueue.
+
+impl AccountStore for StoreDown {
+    (store: StoreDown) issue_token(email: String, purpose: Purpose, digest: String, seconds: Int): Result[Bool, Error] ->
+        Err(Error(StoreDown, "private store failure")).
+    (store: StoreDown) discard_token(email: String, purpose: Purpose, digest: String): Result[Unit, Error] ->
+        Err(Error(StoreDown, "private store failure")).
+    (store: StoreDown) verify_address(email: String, digest: String): Result[Bool, Error] ->
+        Err(Error(StoreDown, "private store failure")).
+    (store: StoreDown) replace_password(email: String, digest: String, encoded: String): Result[Bool, Error] ->
+        Err(Error(StoreDown, "private store failure")).
+}.
+
+impl ChallengeQueue for RejectQueue {
+    (queue: RejectQueue) enqueue(challenge: Challenge): Result[Unit, Error] ->
+        Err(Error(RejectQueue, "private queue failure")).
+}.
+
+impl ChallengeQueue for CaptureQueue {
+    (queue: CaptureQueue) enqueue(challenge: Challenge): Result[Unit, Error] ->
+        assert(challenge.request.seconds == 900);
+        assert(case challenge.purpose {
+            EmailVerification -> challenge.request.email == "signed@example.test";
+            PasswordReset -> challenge.request.email == "input@example.test"
+        });
+        Ok(Unit).
+}.
+
+post(client: TestClient, path: String, data: Json): Response ->
+    client.send(Request(method = "POST", path = path, body = data.to_string(), headers = [{"Content-Type", "application/json"}])).
+
+current(request: Request): Result[String, Response] -> Ok("signed@example.test").
+
+unavailable(response: Response): Bool ->
+    response.status_code() == 503 and response.body_text() == Some("{\"error\":\"recovery_unavailable\"}").
+
+check(): Bool ->
+    let flows = Flows(seconds = 900, accepts = (value: String) -> value.length() >= 16);
+    let routes = flows.routes(StoreDown, CaptureQueue, current);
+    let client = TestClient(routes.mount(Router()));
+    let failed = TestClient(flows.routes(StoreDown, RejectQueue, current).mount(Router()));
+    let data = Json.encode({email: "input@example.test"});
+    let token = "0123456789012345678901234567890123456789012";
+    when {
+        202 <- post(client, "/forgot-password", data).status_code();
+        202 <- post(client, "/email/verification-notification", data).status_code();
+        422 <- post(client, "/forgot-password", Json.encode({email: "invalid"})).status_code();
+        503 <- post(failed, "/forgot-password", data).status_code();
+        true <- unavailable(post(failed, "/forgot-password", data));
+        true <- unavailable(post(client, "/email/verify", Json.encode({token: token})));
+        true <- unavailable(post(client, "/reset-password", Json.encode({email: "input@example.test", token: token, password: "long enough password"})));
+        Ok(_) <- routes.resolve("verification.send");
+        Ok(_) <- routes.resolve("verification.verify");
+        Ok(_) <- routes.resolve("password.email");
+        Ok(_) <- routes.resolve("password.update")
+    } else { _ -> false };
+    let paths = OpenApi.paths(Json.object(), routes).to_string();
+    paths.contains("requestPasswordReset") and paths.contains("verifyEmail") and paths.contains("password").
+
+assert(check());
+println("Named account routes, independent queue, provider error redaction, signed-in address and OpenAPI passed").

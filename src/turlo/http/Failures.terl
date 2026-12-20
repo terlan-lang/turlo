@@ -1,0 +1,219 @@
+/** Map typed domain failures to stable public responses and report server failures safely. */
+module turlo.http.Failures.
+
+import std.collections.List.
+import std.core.{Int, Option, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import turlo.http.Accept.
+import turlo.http.OpenApi.
+import turlo.http.Problems.JsonProblem.
+
+/** Safe diagnostic fields. The request ID is empty outside an HTTP host context. */
+pub type Incident = {operation: String, request_id: String, status: Int, code: String}.
+
+/** A synchronous sink for server failures. Keep it bounded and independent of the failed service. */
+pub trait Reporter[Sink] {
+    /** Receive one redacted event per server failure. */
+    (sink: Sink) report(event: Incident): Unit.
+}.
+
+/** An ordered predicate paired with a fixed public contract. */
+struct Mapping[E] { matches: (E) -> Bool, problem: JsonProblem }.
+
+/** Reusable domain error rules. No raw failure or request body reaches a reporter. */
+pub struct FailurePolicy[E] {
+    #rules: List[Mapping[E]],
+    #hooks: List[(Incident) -> Unit],
+    #ignore: List[(Incident) -> Bool],
+    #changes: List[(Incident, Response) -> Response],
+    #excluded: List[String],
+}.
+
+/** Start with an internal_error fallback and no listeners. */
+pub constructor FailurePolicy[E] {
+    /** Start with no mappings or hooks. */
+    (): FailurePolicy[E] -> FailurePolicy { #rules: List[Mapping[E]](), #hooks: [], #ignore: [], #changes: [], #excluded: [] }
+}.
+
+/** Map matching failures to a fixed 4xx or 5xx problem. The first matching rule wins.
+ * Reserve 406 for content negotiation. Invalid status mappings use the safe fallback.
+ */
+pub (policy: FailurePolicy[E]) on(matches: (E) -> Bool, problem: JsonProblem): FailurePolicy[E] ->
+    let safe = if {
+        problem.status >= 400 and problem.status <= 599 and problem.status != 406 -> problem;
+        _ -> internal()
+    };
+    FailurePolicy { #ignore: policy.#ignore, #changes: policy.#changes, #excluded: policy.#excluded,
+        #rules: policy.#rules.concat([Mapping[E](matches = matches, problem = safe)]), #hooks: policy.#hooks }.
+
+/** Append a reporter without changing the original policy. Client errors are never reported. */
+pub (policy: FailurePolicy[E]) report_to[Sink](sink: Reporter[Sink]): FailurePolicy[E] ->
+    FailurePolicy { #ignore: policy.#ignore, #changes: policy.#changes, #excluded: policy.#excluded,
+        #rules: policy.#rules, #hooks: policy.#hooks.concat([(event: Incident) -> sink.report(event)]) }.
+
+/** Prefer the next policy's mappings. Keep all reporters, response callbacks
+ * and input exclusions in installation order. */
+pub (policy: FailurePolicy[E]) then(next: FailurePolicy[E]): FailurePolicy[E] ->
+    FailurePolicy { #rules: next.#rules.concat(policy.#rules), #hooks: policy.#hooks.concat(next.#hooks),
+        #ignore: policy.#ignore.concat(next.#ignore), #changes: policy.#changes.concat(next.#changes),
+        #excluded: policy.#excluded.concat(next.#excluded) }.
+
+/** Suppress all reporters for a matching public incident without changing the response. */
+pub (policy: FailurePolicy[E]) ignore(matches: (Incident) -> Bool): FailurePolicy[E] ->
+    FailurePolicy { #rules: policy.#rules, #hooks: policy.#hooks, #ignore: policy.#ignore.concat([matches]),
+        #changes: policy.#changes, #excluded: policy.#excluded }.
+
+/** Adjust the negotiated response using only the public incident and response.
+ * Keep the documented status and representation intact. */
+pub (policy: FailurePolicy[E]) adjust(change: (Incident, Response) -> Response): FailurePolicy[E] ->
+    FailurePolicy { #rules: policy.#rules, #hooks: policy.#hooks, #ignore: policy.#ignore,
+        #changes: policy.#changes.concat([change]), #excluded: policy.#excluded }.
+
+/** Exclude a field and its dotted or bracketed descendants from explicit input flash. */
+pub (policy: FailurePolicy[E]) without_input(field: String): FailurePolicy[E] ->
+    FailurePolicy { #rules: policy.#rules, #hooks: policy.#hooks, #ignore: policy.#ignore,
+        #changes: policy.#changes, #excluded: policy.#excluded.concat([field]) }.
+
+/** Restrict a caller-selected list of public form fields before saving old input.
+ * Field names must use the same spelling as the declared exclusions. */
+pub (policy: FailurePolicy[E]) old_input(fields: List[{String, String}]): List[{String, String}] ->
+    [{key, value} | {key, value} <- fields, allowed(policy.#excluded, key)].
+
+/** Respect exclusions on a containing object as well as exact field names. */
+allowed(excluded: List[String], key: String): Bool ->
+    [field | field <- excluded, key == field or key.starts_with(field + ".") or key.starts_with(field + "[")].is_empty().
+
+/** An unrecognized failure always receives the same production-safe envelope. */
+internal(): JsonProblem ->
+    JsonProblem(status = 500, description = "Internal server error", code = "internal_error", headers = []).
+
+/** Stop before running later predicates once one rule matches. */
+resolve[E](rules: List[Mapping[E]], error: E): JsonProblem ->
+    case rules {
+        [] -> internal();
+        [rule | rest] -> let matches = rule.matches;
+            if { matches(error) -> rule.problem; _ -> resolve(rest, error) }
+    }.
+
+/** Invoke each registered listener once in declaration order. */
+notify(hooks: List[(Incident) -> Unit], event: Incident): Unit ->
+    case hooks {
+        [] -> Unit;
+        [hook | rest] -> _ <- hook(event); notify(rest, event)
+    }.
+
+/** Stop once one policy suppresses reporting. */
+ignored(checks: List[(Incident) -> Bool], event: Incident): Bool ->
+    when { [check | rest] <- checks } else { _ -> false };
+    check(event) or ignored(rest, event).
+
+/** Apply response adjustments from the first package through the application. */
+adjust_all(changes: List[(Incident, Response) -> Response], event: Incident, response: Response): Response ->
+    when { [change | rest] <- changes } else { _ -> response };
+    adjust_all(rest, event, change(event, response)).
+
+/** Emit only public metadata, even when the negotiated response is a 406. */
+finish[E](policy: FailurePolicy[E], request: Request, operation: String, status: Int, code: String, response: Response): Response ->
+    let id = case request.context() { Some(context) -> context.request_id; None -> "" };
+    let event = {operation: operation, request_id: id, status: status, code: code};
+    let _reported = if {
+        status >= 500 and not ignored(policy.#ignore, event) -> notify(policy.#hooks, event);
+        _ -> Unit
+    };
+    adjust_all(policy.#changes, event, response).
+
+/** A request that accepts none of the available formats gets an empty 406. */
+pub unacceptable(): Response -> Response.text("", 406).with_header("Vary", "Accept").
+
+/** Negotiate public error formats independently of a binary, text or JSON success. */
+render(request: Request, problem: JsonProblem): Response ->
+    case Accept.preferred(request, ["application/json", "text/plain"]) {
+        Some("application/json") -> problem.respond().with_header("Vary", "Accept");
+        Some(_) -> problem.text_response().with_header("Vary", "Accept");
+        None -> unacceptable()
+    }.
+
+/** Map one action failure, report server errors and negotiate JSON or a plain public code. */
+pub (policy: FailurePolicy[E]) respond(request: Request, operation: String, error: E): Response ->
+    let problem = resolve(policy.#rules, error);
+    finish(policy, request, operation, problem.status, problem.code, render(request, problem)).
+
+/** Preserve client validation details and provide a fixed text alternative for decoding failures.
+ * Replace server-side input failures with a fixed envelope before writing the response.
+ */
+pub (policy: FailurePolicy[E]) rejected(request: Request, operation: String, response: Response): Response ->
+    let status = response.status_code();
+    let code = if { status >= 500 -> "internal_error"; _ -> "invalid_request" };
+    let result = case Accept.preferred(request, ["application/json", "text/plain"]) {
+        Some("application/json") -> if {
+            status >= 500 -> Response().with_status(status).json({error: code}).with_header("Vary", "Accept");
+            _ -> response.with_header("Vary", "Accept")
+        };
+        Some(_) -> Response.text(code, status).with_header("Vary", "Accept");
+        None -> unacceptable()
+    };
+    finish(policy, request, operation, status, code, result).
+
+/** Retrieve a nested object or create a fresh empty map when a section is absent. */
+section(object: Json, key: String): Json ->
+    case object.get(key) { Ok(value) -> value; Err(_) -> Json.object() }.
+
+/** Retain every advertised failure schema when an application and a decoder share a status. */
+merge_schema(content: Json, media: String, schema: Json): Json ->
+    let combined = case section(content, media).get("schema") {
+        Ok(existing) -> Json.encode({anyOf: [existing, schema]});
+        Err(_) -> schema
+    };
+    content.put(media, {schema: combined}).
+
+/** Merge fixed problem headers with the Vary header used for representation selection. */
+vary(entry: Json): Json ->
+    let headers = section(entry, "headers").put("Vary", {schema: OpenApi.string_enum(["Accept"])});
+    entry.put("headers", headers).
+
+/** Describe the domain error code in both formats, retaining earlier input error schemas. */
+add(responses: Json, problem: JsonProblem): Json ->
+    let key = problem.status.to_string();
+    let entry = problem.description_for();
+    let existing = section(responses, key);
+    let content = section(existing, "content");
+    let schema = OpenApi.object_schema(Json.encode({error: OpenApi.string_enum([problem.code])}), ["error"]);
+    let json = merge_schema(content, "application/json", schema);
+    let both = merge_schema(json, "text/plain", OpenApi.string_enum([problem.code]));
+    responses.put(key, vary(entry.put("content", both))).
+
+/** Include every possible rule without invoking predicates or reporters during export. */
+describe_rules[E](rules: List[Mapping[E]], responses: Json): Json ->
+    case rules {
+        [] -> responses;
+        [rule | rest] -> describe_rules(rest, add(responses, rule.problem))
+    }.
+
+/** Give input failures their text alternative and mark every response as varying by Accept. */
+variants(keys: List[String], responses: Json): Json ->
+    case keys {
+        [] -> responses;
+        [key | rest] ->
+            let entry = section(responses, key);
+            let updated = if {
+                key.starts_with("4") or key.starts_with("5") ->
+                    let code = if { key.starts_with("5") -> "internal_error"; _ -> "invalid_request" };
+                    entry.put("content", merge_schema(section(entry, "content"), "text/plain", OpenApi.string_enum([code])));
+                _ -> entry
+            };
+            variants(rest, responses.put(key, vary(updated)))
+    }.
+
+/** Complete an operation's generated success and input responses with the policy's
+ * public error schemas, fallback, negotiation failure and Vary headers.
+ */
+pub (policy: FailurePolicy[E]) document(operation: Json): Json ->
+    let base = OpenApi.copy_operation(operation);
+    let responses = section(base, "responses");
+    let keys = case responses.keys() { Ok(names) -> names; Err(_) -> List[String]() };
+    let entries = variants(keys, responses);
+    let all = describe_rules(policy.#rules, add(entries, internal()));
+    base.put("responses", all.put("406", vary(Json.encode({description: "No acceptable representation"})))).

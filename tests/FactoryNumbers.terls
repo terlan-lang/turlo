@@ -1,0 +1,56 @@
+#!/usr/bin/env -S terlc run
+/** Exact fixture units and half-open floating intervals. */
+import std.core.Result.{Ok, Err}.
+import std.io.Console.println.
+import turlo.orm.Factories.{Fake, Decimal, Decimals, Floats, Numbers, InvalidRange, InvalidSeed, InvalidScale, ScaleOverflow}.
+
+renders(units: Int, scale: Int, expected: String): Bool ->
+    when { Ok(value) <- Decimal(units, scale) } else { _ -> false };
+    value.text() == expected.
+
+let minimum = -9223372036854775807 - 1;
+assert(renders(minimum, 0, "-9223372036854775808"));
+assert(renders(minimum, 18, "-9.223372036854775808"));
+assert(renders(1, 18, "0.000000000000000001"));
+assert(renders(-5, 2, "-0.05"));
+assert(renders(1250, 2, "12.50"));
+assert(renders(0, 2, "0.00"));
+assert(Decimal(1, -1) == Err(InvalidScale));
+assert(Decimal(1, 19) == Err(InvalidScale));
+let prices = Decimals(-2, 5, 2).sample(17);
+assert(case prices.drafts(100) {
+    Ok(values) -> [v | v <- values, v.scale != 2] == []
+        and Numbers(-200, 500).sample(17).drafts(100) == Ok([v.units | v <- values]);
+    _ -> false
+});
+assert(case prices.drafts(4) {
+    Ok([a, b, c, d]) -> prices.drafts(2) == Ok([a, b]) and prices.drafts(2, 3) == Ok([c, d]);
+    _ -> false
+});
+assert(Decimals(3, 3, 2).sample(17).map((fake: Fake, v: Decimal) -> v.text()).drafts() == Ok(["3.00"]));
+assert(Decimals(10, 10, 18).sample(0).drafts() == Err(ScaleOverflow));
+assert(Decimals(-10, 0, 18).sample(0).drafts() == Err(ScaleOverflow));
+assert(Decimals(0, 1, 19).sample(0).drafts() == Err(InvalidScale));
+assert(Decimals(0, 1, -1).sample(0).drafts(0) == Ok([]));
+assert(Decimals(2, 1, 0).sample(0).drafts() == Err(InvalidRange));
+assert(Decimals(0, 1, 1).sample(-1).drafts() == Err(InvalidSeed));
+let scores = Floats(-1.5, 1.5).sample(45);
+assert(case scores.drafts(1000) {
+    Ok(values) -> [v | v <- values, v < -1.5 or v >= 1.5] == []
+        and [v | v <- values, v < 0.0] != [] and [v | v <- values, v > 0.0] != [];
+    _ -> false
+});
+assert(case scores.drafts(3) {
+    Ok([a, b, c]) -> scores.drafts(2, 2) == Ok([b, c]);
+    _ -> false
+});
+assert(Floats(1.0, 1.0000000000000002).sample(1).drafts(3) == Ok([1.0, 1.0, 1.0]));
+assert(Floats(2.5, 2.5).sample(1).drafts() == Ok([2.5]));
+assert(Floats(1.0, 0.0).sample(1).drafts() == Err(InvalidRange));
+assert(Floats(0.0, 1.0).sample(-1).drafts() == Err(InvalidSeed));
+assert(case Floats(-1.7e308, 1.7e308).sample(6).drafts(50) {
+    Ok(values) -> [v | v <- values, v < -1.7e308 or v >= 1.7e308] == [];
+    _ -> false
+});
+assert(prices.combine(Floats(1.0, 0.0).sample(1), (fake: Fake, price: Decimal, weight: Float) -> price).drafts() == Err(InvalidRange));
+println("Exact decimal fixtures, checked scales, floating bounds and numeric provider replay passed").

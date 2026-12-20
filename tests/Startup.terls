@@ -1,0 +1,24 @@
+#!/usr/bin/env -S terlc run
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.io.Console.{eprintln, println}.
+import std.system.Process.
+
+check(profile: String, allowed: Bool): Bool ->
+    let command = Process.command("examples/tasks/_build/bin/tasks")
+        .with_arguments(["--check"])
+        .without_environment(["TERLAN_DATABASE_URL", "TURLO_TASK_TOKEN_SHA256", "TURLO_TASK_PROJECT"])
+        .with_environment([Process.environment_entry("TERLAN_SERVE_TRUSTED_HOST_CAPABILITIES", profile)])
+        .with_timeout_ms(60_000);
+    case command.run() {
+        Err(error) -> let _printed = eprintln(error.message); false;
+        Ok(output) -> if {
+            allowed and output.status == 0 -> true;
+            not allowed and output.status != 0 and output.stderr.contains("error[serve.aot.startup_environment]") -> true;
+            _ -> let _printed = eprintln(output.stderr + output.stdout); false
+        }
+    }.
+
+assert(check("0", false));
+assert(check("1", true));
+println("Server startup profile admission passed without database or bearer credentials").

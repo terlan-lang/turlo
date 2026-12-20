@@ -1,0 +1,171 @@
+/** Validate decoded fields against scoped, generated PostgreSQL selections. */
+module turlo.validation.DatabaseRules.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Int.{to_string}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.data.Json.JsonEncodable.
+import std.db.Postgres.{Pool, Connection}.
+import std.http.{Request, Response}.
+import turlo.http.Requests.Contract.
+import turlo.auth.Members.
+import turlo.orm.Membership.{Probe, Present, Absent}.
+import turlo.orm.QueryEvents.QueryEvents.
+import turlo.orm.Subqueries.{Deferred, ValueSet, FoldedValues}.
+import turlo.orm.Patterns.{TextCase, CaseSensitive, IgnoreCase}.
+import turlo.validation.Validation.{Validation, FieldError}.
+
+/** A check can fail due to rejected input or an unavailable database. */
+pub type CheckError = Validation | Error.
+
+/** A request-local set of checks on one trusted scope and one pool or transaction. */
+pub struct Checks[ScopeKey] {
+    #target: Pool | Connection,
+    #scope: ScopeKey,
+    #binding: Json,
+    #events: QueryEvents,
+    #report: Result[Validation, Error],
+}.
+
+/** Bind the authorized scope once. Creating checks does not query the database. */
+pub bind[ScopeKey](target: Pool | Connection, scope: JsonEncodable[ScopeKey]): Checks[ScopeKey] ->
+    Checks { #target: target, #scope: scope, #binding: Json.encode(scope), #events: QueryEvents(), #report: Ok(Validation()) }.
+
+/** Observe statements on this binding without exposing submitted values to listeners. */
+pub (checks: Checks[ScopeKey]) observing(events: QueryEvents): Checks[ScopeKey] ->
+    Checks { #target: checks.#target, #scope: checks.#scope, #binding: checks.#binding, #events: events, #report: checks.#report }.
+
+/** Keep the original target and scope when adding a result. */
+record[ScopeKey](checks: Checks[ScopeKey], report: Result[Validation, Error]): Checks[ScopeKey] ->
+    Checks { #target: checks.#target, #scope: checks.#scope, #binding: checks.#binding, #events: checks.#events, #report: report }.
+
+/** Supply a scoped selection and its equality semantics for existence and uniqueness validation. */
+pub trait UniqueValues[Source, ScopeKey, Value] {
+    /** Return the deferred selection without opening a connection. */
+    (source: Source) unique_values(): {plan: Deferred, mode: TextCase}.
+}.
+
+/** Compare ordinary selections exactly, preserving their original SQL value type. */
+pub impl UniqueValues[ScopeKey, Value] for ValueSet[ScopeKey, Value] {
+    /** Keep the selection's scope, filters and case distinctions. */
+    (source: ValueSet[ScopeKey, Value]) unique_values(): {plan: Deferred, mode: TextCase} ->
+        {plan: source.deferred_plan(), mode: CaseSensitive}.
+}.
+
+/** Only a string selection can opt into PostgreSQL case folding. */
+pub impl UniqueValues[ScopeKey, String] for FoldedValues[ScopeKey] {
+    /** Keep the generated selection intact and fold only the equality check. */
+    (source: FoldedValues[ScopeKey]) unique_values(): {plan: Deferred, mode: TextCase} ->
+        {plan: source.source.deferred_plan(), mode: IgnoreCase}.
+}.
+
+/** The value must exist in the authorized selection. */
+type RequiredMatch.
+/** The value must be absent from the authorized selection. */
+type ForbiddenMatch.
+/** Choose the SQL existence check independently of the public error code. */
+type Requirement = RequiredMatch | ForbiddenMatch.
+
+/** Preserve the caller's field name, adding the original list index when requested. */
+struct Test { name: String, requirement: Requirement, message: String, indexed: Bool, property: String }.
+
+/** Map each rejected input position to its request field. */
+violation(test: Test, index: Int): FieldError ->
+    let suffix = if { test.property == "" -> ""; _ -> "." + test.property };
+    let name = if { test.indexed -> test.name + "." + index.to_string() + suffix; _ -> test.name };
+    let code = case test.requirement { RequiredMatch -> "exists"; ForbiddenMatch -> "unique" };
+    FieldError(field = name, code = code, message = test.message).
+
+/** Stop checking after a storage or provider failure. Preserve input order across rules. */
+apply[ScopeKey](checks: Checks[ScopeKey], probe: Probe, values: Json, test: Test): Checks[ScopeKey] ->
+    when { Ok(prior) <- checks.#report } else { _ -> checks };
+    let side = case test.requirement { RequiredMatch -> Absent; ForbiddenMatch -> Present };
+    when {
+        Ok(indexes) <- probe.indexes(checks.#target, checks.#events, checks.#binding, values, side)
+    } else { Err(error) -> record(checks, Err(error)) };
+    let issues = [violation(test, index) | index <- indexes];
+    record(checks, Ok(Validation(errors = prior.errors.concat(issues)))).
+
+/** Require one matching stored value in the bound scope. */
+pub (checks: Checks[ScopeKey]) exists[T, Source](name: String, value: JsonEncodable[T], source: UniqueValues[Source, ScopeKey, T],
+    message: String = ""): Checks[ScopeKey] ->
+    apply(checks, Probe(source.unique_values()), Json.array().push(value),
+        Test(name = name, requirement = RequiredMatch, message = message, indexed = false, property = "")).
+
+/** Reject an already stored value. For text, pass values().ignore_case()
+ * to compare both sides with PostgreSQL lower. Keep a matching database
+ * constraint or unique index to enforce uniqueness during concurrent writes. */
+pub (checks: Checks[ScopeKey]) unique[T, Source](name: String, value: JsonEncodable[T], source: UniqueValues[Source, ScopeKey, T],
+    message: String = ""): Checks[ScopeKey] ->
+    apply(checks, Probe(source.unique_values()), Json.array().push(value),
+        Test(name = name, requirement = ForbiddenMatch, message = message, indexed = false, property = "")).
+
+/** Check a whole list in one statement. Supply property for a field projected from each object. */
+pub (checks: Checks[ScopeKey]) exists_each[Batch, T, Source](name: String, values: Candidates[Batch, T], source: UniqueValues[Source, ScopeKey, T],
+    property: String = "", message: String = ""): Checks[ScopeKey] ->
+    apply(checks, Probe(source.unique_values()), values.candidate_values(),
+        Test(name = name, requirement = RequiredMatch, message = message, indexed = true, property = property)).
+
+/** Check each value against storage in one query. Text selections accept
+ * ignore_case(). Repeated inputs retain their individual indexes. */
+pub (checks: Checks[ScopeKey]) unique_each[Batch, T, Source](name: String, values: Candidates[Batch, T], source: UniqueValues[Source, ScopeKey, T],
+    property: String = "", message: String = ""): Checks[ScopeKey] ->
+    apply(checks, Probe(source.unique_values()), values.candidate_values(),
+        Test(name = name, requirement = ForbiddenMatch, message = message, indexed = true, property = property)).
+
+/** Return the validated input or the ordered report. Storage errors take precedence. */
+pub (checks: Checks[ScopeKey]) finish[T](value: T): Result[T, CheckError] ->
+    case checks.#report {
+        Err(error) -> Err(error);
+        Ok(report) -> if { report.errors.is_empty() -> Ok(value); _ -> Err(report) }
+    }.
+
+/** Render field violations as 422 and keep driver details out of the 503 response. */
+pub error_response(reason: CheckError): Response ->
+    case reason {
+        Validation {errors: errors} -> Response().with_status(422).json(Validation(errors = errors).error_body());
+        _ -> Members.storage_failure()
+    }.
+
+/** A typed set of input slots. Keep each value in its original position, including duplicates. */
+pub trait Candidates[Batch, Value] {
+    /** Return a JSON array of values compatible with the selected database column. */
+    (batch: Batch) candidate_values(): Json.
+}.
+
+/** Validate text lists against matching columns. */
+pub impl Candidates[String] for List[String] {
+    /** Preserve the text values and their indexes. */
+    (batch: List[String]) candidate_values(): Json -> Json.encode(batch).
+}.
+
+/** Validate integer lists against matching columns. */
+pub impl Candidates[Int] for List[Int] {
+    /** Preserve the integer values and their indexes. */
+    (batch: List[Int]) candidate_values(): Json -> Json.encode(batch).
+}.
+
+/** Validate boolean lists against matching columns. */
+pub impl Candidates[Bool] for List[Bool] {
+    /** Preserve the boolean values and their indexes. */
+    (batch: List[Bool]) candidate_values(): Json -> Json.encode(batch).
+}.
+
+/** Validate JSON document lists against matching columns. */
+pub impl Candidates[Json] for List[Json] {
+    /** Preserve the JSON document values and their indexes. */
+    (batch: List[Json]) candidate_values(): Json -> Json.encode(batch).
+}.
+
+/** Decode all request sources before applying scoped checks. A decoding failure skips
+ * the callback and its queries. Keep the trusted scope independent of submitted fields.
+ */
+pub (checks: Checks[ScopeKey]) read[T](request: Request, contract: Contract[T],
+    validate: (Checks[ScopeKey], T) -> Checks[ScopeKey]): Result[T, Response] ->
+    when { Ok(value) <- contract.read(request) } else { Err(response) -> Err(response) };
+    case validate(checks, value).finish(value) {
+        Ok(input) -> Ok(input);
+        Err(reason) -> Err(error_response(reason))
+    }.

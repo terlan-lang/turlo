@@ -1,0 +1,86 @@
+/** Immutable query descriptions. The application chooses the scope, predicates and ordering. */
+module turlo.orm.Queries.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import turlo.orm.Pagination.Page.
+
+/** A typed selection with an application-owned scope, an ordered predicate list and an
+ * ordering value. Building a query performs no storage access.
+ */
+pub struct Query[Scope, Predicate, Order] {
+    scope: Scope,
+    predicates: List[Predicate],
+    order: Order,
+}.
+
+/** Providers apply every predicate within the scope before counting or paging. */
+pub trait QueryProvider[Provider, Scope, Predicate, Order, Output] {
+    /** Execute the scoped selection with the supplied offset and limit. Use a stable order and
+     * return the provider's page representation or a storage error.
+     */
+    (provider: Provider) fetch_page(selection: Query[Scope, Predicate, Order], page: Page): Result[Output, Error].
+}.
+
+/** Append a predicate without changing the existing query, scope or order. */
+pub (selection: Query[Scope, Predicate, Order]) filter(predicate: Predicate): Query[Scope, Predicate, Order] ->
+    Query(scope = selection.scope, predicates = selection.predicates.concat([predicate]), order = selection.order).
+
+/** Replace the ordering while preserving the original scope and predicates. */
+pub (selection: Query[Scope, Predicate, Order]) order_by(order: Order): Query[Scope, Predicate, Order] ->
+    Query(scope = selection.scope, predicates = selection.predicates, order = order).
+
+/** Execute this selection through the supplied provider and propagate its output or error
+ * unchanged.
+ */
+pub (selection: Query[Scope, Predicate, Order]) fetch[Provider, Output](
+    page: Page, provider: QueryProvider[Provider, Scope, Predicate, Order, Output],
+): Result[Output, Error] ->
+    provider.fetch_page(selection, page).
+
+/** One typed predicate or a framework-supplied parenthesis or boolean operator.
+ * A predicate has an empty symbol. Symbols have no operand.
+ */
+pub struct GroupPart[T] { symbol: String, operand: Option[T] }.
+
+/** A nonempty boolean expression. Only typed operands and fixed operators
+ * enter the expression. The query provider binds values when executing it.
+ */
+pub struct Group[T] { #parts: List[GroupPart[T]] }.
+
+/** Start a group with one typed predicate. */
+pub constructor Group[T] {
+    /** Start with a single predicate. */
+    (predicate: T): Group[T] ->
+        let parts = [GroupPart[T](symbol = "", operand = Some(predicate))];
+        Group { #parts: parts }
+}.
+
+/** Keep structural symbols distinct from user values. */
+symbol[T](text: String): GroupPart[T] -> GroupPart[T](symbol = text, operand = None).
+
+/** Preserve both subexpressions, including their original binding order. */
+combine[T](left: Group[T], operator: String, right: Group[T]): Group[T] ->
+    let start = symbol[T]("(");
+    let join = symbol[T](operator);
+    let end = symbol[T](")");
+    let parts = [start | left.#parts].concat([join | right.#parts]).concat([end]);
+    Group { #parts: parts }.
+
+/** Require both groups, evaluating any nested alternatives within their own parentheses. */
+pub (left: Group[T]) and_where(right: Group[T]): Group[T] ->
+    combine[T](left, " AND ", right).
+
+/** Accept either group. The surrounding query still enforces its own scope. */
+pub (left: Group[T]) or_where(right: Group[T]): Group[T] ->
+    combine[T](left, " OR ", right).
+
+/** Negate the whole group without changing the order of its operands.
+ * SQL NOT preserves unknown results. */
+pub (expression: Group[T]) negate(): Group[T] ->
+    let parts = [symbol[T]("NOT (") | expression.#parts].concat([symbol[T](")")]);
+    Group { #parts: parts }.
+
+/** Return the expression in rendering order for a provider to bind each operand. */
+pub (expression: Group[T]) parts(): List[GroupPart[T]] -> expression.#parts.

@@ -1,0 +1,540 @@
+/** Scoped joins and correlated counts between generated model columns. */
+module turlo.orm.Joins.
+
+import std.collections.List.
+import std.core.String.
+import turlo.orm.Queries.{Group, GroupPart}.
+import turlo.orm.Aggregates.{Summary, GroupCount}.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Row.
+import std.data.Json.
+import turlo.orm.Rankings.{Ranking, RankString, RankInt}.
+import turlo.orm.Pagination.{InvalidPageResult, Page, PageResult}.
+import turlo.orm.PostgresRelationships.joined_page.
+import turlo.orm.Projections.Projection.
+import turlo.orm.Subqueries.{Deferred, Statement}.
+
+/** Require equal values. SQL NULL never matches. */
+pub type Equal.
+/** Require different non-null values. */
+pub type NotEqual.
+/** Require the outer value to be smaller than the target value. */
+pub type LessThan.
+/** Require the outer value to be smaller than or equal to the target value. */
+pub type AtMost.
+/** Require the outer value to be larger than the target value. */
+pub type GreaterThan.
+/** Require the outer value to be larger than or equal to the target value. */
+pub type AtLeast.
+/** Closed set of SQL comparisons, always evaluated from left to right. */
+pub type JoinComparison = Equal | NotEqual | LessThan | AtMost | GreaterThan | AtLeast.
+
+/** Keep matching pairs. */
+pub type InnerJoin.
+/** Preserve every left record. */
+pub type LeftJoin.
+/** Preserve every right record. */
+pub type RightJoin.
+/** Pair every filtered record on one side with every record on the other. */
+pub type CrossJoin.
+/** SQL join forms emitted by generated model queries. */
+pub type JoinMode = InnerJoin | LeftJoin | RightJoin | CrossJoin.
+
+/** Render only operators from the closed comparison type. */
+pub operator(comparison: JoinComparison): String ->
+    case comparison {
+        Equal -> " = ";
+        NotEqual -> " <> ";
+        LessThan -> " < ";
+        AtMost -> " <= ";
+        GreaterThan -> " > ";
+        AtLeast -> " >= "
+    }.
+
+/** A lazy correlation between parent fields and a scoped selection of child values. */
+pub struct Matches[Filter] { #test: String, #source: Deferred, #filter: (Deferred) -> Filter }.
+
+/** Bind a generated parent filter constructor after the model has checked the key types. */
+pub constructor Matches[Filter] {
+    /** Use a mapped SQL expression and a single-column source that reserves the parent's scope. */
+    (field: String, source: Deferred, build: (Deferred) -> Filter, comparison: JoinComparison = Equal): Matches[Filter] ->
+        Matches { #test: "(__match_key) WHERE " + field + operator(comparison) + "__matches.__match_key", #source: source, #filter: build }
+}.
+
+/** Generated inner column and its scoped renderer. The mapper owns the SQL names. */
+pub type MatchColumn[F] = {name: String, render: (String, List[F]) -> Deferred}.
+
+/** Require the same scope and value types on both sides of a comparison. */
+pub trait MatchField[Column, Scope, Value, Filter] {
+    /** Supply the mapped column and the filters allowed on its table. */
+    (column: Column) match_field(): MatchColumn[Filter].
+}.
+
+/** A comparison on one pair of mapped columns. */
+type MatchTerm = {outer: String, inner: String, comparison: JoinComparison}.
+
+/** Comparisons that must hold on the same pair of rows. Both filter types
+ * stay fixed when adding more fields, even if the value types differ. */
+pub struct Correlation[L, R] {
+    #terms: List[MatchTerm], #render: (String, List[R]) -> Deferred, #filter: (Deferred) -> L,
+}.
+
+/** Generated adapter for an outer field and a checked inner column. */
+pub constructor Correlation[L, R] {
+    /** Retain the two mapper renderers until the comparison is used. */
+    (name: String, column: MatchColumn[R], comparison: JoinComparison, build: (Deferred) -> L): Correlation[L, R] ->
+        Correlation { #terms: [{outer: name, inner: column.name, comparison: comparison}], #render: column.render, #filter: build }
+}.
+
+/** Require another comparison on this same inner row. */
+pub (left: Correlation[L, R]) and_on(right: Correlation[L, R]): Correlation[L, R] ->
+    Correlation { #terms: left.#terms.concat(right.#terms), #render: left.#render, #filter: left.#filter }.
+
+/** Assign unique aliases even when the same inner field appears twice. */
+match_tests(terms: List[MatchTerm], index: Int, aliases: Bool): List[String] ->
+    case terms {
+        [] -> [];
+        [term | rest] ->
+            let name = "__key" + index.to_string();
+            let value = if { aliases -> name; _ -> term.outer + operator(term.comparison) + "__matches." + name };
+            [value | match_tests(rest, index + 1, aliases)]
+    }.
+
+/** Restrict the inner rows before checking existence or counting matches. */
+pub (pair: Correlation[L, R]) matching(filters: List[R] = []): Matches[L] ->
+    let render = pair.#render;
+    let columns = String.join([term.inner | term <- pair.#terms], ", ");
+    let aliases = String.join(match_tests(pair.#terms, 0, true), ", ");
+    let test = "(" + aliases + ") WHERE " + String.join(match_tests(pair.#terms, 0, false), " AND ");
+    Matches { #test: test, #source: render(columns, filters), #filter: pair.#filter }.
+
+/** Render in the parent's parameter order. The derived table exposes only
+ * its match key so a child column cannot shadow the outer expression.
+ */
+match_plan[F](matches: Matches[F], comparison: JoinComparison, count: Int, params: List[Json]): Statement ->
+    let inner = matches.#source.statement(params);
+    let source = " FROM (" + inner.sql + ") AS __matches" + matches.#test;
+    if {
+        (comparison == GreaterThan and count == 0) or (comparison == AtLeast and count == 1) or (comparison == NotEqual and count == 0) ->
+            {sql: "EXISTS (SELECT 1" + source + ")", params: inner.params};
+        (comparison == Equal and count == 0) or (comparison == LessThan and count == 1) or (comparison == AtMost and count == 0) ->
+            {sql: "NOT EXISTS (SELECT 1" + source + ")", params: inner.params};
+        _ -> let slot = "$" + (inner.params.length() + 1).to_string();
+            {sql: "(SELECT count(*)" + source + ")" + operator(comparison) + slot, params: inner.params.concat([Json.int(count)])}
+    }.
+
+/** Delay correlated rendering until outer and preceding filters have reserved their slots. */
+threshold[F](matches: Matches[F], comparison: JoinComparison, count: Int): F ->
+    let build = matches.#filter;
+    build(Deferred((params: List[Json]) -> match_plan(matches, comparison, count, params))).
+
+/** Require at least one matching child. SQL NULL keys never match. */
+pub (matches: Matches[F]) any(): F -> threshold(matches, GreaterThan, 0).
+
+/** Keep parents with no matching child, including parents with an absent key. */
+pub (matches: Matches[F]) none(): F -> threshold(matches, Equal, 0).
+
+/** Require exactly this many matching rows, including repeated keys. */
+pub (matches: Matches[F]) equal_to(count: Int): F -> threshold(matches, Equal, count).
+
+/** Exclude parents with exactly this many matching rows. */
+pub (matches: Matches[F]) not_equal_to(count: Int): F -> threshold(matches, NotEqual, count).
+
+/** Require fewer matching rows than the supplied count. */
+pub (matches: Matches[F]) less_than(count: Int): F -> threshold(matches, LessThan, count).
+
+/** Require no more matching rows than the supplied count. */
+pub (matches: Matches[F]) at_most(count: Int): F -> threshold(matches, AtMost, count).
+
+/** Require more matching rows than the supplied count. */
+pub (matches: Matches[F]) greater_than(count: Int): F -> threshold(matches, GreaterThan, count).
+
+/** Require at least the supplied number of matching rows. */
+pub (matches: Matches[F]) at_least(count: Int): F -> threshold(matches, AtLeast, count).
+
+/** Only mapped columns of the root model with a comparable group result qualify. */
+pub trait GroupField[Column, Model, Output] {
+    /** Supply the mapped expression and whether the target requires numeric conversion. */
+    (column: Column) group_field(target: Output): {name: String, numeric: Bool}.
+}.
+
+/** The grouped target exposes a row count. */
+pub type RowTotal.
+/** The grouped target exposes an aggregate value. */
+pub type GroupValue.
+/** A numeric group measure, including an average encoded as decimal text. */
+pub type GroupNumber.
+/** Identify a physical aggregate output independently of the decoded record shape. */
+pub type GroupOutput = RowTotal | GroupValue | GroupNumber.
+/** An ordinary projection cannot stand in for a database aggregate. */
+pub type MissingGroupOutput.
+
+/** One typed side of a join. The outer mapper provides the database handle
+ * and scope. Key is the underlying non-null type of the comparison column.
+ */
+pub struct Target[Scope, Key, Record] {
+    #source: Deferred,
+    #output: Option[GroupOutput],
+    #read: (Row, String) -> Result[Option[Record], Error],
+    #types: List[{Scope, Key}],
+    #operator: String,
+}.
+
+/** Trusted mapper adapter. Supply a scoped snapshot with __join_value and
+ * unique __tie columns and a decoder for the resulting nullable snapshot.
+ */
+pub target[Scope, Key, Record](source: Deferred, read: (Row, String) -> Result[Option[Record], Error],
+    output: Option[GroupOutput] = None): Target[Scope, Key, Record] ->
+    Target { #source: source, #output: output, #read: read, #types: List[{Scope, Key}](), #operator: operator(Equal) }.
+
+/** Compare the outer field to this target using the selected operator.
+ * Equality is the default. Cross joins have no comparison.
+ */
+pub (right: Target[Scope, Key, Record]) using(comparison: JoinComparison): Target[Scope, Key, Record] ->
+    Target { #source: right.#source, #output: right.#output, #read: right.#read, #types: right.#types, #operator: operator(comparison) }.
+
+/** Match the outer text against the target column as a PostgreSQL LIKE
+ * pattern. Percent matches any sequence and underscore matches one character.
+ */
+pub (right: Target[Scope, String, Record]) like(): Target[Scope, String, Record] ->
+    Target { #source: right.#source, #output: right.#output, #read: right.#read, #types: right.#types, #operator: " LIKE " }.
+
+/** Compare the outer text to a target pattern using NOT LIKE. A SQL NULL
+ * on either side never matches.
+ */
+pub (right: Target[Scope, String, Record]) not_like(): Target[Scope, String, Record] ->
+    Target { #source: right.#source, #output: right.#output, #read: right.#read, #types: right.#types, #operator: " NOT LIKE " }.
+
+/** Compose two independently filtered sources. Bindings
+ * follow the outer scope and filters. NULL keys never match each other.
+ */
+pub (right: Target[Scope, Key, Record]) combine(left: Statement, form: JoinMode): Statement ->
+    combine_with(right, left, form, "").
+
+/** Compare the outer measure within ON so unmatched outer rows survive.
+ * PostgreSQL returns numeric averages as text for decoding. Restore numeric
+ * comparison here without rounding either side through a floating-point value.
+ */
+pub (right: Target[Scope, Key, Record]) compare_group(left: Statement, form: JoinMode,
+    comparison: JoinComparison, numeric: Bool): Result[Statement, Error] ->
+    when { Some(output) <- right.#output }
+    else { _ -> Err(Error(MissingGroupOutput, "Expected a grouped join target")) };
+    let column = case output { RowTotal -> "r.__total"; _ -> "r.__value" };
+    let value = if { numeric -> column + "::numeric"; _ -> column };
+    Ok(combine_with(right, left, form, " AND p.__measure" + operator(comparison) + value)).
+
+/** One typed comparison or a predicate evaluated on the original root row. */
+struct RootOperand { source: Deferred, compare: Option[JoinComparison] }.
+
+/** A threshold on the count emitted alongside every grouped measure. */
+struct CountBound { comparison: JoinComparison, count: Int }.
+
+/** A grouped match can combine root expressions and target cardinality. */
+type GroupTerm = RootOperand | CountBound.
+
+/** A compound condition on a grouped result. The group key remains mandatory. */
+pub struct GroupOn[L, V] {
+    #terms: Group[GroupTerm], #predicate: (L) -> Deferred, #values: List[V],
+}.
+
+/** Generated adapter for a mapped root column. No SQL runs during composition. */
+pub group_on[L, V](name: String, comparison: JoinComparison, predicate: (L) -> Deferred): GroupOn[L, V] ->
+    let term = RootOperand(source = Deferred((params: List[Json]) -> {sql: name, params: params}), compare = Some(comparison));
+    GroupOn { #terms: Group[GroupTerm](term), #predicate: predicate, #values: List[V]() }.
+
+/** Retain both operands' parentheses and the root model's predicate renderer. */
+combine_group[L, V](on: GroupOn[L, V], terms: Group[GroupTerm], either: Bool): GroupOn[L, V] ->
+    let grouped = if { either -> on.#terms.or_where(terms); _ -> on.#terms.and_where(terms) };
+    GroupOn { #terms: grouped, #predicate: on.#predicate, #values: on.#values }.
+
+/** Require another comparison with the same grouped result. */
+pub (on: GroupOn[L, V]) and_on(other: GroupOn[L, V]): GroupOn[L, V] ->
+    combine_group(on, other.#terms, false).
+
+/** Accept either comparison within the matched key. */
+pub (on: GroupOn[L, V]) or_on(other: GroupOn[L, V]): GroupOn[L, V] ->
+    combine_group(on, other.#terms, true).
+
+/** Bind a complete root predicate as one operand inside the join. */
+group_filter[L, V](on: GroupOn[L, V], filter: L): Group[GroupTerm] ->
+    let build = on.#predicate;
+    Group[GroupTerm](RootOperand(source = build(filter), compare = None)).
+
+/** Require a root predicate without removing unmatched rows from a left join. */
+pub (on: GroupOn[L, V]) and_left(filter: L): GroupOn[L, V] ->
+    combine_group(on, group_filter(on, filter), false).
+
+/** Permit a root predicate as an alternative within the same group key. */
+pub (on: GroupOn[L, V]) or_left(filter: L): GroupOn[L, V] ->
+    combine_group(on, group_filter(on, filter), true).
+
+/** Require a bound row count in ON. A right join still returns groups that fail it. */
+pub (on: GroupOn[L, V]) and_count(comparison: JoinComparison, count: Int): GroupOn[L, V] ->
+    combine_group(on, Group[GroupTerm](CountBound(comparison = comparison, count = count)), false).
+
+/** Allow a group count to satisfy the nested condition within the same key. */
+pub (on: GroupOn[L, V]) or_count(comparison: JoinComparison, count: Int): GroupOn[L, V] ->
+    combine_group(on, Group[GroupTerm](CountBound(comparison = comparison, count = count)), true).
+
+/** A type-checked set of terms ready for SQL generation. */
+pub struct GroupTest { #terms: Group[GroupTerm] }.
+
+/** Require the root model's filters and a compatible aggregate output. */
+pub trait GroupCondition[Provider, L, Output] {
+    /** Check the target type and pass the nested terms to the renderer. */
+    (on: Provider) group_test(target: Output): GroupTest.
+}.
+
+/** Compare a mapped Int field with the row count. */
+pub impl GroupCondition[L, Target[S, K, GroupCount[Option[K]]]] for GroupOn[L, Int] {
+    /** Preserve all grouped terms for this target. */
+    (on: GroupOn[L, Int]) group_test(target: Target[S, K, GroupCount[Option[K]]]): GroupTest ->
+        GroupTest { #terms: on.#terms }.
+}.
+
+/** Compare a mapped Int field with the integer aggregate. */
+pub impl GroupCondition[L, Target[S, K, Summary[Option[K], Option[Int]]]] for GroupOn[L, Int] {
+    /** Preserve all grouped terms for this target. */
+    (on: GroupOn[L, Int]) group_test(target: Target[S, K, Summary[Option[K], Option[Int]]]): GroupTest ->
+        GroupTest { #terms: on.#terms }.
+}.
+
+/** Compare a mapped Int field with the numeric average. */
+pub impl GroupCondition[L, Target[S, K, Summary[Option[K], Option[Float]]]] for GroupOn[L, Int] {
+    /** Preserve all grouped terms for this target. */
+    (on: GroupOn[L, Int]) group_test(target: Target[S, K, Summary[Option[K], Option[Float]]]): GroupTest ->
+        GroupTest { #terms: on.#terms }.
+}.
+
+/** Compare a mapped String field with the text aggregate. */
+pub impl GroupCondition[L, Target[S, K, Summary[Option[K], Option[String]]]] for GroupOn[L, String] {
+    /** Preserve all grouped terms for this target. */
+    (on: GroupOn[L, String]) group_test(target: Target[S, K, Summary[Option[K], Option[String]]]): GroupTest ->
+        GroupTest { #terms: on.#terms }.
+}.
+
+/** Collect hidden root expressions and their ordered placeholder bindings. */
+type GroupPlan = {columns: String, condition: String, params: List[Json]}.
+
+/** Preserve nesting while referencing each computed root expression exactly once. */
+render_group(parts: List[GroupPart[GroupTerm]], value: String, index: Int, plan: GroupPlan): GroupPlan ->
+    case parts {
+        [] -> plan;
+        [part | rest] -> case part.operand {
+            None -> render_group(rest, value, index, {columns: plan.columns, condition: plan.condition + part.symbol, params: plan.params});
+            Some(CountBound {comparison: comparison, count: count}) ->
+                let params = plan.params.concat([Json.int(count)]);
+                let test = "r.__total" + operator(comparison) + "$" + params.length().to_string();
+                render_group(rest, value, index, {columns: plan.columns, condition: plan.condition + test, params: params});
+            Some(RootOperand {source: operand, compare: comparison}) ->
+                let source = operand.statement(plan.params);
+                let alias = "__measure" + index.to_string();
+                let suffix = case comparison { Some(op) -> operator(op) + value; None -> "" };
+                render_group(rest, value, index + 1, {columns: plan.columns + ", (" + source.sql + ") AS " + alias,
+                    condition: plan.condition + "p." + alias + suffix, params: source.params})
+        }
+    }.
+
+/** Evaluate a compound match inside ON after the mandatory key comparison.
+ * Reject a synthetic aggregate before any SQL. Numeric means retain decimal precision. */
+pub (right: Target[S, K, T]) combine_grouped(columns: String, root: Statement, test: GroupTest,
+    form: InnerJoin | LeftJoin | RightJoin): Result[Statement, Error] ->
+    when { Some(output) <- right.#output }
+    else { _ -> Err(Error(MissingGroupOutput, "Expected a grouped join target")) };
+    let value = case output { RowTotal -> "r.__total"; GroupNumber -> "r.__value::numeric"; GroupValue -> "r.__value" };
+    let plan = render_group(test.#terms.parts(), value, 1, {columns: "", condition: "", params: root.params});
+    let left = {sql: "SELECT " + columns + plan.columns + root.sql, params: plan.params};
+    Ok(combine_with(right, left, form, " AND (" + plan.condition + ")")).
+
+/** A scalar result requires at most one matching group per outer row. */
+pub type NonScalarGroup.
+
+/** Render the grouped scalar for a generated outer field. Equality guarantees
+ * at most one match. A missing group yields SQL NULL and preserves the outer row.
+ */
+pub (right: Target[Scope, Key, Record]) scalar_rank(field: String, params: List[Json], descending: Bool): Result[Ranking, Error] ->
+    when { Some(output) <- right.#output }
+    else { _ -> Err(Error(MissingGroupOutput, "Expected a grouped scalar target")) };
+    when { true <- right.#operator == operator(Equal) }
+    else { _ -> Err(Error(NonScalarGroup, "A scalar rank requires matching group keys by equality")) };
+    let inner = right.#source.statement(params);
+    let value = case output { RowTotal -> "__group.__total"; GroupNumber -> "__group.__value::numeric"; GroupValue -> "__group.__value" };
+    let sql = "(SELECT " + value + " FROM (" + inner.sql + ") __group WHERE __group.__join_value = " + field + ")";
+    let kind = if { output == GroupValue -> RankString; _ -> RankInt };
+    Ok(Ranking(plan = {sql: sql, params: inner.params}, descending = descending, kind = kind)).
+
+/** Apply optional aggregate constraints alongside the scoped key comparison. */
+combine_with[Scope, Key, Record](right: Target[Scope, Key, Record], left: Statement, form: JoinMode, extra: String): Statement ->
+    let inner = right.#source.statement(left.params);
+    let mode = case form {
+        InnerJoin -> " INNER JOIN ";
+        LeftJoin -> " LEFT JOIN ";
+        RightJoin -> " RIGHT JOIN ";
+        CrossJoin -> " CROSS JOIN "
+    };
+    let condition = case form {
+        CrossJoin -> "";
+        _ -> " ON p.__join_value" + right.#operator + "r.__join_value" + extra
+    };
+    let sql = "SELECT p.*, p.__left_key IS NOT NULL AS __left_present, r.__tie, r.__tie IS NOT NULL AS __matched, to_jsonb(r) AS __related FROM ("
+        + left.sql + ") p" + mode + "(" + inner.sql + ") r" + condition;
+    {sql: sql, params: inner.params}.
+
+/** A matched pair or an unmatched left record on a left join. */
+pub type Pair[Left, Right] = {record: Left, related: Option[Right]}.
+
+/** Right joins always include the target. Unmatched outer records are None. */
+pub type RightPair[Left, Right] = {record: Option[Left], related: Right}.
+
+/** A nullable join field cannot distinguish an absent record from a present
+ * row with a null value. Read the explicit presence marker instead.
+ */
+right_pair[Left, Right](row: Row, decode: (Row) -> Result[Left, Error], decode_target: (Row, String) -> Result[Option[Right], Error]): Result[RightPair[Left, Right], Error] ->
+    when {
+        Ok(Some(related)) <- decode_target(row, "");
+        Ok(present) <- row.bool("__left_present")
+    } else {
+        Err(reason) -> Err(reason);
+        _ -> Err(Error(InvalidPageResult, "Missing target in right join"))
+    };
+    when { true <- present } else { _ -> Ok({record: None, related: related}) };
+    when { Ok(record) <- decode(row) } else { Err(reason) -> Err(reason) };
+    Ok({record: Some(record), related: related}).
+
+/** Restore right join order, including rows without a left match. */
+pub right_page[Scope, Key, Left, Right](page: Page, rows: List[Row], decode: (Row) -> Result[Left, Error], right: Target[Scope, Key, Right]): Result[PageResult[RightPair[Left, Right]], Error] ->
+    decode_right[Left, Right](page, rows, decode, right.#read).
+
+/** Decode a right-preserving page with the supplied root and target readers. */
+pub decode_right[Left, Right](page: Page, rows: List[Row], decode: (Row) -> Result[Left, Error],
+    read: (Row, String) -> Result[Option[Right], Error]): Result[PageResult[RightPair[Left, Right]], Error] ->
+    joined_page[RightPair[Left, Right]](page, rows, (row: Row) -> right_pair[Left, Right](row, decode, read)).
+
+/** Preserve the first decoding error from either side. */
+pair[Left, Right](row: Row, decode: (Row) -> Result[Left, Error], decode_target: (Row, String) -> Result[Option[Right], Error]): Result[Pair[Left, Right], Error] ->
+    when {
+        Ok(record) <- decode(row);
+        Ok(related) <- decode_target(row, "")
+    } else { Err(reason) -> Err(reason) };
+    Ok({record: record, related: related}).
+
+/** Restore the requested order and retain the total number of matching pairs. */
+pub page_result[Scope, Key, Left, Right](page: Page, rows: List[Row], decode: (Row) -> Result[Left, Error], right: Target[Scope, Key, Right]): Result[PageResult[Pair[Left, Right]], Error] ->
+    decode_left[Left, Right](page, rows, decode, right.#read).
+
+/** Decode a left-preserving page with the supplied root and target readers. */
+pub decode_left[Left, Right](page: Page, rows: List[Row], decode: (Row) -> Result[Left, Error],
+    read: (Row, String) -> Result[Option[Right], Error]): Result[PageResult[Pair[Left, Right]], Error] ->
+    joined_page[Pair[Left, Right]](page, rows, (row: Row) -> pair[Left, Right](row, decode, read)).
+
+/** Restore the outer order while decoding a projected value and its non-null count. */
+counts[Field, T](rows: List[Row], projection: Projection[Field, T], items: List[{T, Int}]): Result[List[{T, Int}], Error] ->
+    case rows {
+        [] -> Ok(items);
+        [row | rest] -> when {
+            Ok(item) <- projection.read(row);
+            Ok(count) <- row.int("__matches")
+        } else { Err(reason) -> Err(reason) };
+            counts[Field, T](rest, projection, [{item, count} | items])
+    }.
+
+/** Decode a correlated count projection. Each matching outer row contributes one pair. */
+pub read_counts[Field, T](rows: List[Row], projection: Projection[Field, T]): Result[List[{T, Int}], Error] ->
+    counts[Field, T](rows, projection, []).
+
+/** A comparison against the root model or a scoped Cartesian product. */
+type Step = {name: String, source: Deferred, mode: String, comparison: String}.
+
+/** A list of target sources and their typed decoder. Generated mappers retain
+ * the identity of the root model when combining these selections.
+ */
+pub struct Links[T] {
+    #steps: List[Step],
+    #read: (Row, Int) -> Result[T, Error],
+}.
+
+/** Store a typed decoder together with its ordered target sources. */
+links[T](steps: List[Step], read: (Row, Int) -> Result[T, Error]): Links[T] ->
+    Links { #steps: steps, #read: read }.
+
+/** Decode one target at its assigned position, including an absent left match. */
+read_target[Scope, Key, R](target: Target[Scope, Key, R], row: Row, position: Int): Result[Option[R], Error] ->
+    let decode_target = target.#read;
+    decode_target(row, position.to_string()).
+
+/** Pick the join form after the generated mapper has checked both field types. */
+join_step(name: String, optional: Bool, source: Deferred, comparison: String): Step ->
+    let mode = if { name == "" -> " CROSS JOIN "; optional -> " LEFT JOIN "; _ -> " INNER JOIN " };
+    {name: name, source: source, mode: mode, comparison: comparison}.
+
+/** Trusted mapper adapter. The left expression must come from a mapped field.
+ * An empty expression denotes a cross join. No user text belongs in name.
+ */
+pub (target: Target[Scope, Key, R]) link(name: String, optional: Bool): Links[Option[R]] ->
+    let step = join_step(name, optional, target.#source, target.#operator);
+    links[Option[R]]([step], (row: Row, position: Int) -> read_target[Scope, Key, R](target, row, position)).
+
+/** Decode the right group after every slot occupied by the left group. */
+read_both[A, B](left: Links[A], right: Links[B], row: Row, position: Int): Result[{A, B}, Error] ->
+    let first = left.#read;
+    let second = right.#read;
+    when {
+        Ok(a) <- first(row, position);
+        Ok(b) <- second(row, position + left.#steps.length())
+    } else { Err(reason) -> Err(reason) };
+    Ok({a, b}).
+
+/** Combine two groups without removing repeated targets or changing their order. */
+pub (left: Links[A]) append_links[B](right: Links[B]): Links[{A, B}] ->
+    links[{A, B}](left.#steps.concat(right.#steps), (row: Row, position: Int) -> read_both[A, B](left, right, row, position)).
+
+/** Parameterized sources and both directions of their key ordering. */
+pub type JoinedStatement = {plan: Statement, forward: String, backward: String}.
+
+/** Parts accumulated from each independent target before rendering the root. */
+type Parts = {keys: String, output: String, joins: Statement, forward: String, backward: String}.
+
+/** Number the aliases independently of table and column names. */
+render_steps(steps: List[Step], position: Int, parts: Parts): Parts ->
+    case steps {
+        [] -> parts;
+        [step | rest] ->
+            let n = position.to_string();
+            let alias = "r" + n;
+            let key = "__join_value" + n;
+            let tie = "__tie" + n;
+            let inner = step.source.statement(parts.joins.params);
+            let input = if { step.name == "" -> ""; _ -> ", " + step.name + " AS " + key };
+            let condition = if { step.name == "" -> ""; _ -> " ON p." + key + step.comparison + alias + ".__join_value" };
+            let sql = parts.joins.sql + step.mode + "(" + inner.sql + ") " + alias + condition;
+            let output = parts.output + ", " + alias + ".__tie AS " + tie
+                + ", " + alias + ".__tie IS NOT NULL AS __matched" + n + ", to_jsonb(" + alias + ") AS __related" + n;
+            render_steps(rest, position + 1, {keys: parts.keys + input, output: output, joins: {sql: sql, params: inner.params},
+                forward: parts.forward + ", " + tie + " ASC", backward: parts.backward + ", w." + tie + " DESC"})
+    }.
+
+/** Insert mapped join keys into the root selection. Bind all target filters
+ * after the root filters and preserve the same project parameter throughout.
+ */
+pub (targets: Links[T]) render_links(fields: String, root: Statement): JoinedStatement ->
+    let parts = render_steps(targets.#steps, 1, {keys: "", output: "", joins: {sql: "", params: root.params}, forward: "", backward: ""});
+    let sql = "SELECT p.*" + parts.output + " FROM (SELECT " + fields + parts.keys + root.sql + ") p" + parts.joins.sql;
+    {plan: {sql: sql, params: parts.joins.params}, forward: parts.forward, backward: parts.backward}.
+
+/** One root record and the typed tree of targets in declaration order. */
+pub type Joined[Root, T] = {record: Root, related: T}.
+
+/** Read the root and all targets from a single row. */
+read_joined[Root, T](row: Row, decode: (Row) -> Result[Root, Error], targets: Links[T]): Result[Joined[Root, T], Error] ->
+    let decode_group = targets.#read;
+    when {
+        Ok(record) <- decode(row);
+        Ok(related) <- decode_group(row, 1)
+    } else { Err(reason) -> Err(reason) };
+    Ok({record: record, related: related}).
+
+/** Restore page order after decoding each root and its target snapshots. */
+pub joined_result[Root, T](page: Page, rows: List[Row], decode: (Row) -> Result[Root, Error], targets: Links[T]): Result[PageResult[Joined[Root, T]], Error] ->
+    joined_page[Joined[Root, T]](page, rows, (row: Row) -> read_joined[Root, T](row, decode, targets)).

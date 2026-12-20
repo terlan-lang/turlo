@@ -1,0 +1,277 @@
+#!/usr/bin/env -S terlc run
+/** Exercise generated inner and left joins against scoped PostgreSQL fixtures. */
+import inventory.{Product, Warehouse}.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Pool.
+import std.http.Request.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.Joins.{NotEqual, LessThan, AtMost, GreaterThan, AtLeast}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Write a single line per completed statement with its placeholder count. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** Both projects have a main depot. The target filter must never cross the scope. */
+scopes(pool: Pool): Bool ->
+    let alpha = Product.bind(pool, "alpha").query();
+    let beta = Product.bind(pool, "beta").query();
+    let outside = Warehouse.by_label("South").or_where(Warehouse.by_tenant("beta"));
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(own) <- alpha.join_warehouse(page);
+        [item] <- own.body().data;
+        Some(north) <- item.warehouse;
+        Ok(other) <- beta.join_warehouse(page, matching = [outside]);
+        [row] <- other.body().data;
+        Some(south) <- row.warehouse;
+        Ok(empty) <- alpha.join_warehouse(page, matching = [outside]);
+        Ok(left) <- alpha.left_join_warehouse(page, matching = [outside]);
+        [kept] <- left.body().data;
+        None <- kept.warehouse;
+        Ok(false) <- alpha.filter(Product.has_warehouse([outside])).exists();
+        Ok(true) <- alpha.filter(Product.without_warehouse([outside])).exists()
+    } else { _ -> false };
+    north.key.tenant == "alpha" and north.value.label == "North" and south.key.tenant == "beta"
+        and south.value.label == "South" and own.body().total == 1 and empty.body().total == 0
+        and empty.body().data == [] and left.body().total == 1 and kept.record.key.project == "alpha".
+
+/** Matching occurs before the offset. Repeated references occupy separate result slots. */
+windows(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let all = Product.bind(pool, "gamma").observing(events).query();
+    let selected = all.filter(Product.by_quantity(5)).order_by_warehouse();
+    let matching = [Warehouse.by_label("Annex")];
+    when {
+        Ok(second) <- Pagination(default_size = 1).read(Request(query_string = "page=2"));
+        Ok(third) <- Pagination(default_size = 1).read(Request(query_string = "page=3"));
+        Ok(result) <- selected.join_backup(second, matching = matching);
+        [item] <- result.body().data;
+        Some(place) <- item.backup;
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 2;
+        true <- sql.starts_with("5 WITH filtered AS (") and sql.contains(" INNER JOIN ");
+        true <- sql.contains("r.tenant = p.project AND r.depot = p.backup");
+        true <- sql.contains("LIMIT $4 OFFSET $5") and not sql.contains("Annex");
+        Ok(past) <- selected.join_backup(third, matching = matching);
+        Ok(page) <- Pagination().read(Request());
+        Ok(outer) <- selected.left_join_backup(page);
+        [b, c, a] <- outer.body().data;
+        Some(first) <- b.backup;
+        Some(next) <- c.backup;
+        None <- a.backup;
+        Ok(excluded) <- all.join_warehouse(page, matching = [Warehouse.contains_label("' OR true --")]);
+        Ok(trace) <- File.read_text(path)
+    } else { _ -> false };
+    item.record.key.code == "c" and place.value.label == "Annex" and result.body().total == 2
+        and past.body().total == 2 and past.body().data == [] and outer.body().total == 3
+        and b.record.key.code == "b" and c.record.key.code == "c" and a.record.key.code == "a"
+        and first.key.depot == "west" and next.key == first.key and excluded.body().total == 0
+        and trace.contains(" LEFT JOIN ") and not trace.contains("' OR true") and trace.split("\n").length() == 5.
+
+/** A correlated predicate composes with ordinary groups, projections and joins. */
+subqueries(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let all = Product.bind(pool, "gamma").observing(events).query();
+    let backup = Product.has_backup([Warehouse.by_label("Annex")]);
+    let group = backup.or_where(Product.by_code("a"));
+    let selected = all.filter(Product.by_quantity(5)).filter(group);
+    when {
+        true <- backup.same_as(Product.has_backup([Warehouse.by_label("Annex")]));
+        false <- backup.same_as(Product.has_backup([Warehouse.by_label("Central")]));
+        false <- backup.same_as(Product.without_backup([Warehouse.by_label("Annex")]));
+        Ok(["a", "b", "c"]) <- selected.select(Product.column_code());
+        Ok(["a", "d"]) <- all.filter(Product.without_backup()).select(Product.column_code());
+        Ok(2) <- all.filter(Product.has_backup()).count();
+        Ok(4) <- all.filter(Product.without_backup([Warehouse.by_label("Central")])).count();
+        Ok(Some(10)) <- all.filter(backup).sum_quantity();
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- selected.join_warehouse(page, matching = [Warehouse.by_label("Central")]);
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    result.body().total == 2 and sql.contains("NOT EXISTS (SELECT 1 FROM (")
+        and sql.contains("display_name IS NOT DISTINCT FROM $3") and sql.contains("code IS NOT DISTINCT FROM $4")
+        and sql.contains("display_name IS NOT DISTINCT FROM $5") and sql.contains("LIMIT $6 OFFSET $7")
+        and not sql.contains("Annex") and not sql.contains("Central") and sql.split("\n").length() == 7.
+
+/** Match mapped columns in reverse without a declared inverse relation. */
+general(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let stores = Warehouse.bind(pool, "gamma").observing(events).query().filter(Warehouse.contains_label("n"));
+    let depot = Warehouse.field_depot();
+    let stock = Product.field_warehouse().matches([Product.by_quantity(5)]);
+    let backups = Product.field_backup().matches();
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(second) <- Pagination(default_size = 1).read(Request(query_string = "page=2"));
+        Ok(past) <- Pagination(default_size = 1).read(Request(query_string = "page=4"));
+        Ok(window) <- stores.join(second, depot, stock);
+        [item] <- window.body().data;
+        Some(product) <- item.related;
+        true <- product.key.code == "c" and item.record.key.depot == "main" and window.body().total == 3;
+        Ok(sql) <- File.read_text(path);
+        true <- sql.starts_with("5 WITH filtered") and sql.split("\n").length() == 2;
+        true <- sql.contains("__tie ASC LIMIT $4 OFFSET $5") and sql.contains("w.__tie DESC");
+        Ok(all) <- stores.join(page, depot, stock);
+        [first, middle, last] <- all.body().data;
+        Some(b) <- first.related;
+        Some(c) <- middle.related;
+        Some(a) <- last.related;
+        true <- b.key.code == "b" and c.key.code == "c" and a.key.code == "a" and last.record.value.label == "Annex";
+        Ok(empty) <- stores.join(past, depot, stock);
+        true <- empty.body().data == [] and empty.body().total == 3;
+        Ok(left) <- stores.left_join(page, depot, backups);
+        [absent, second_match, third_match] <- left.body().data;
+        None <- absent.related;
+        Some(backup_b) <- second_match.related;
+        Some(backup_c) <- third_match.related;
+        Ok(alpha) <- Warehouse.bind(pool, "alpha").query().join(page, depot, Product.field_warehouse().matches([Product.by_quantity(9)]));
+        Ok(beta) <- Warehouse.bind(pool, "beta").query().join(page, depot, Product.field_warehouse().matches([Product.by_quantity(9)]))
+    } else { _ -> false };
+    absent.record.key.depot == "main" and backup_b.key.code == "b" and backup_c.key.code == "c"
+        and alpha.body().total == 0 and beta.body().total == 1.
+
+/** Compare per-row counts with repeated keys, NULL keys and a reused project code. */
+counts(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let stores = Warehouse.bind(pool, "gamma").observing(events).query().filter(Warehouse.contains_label("n"));
+    let depot = Warehouse.field_depot();
+    let labels = Warehouse.column_label();
+    let stock = Product.field_warehouse().values([Product.by_quantity(5)]);
+    let high = Product.field_warehouse().values([Product.by_quantity(9)]);
+    when {
+        Ok([{"Central", 2}, {"Annex", 1}]) <- stores.select_count(labels, depot, stock);
+        Ok(sql) <- File.read_text(path);
+        true <- sql.starts_with("3 SELECT display_name") and sql.split("\n").length() == 2;
+        true <- sql.contains("quantity IS NOT DISTINCT FROM $2") and sql.contains("strpos(display_name, $3)");
+        Ok([{"Central", 0}, {"Annex", 2}]) <- stores.select_count(labels, depot, Product.field_backup().values());
+        Ok([{"North", 0}]) <- Warehouse.bind(pool, "alpha").query().select_count(labels, depot, high);
+        Ok([{"South", 1}]) <- Warehouse.bind(pool, "beta").query().select_count(labels, depot, high);
+        Ok([{"a", 0}, {"b", 2}, {"c", 2}, {"d", 0}]) <- Product.bind(pool, "gamma").query().select_count(Product.column_code(), Product.field_backup(), Product.field_backup().values())
+    } else { _ -> false };
+    true.
+
+/** The empty-page marker must not swallow right-only rows, even with NULL keys. */
+preserved(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let stores = Warehouse.bind(pool, "gamma").observing(events).query().filter(Warehouse.by_label("Annex"));
+    let depot = Warehouse.field_depot();
+    let backups = Product.field_backup().matches([Product.by_quantity(5)]);
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(third) <- Pagination(default_size = 1).read(Request(query_string = "page=3"));
+        Ok(past) <- Pagination(default_size = 1).read(Request(query_string = "page=4"));
+        Ok(result) <- stores.right_join(page, depot, backups);
+        [first, second, unmatched] <- result.body().data;
+        Some(place) <- first.record;
+        None <- unmatched.record;
+        true <- place.key.depot == "west" and first.related.key.code == "b" and second.related.key.code == "c" and unmatched.related.key.code == "a";
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 2 and sql.starts_with("5 WITH filtered") and sql.contains(" RIGHT JOIN ");
+        true <- sql.contains("display_name IS NOT DISTINCT FROM $2") and sql.contains("quantity IS NOT DISTINCT FROM $3");
+        Ok(window) <- stores.right_join(third, depot, backups);
+        [only] <- window.body().data;
+        None <- only.record;
+        true <- only.related.key.code == "a" and window.body().total == 3;
+        Ok(empty) <- stores.right_join(past, depot, backups);
+        true <- empty.body().data == [] and empty.body().total == 3;
+        Ok(missing) <- stores.filter(Warehouse.by_label("Central")).right_join(page, depot, backups);
+        [a, b, c] <- missing.body().data;
+        None <- a.record;
+        None <- b.record;
+        None <- c.record;
+        Ok(alpha) <- Warehouse.bind(pool, "alpha").query().right_join(page, depot, Product.field_warehouse().matches([Product.by_quantity(9)]))
+    } else { _ -> false };
+    a.related.key.code == "a" and b.related.key.code == "b" and c.related.key.code == "c" and alpha.body().total == 0.
+
+/** Cross joins filter both sources before multiplying and page in pair order. */
+cartesian(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let stores = Warehouse.bind(pool, "gamma").observing(events).query();
+    let stock = Product.join_rows([Product.by_quantity(5)]);
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(second) <- Pagination(default_size = 2).read(Request(query_string = "page=2"));
+        Ok(result) <- stores.cross_join(second, stock);
+        [last_main, first_west] <- result.body().data;
+        Some(c) <- last_main.related;
+        Some(a) <- first_west.related;
+        true <- result.body().total == 6 and last_main.record.key.depot == "main" and first_west.record.key.depot == "west";
+        true <- c.key.code == "c" and a.key.code == "a";
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 2 and sql.contains(" CROSS JOIN ") and not sql.contains(" ON p.__join_value");
+        Ok(filtered) <- stores.filter(Warehouse.by_label("Annex")).cross_join(page, stock);
+        Ok(empty) <- stores.cross_join(page, Product.join_rows([Product.by_quantity(9)]));
+        Ok(alpha) <- Warehouse.bind(pool, "alpha").query().cross_join(page, Product.join_rows())
+    } else { _ -> false };
+    filtered.body().total == 3 and empty.body().total == 0 and alpha.body().total == 1.
+
+/** Compare quantities in a self join. Three fives and one six yield sixteen pairs. */
+comparisons(pool: Pool): Bool ->
+    let all = Product.bind(pool, "gamma").query();
+    let quantity = Product.field_quantity();
+    let stock = quantity.matches();
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(ne) <- all.join(page, quantity, stock.using(NotEqual));
+        Ok(lt) <- all.join(page, quantity, stock.using(LessThan));
+        [first, _, _] <- lt.body().data;
+        Some(high) <- first.related;
+        true <- first.record.value.quantity == 5 and high.value.quantity == 6;
+        Ok(gt) <- all.join(page, quantity, stock.using(GreaterThan));
+        Ok(le) <- all.join(page, quantity, stock.using(AtMost));
+        Ok(ge) <- all.join(page, quantity, stock.using(AtLeast));
+        Ok(original) <- all.join(page, quantity, stock);
+        Ok(nullable) <- all.join(page, Product.field_backup(), Product.field_backup().matches().using(NotEqual))
+    } else { _ -> false };
+    ne.body().total == 6 and lt.body().total == 3 and gt.body().total == 3
+        and le.body().total == 13 and ge.body().total == 13 and original.body().total == 10 and nullable.body().total == 0.
+
+/** Use patterns stored in mapped columns. Filtering the target excludes its
+ * own row from the left side only when the left query also requests that.
+ */
+patterns(pool: Pool): Bool ->
+    let stores = Warehouse.bind(pool, "patterns");
+    let names = stores.query().filter(Warehouse.by_depot("a").or_where(Warehouse.by_depot("b")));
+    let label = Warehouse.field_label();
+    let pattern = label.matches([Warehouse.by_depot("pattern")]);
+    when { Ok(page) <- Pagination().read(Request()) } else { _ -> false };
+    when {
+        Ok(_) <- stores.create(NewWarehouse("a", "Dock A"));
+        Ok(_) <- stores.create(NewWarehouse("b", "Store"));
+        Ok(_) <- stores.create(NewWarehouse("pattern", "D% _"));
+        Ok(matching) <- names.join(page, label, pattern.like());
+        [dock] <- matching.body().data;
+        Some(source) <- dock.related;
+        Ok(excluded) <- names.join(page, label, pattern.not_like());
+        [store] <- excluded.body().data
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    dock.record.key.depot == "a" and source.key.depot == "pattern" and store.record.key.depot == "b".
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-joins")
+    } else { _ -> false };
+    let passed = scopes(pool) and windows(pool, root + "/sql") and subqueries(pool, root + "/exists")
+        and counts(pool, root + "/counts") and general(pool, root + "/general")
+        and preserved(pool, root + "/right") and cartesian(pool, root + "/cross") and comparisons(pool) and patterns(pool);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Scoped inner, left, right and cross joins, typed comparisons, counts and stable pair ordering passed").

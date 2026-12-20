@@ -1,0 +1,31 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.Request.
+import std.io.Console.println.
+import turlo.http.Parameters.{FormParameter, IntegerParameter, PathParameter, QueryParameter, TextParameter}.
+import turlo.http.Parameters.
+import turlo.validation.Validation.FieldError.
+
+let request = Request(method = "POST", headers = [{"Content-Type", "Application/X-Www-Form-Urlencoded; charset=UTF-8"}],
+    params = [{"id", "3"}], query_string = "id=4&id=5&empty=&bad=x&zero=0",
+    body = "id=6&id=%37&title=A+B%2BC");
+let positive = IntegerParameter(minimum = 1);
+assert(FormParameter("id").optional(Request(), positive) == Ok(None));
+assert(PathParameter("id").required(request, positive) == Ok(3));
+assert(QueryParameter("id").optional(request, positive) == Ok(Some(5)));
+assert(FormParameter("id").required(request, positive) == Ok(7));
+assert(FormParameter("title").required(request, TextParameter) == Ok("A B+C"));
+assert(QueryParameter("title").optional(request, TextParameter) == Ok(None));
+assert(PathParameter("title").required(request, TextParameter) == Err(FieldError(field = "title", code = "required")));
+assert(PathParameter("title").optional(request, TextParameter) == Err(FieldError(field = "title", code = "required")));
+assert(QueryParameter("empty").optional(request, TextParameter) == Err(FieldError(field = "empty", code = "empty")));
+assert(QueryParameter("zero").required(request, positive) == Err(FieldError(field = "zero", code = "minimum")));
+assert(QueryParameter("bad").required(request, positive) == Err(FieldError(field = "bad", code = "integer")));
+assert(FormParameter("id").required(Request(body = "id=7"), positive) == Err(FieldError(field = "id", code = "form_content_type")));
+assert(PathParameter("id").required(Request(params = [{"id", "-9"}]), IntegerParameter()) == Ok(-9));
+assert(PathParameter("id").document(positive).to_string() == Json.encode({name: "id", required: true, schema: {"type": "integer", minimum: 1}}).put("in", "path").to_string());
+assert(QueryParameter("q").document(TextParameter, false).to_string() == Json.encode({name: "q", required: false, schema: {"type": "string", minLength: 1}}).put("in", "query").to_string());
+assert(FormParameter("id").document(positive).to_string() == Json.encode({required: true, content: {"application/x-www-form-urlencoded": {schema: {"type": "object", properties: {id: {"type": "integer", minimum: 1}}, required: ["id"]}}}}).to_string());
+println("Typed path, query and form isolation, decoding, errors and OpenAPI passed").

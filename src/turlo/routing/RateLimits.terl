@@ -1,0 +1,57 @@
+/** Request quotas shared through an application-selected atomic counter. */
+module turlo.routing.RateLimits.
+
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import turlo.http.OpenApi.
+import std.http.Router.{Continue, MiddlewareResult, Respond}.
+import turlo.http.Problems.JsonProblem.
+
+/** A quota expressed as a positive number of requests over a positive number of seconds. */
+pub struct Limit { requests: Int, seconds: Int }.
+
+/** A shared quota store that decides admission and consumes capacity atomically for each
+ * key.
+ */
+pub trait Counter[Store] {
+    /** Return zero to admit, a positive whole-second delay to reject, or an error when the
+     * counter is unavailable. Concurrent callers must share the same allowance.
+     */
+    (store: Store) consume(key: String, limit: Limit): Result[Int, Error].
+}.
+
+/** Describe the 429 rate_limited problem. The actual delay is supplied when checking a
+ * request.
+ */
+pub exceeded(): JsonProblem ->
+    JsonProblem(status = 429, description = "Request quota exhausted", code = "rate_limited", headers = []).
+
+/** Describe the 503 problem used when a quota cannot be evaluated safely. */
+pub unavailable(): JsonProblem ->
+    JsonProblem(status = 503, description = "Request quota unavailable", code = "rate_limit_unavailable", headers = []).
+
+/** Add 429 and 503 responses to an OpenAPI response map. The Retry-After header specifies a
+ * positive integer delay in seconds.
+ */
+pub document(responses: Json): Json ->
+    let retry = OpenApi.typed("integer").put("minimum", 1);
+    let headers = Json.object().put("Retry-After", {schema: retry});
+    unavailable().document(responses.put("429", exceeded().description_for().put("headers", headers))).
+
+/** Charge one request to a stable, server-selected key. Continue only on admission.
+ * Exhaustion returns 429 with Retry-After. A blank key, invalid limits, negative delay or
+ * provider error returns 503.
+ */
+pub (limit: Limit) check(store: Counter, key: String): MiddlewareResult ->
+    if {
+        limit.requests <= 0 or limit.seconds <= 0 or key.trim() == "" -> Respond(unavailable().respond());
+        _ -> case store.consume(key, limit) {
+            Ok(0) -> Continue;
+            Ok(delay) -> if {
+                delay < 0 -> Respond(unavailable().respond());
+                _ -> Respond(exceeded().respond().with_header("Retry-After", delay.to_string()).with_header("Cache-Control", "no-store"))
+            };
+            Err(_) -> Respond(unavailable().respond())
+        }
+    }.

@@ -1,0 +1,68 @@
+#!/bin/sh
+set -eu
+
+framework=$1
+compiler=$2
+shift 2
+usage() {
+    echo 'Usage: turlo new DIRECTORY --database postgres|mysql [--rev COMMIT] [--checkout DIRECTORY]'
+}
+fail() { echo "turlo new: $*" >&2; exit 1; }
+case "${1-}" in --help|-h) usage; exit 0 ;; ''|-*) usage >&2; exit 2 ;; esac
+destination=$1
+shift
+database=''
+revision=''
+checkout=''
+while [ "$#" -gt 0 ]; do
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    case "$1" in
+        --database) database=$2 ;;
+        --rev) revision=$2 ;;
+        --checkout) checkout=$2 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift 2
+done
+case "$database" in postgres|mysql) ;; *) usage >&2; exit 2 ;; esac
+name=$(basename -- "$destination")
+case "$name" in [!a-z]*|*[!a-z0-9_-]*|'') fail 'the project name must start with a lowercase letter and contain only lowercase letters, digits, underscores or hyphens' ;; esac
+parent=$(CDPATH='' cd -- "$(dirname -- "$destination")" && pwd -P)
+target=$parent/$name
+[ ! -e "$target" ] && [ ! -L "$target" ] || fail "destination already exists: $target"
+package=terlan-$database
+url=https://github.com/terlan-lang/$package.git
+if [ -n "$checkout" ]; then
+    [ -d "$checkout" ] || fail "expected a Git checkout directory"
+    checkout=$(CDPATH='' cd -- "$checkout" && pwd -P)
+    if [ -z "$revision" ]; then revision=$(git -C "$checkout" rev-parse --verify HEAD); fi
+elif [ "$database" = postgres ]; then
+    if [ -z "$revision" ]; then revision=$(cat "$framework/distribution/terlan-postgres.rev"); fi
+    checkout=$framework/distribution/terlan-postgres.bundle
+elif [ -z "$revision" ]; then
+    head=$(GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code "$url" HEAD) || fail "could not resolve $url"
+    revision=${head%%[[:space:]]*}
+fi
+case "$revision" in *[!a-f0-9]*|'') fail 'expected a full lowercase Git commit SHA' ;; esac
+[ "${#revision}" -eq 40 ] || fail 'expected a full 40-character Git commit SHA'
+
+stage=$(mktemp -d "$parent/.turlo-new.XXXXXXXX")
+cleanup() {
+    if [ -d "$stage" ]; then rm -r -- "$stage"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+"$framework/bin/snapshot" "$framework" "$stage"
+"$compiler" run "$framework/scripts/New.terls" -- "$framework" "$stage" "$name" "$database" "$revision"
+if [ -n "$checkout" ]; then
+    "$framework/bin/seed-package" "$checkout" "$url" "$revision" "${TERLAN_PACKAGE_CACHE_DIR:-"$stage/.terlan/packages"}"
+fi
+"$compiler" package fetch "$stage"
+"$compiler" check "$stage"
+# Checked source artifacts can refer to the temporary path after the move.
+# Keep the resolved packages, but let the first build cache the final paths.
+if [ -d "$stage/src/.terlan" ]; then rm -r -- "$stage/src/.terlan"; fi
+mv -nT -- "$stage" "$target"
+[ ! -d "$stage" ] || fail "destination already exists: $target"
+trap - EXIT HUP INT TERM
+echo "Created $target with $package at $revision"

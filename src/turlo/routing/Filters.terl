@@ -1,0 +1,68 @@
+/** Identify callers and validate JSON before handing typed values to application actions. */
+module turlo.routing.Filters.
+
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import turlo.auth.Auth.
+import turlo.validation.Input.{InputError, MalformedJson, error_response}.
+
+/** A guard that establishes an actor and decides whether that actor may access the requested
+ * resource.
+ */
+pub trait AccessFilter[Guard, Actor] {
+    /** Produce the authenticated actor or the HTTP response that should terminate the request. */
+    (guard: Guard) identify(request: Request): Result[Actor, Response].
+    /** Return an explicit decision for an identified actor. A provider error stops dispatch with
+     * a generic 503.
+     */
+    (guard: Guard) permits(actor: Actor, request: Request): Result[Bool, Error].
+}.
+
+/** A request decoder that turns parsed JSON into the value required by an action. */
+pub trait JsonFilter[Decoder, Value] {
+    /** Validate the parsed body. Return the typed value or an InputError suitable for an HTTP
+     * response.
+     */
+    (decoder: Decoder) decode_input(body: Json): Result[Value, InputError].
+}.
+
+/** Parse the request body once and invoke the decoder. A parse failure yields MalformedJson
+ * before field validation.
+ */
+pub read_input[Decoder, Value](decoder: JsonFilter[Decoder, Value], request: Request): Result[Value, InputError] ->
+    case request.body_json() {
+        Err(_) -> Err(MalformedJson);
+        Ok(body) -> decoder.decode_input(body)
+    }.
+
+/** Authorize before decoding the body. Return the first access or input error response and
+ * invoke the action only when both checks succeed.
+ */
+pub protected_json[Guard, Actor, Decoder, Value](
+    guard: AccessFilter[Guard, Actor],
+    decoder: JsonFilter[Decoder, Value],
+    request: Request,
+    action: (Actor, Value) -> Response,
+): Response ->
+    case authorize(guard, request) {
+        Err(response) -> response;
+        Ok(actor) -> case read_input(decoder, request) {
+            Err(error) -> error_response(error);
+            Ok(input) -> action(actor, input)
+        }
+    }.
+
+/** Identify the caller before checking permissions. Propagate identification responses,
+ * return 403 for denial and 503 for policy failure, or return the authorized actor.
+ */
+pub authorize[Guard, Actor](guard: AccessFilter[Guard, Actor], request: Request): Result[Actor, Response] ->
+    case guard.identify(request) {
+        Err(response) -> Err(response);
+        Ok(actor) -> case guard.permits(actor, request) {
+            Ok(true) -> Ok(actor);
+            Ok(false) -> Err(Auth.forbidden());
+            Err(_) -> Err(Response().with_status(503).json({error: "auth_unavailable"}))
+        }
+    }.

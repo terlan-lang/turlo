@@ -1,0 +1,37 @@
+#!/usr/bin/env -S terlc run
+/** Check generated inventory keys and route names without opening a database. */
+import inventory.Product.
+import inventory.Product.ProductKey.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.http.Request.
+import std.io.Console.println.
+import turlo.routing.Links.
+import turlo.auth.Members.BearerScope.
+import turlo.database.PostgresSessions.Session.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.RouteSet.
+
+product(): ProductKey -> {project: "alpha", code: "café bolt"}.
+
+run(): Bool ->
+    let access = BearerScope(None, None);
+    let storage = Session(None);
+    let routes = RouteSet()
+        .resource("/projects/:project/products", Product.crud("products", "Product", access, storage))
+        .resource("/projects/:project/warehouses/:warehouse/products",
+            Product.under_warehouse("warehouses.products", access, storage));
+    when {
+        Ok(site) <- Links.origin("https://inventory.test");
+        Ok(signer) <- site.signing("0123456789abcdef0123456789abcdef");
+        Ok(url) <- signer.temporary(routes, "products.show", product(), 800);
+        Some({base, query}) <- url.split_once("?")
+    } else { _ -> false };
+    let path = "/projects/alpha/products/caf%C3%A9%20bolt";
+    let request = Request(path = path, headers = [{"Host", "inventory.test"}], query_string = query);
+    base == "https://inventory.test" + path and signer.valid_at(request, 799)
+        and site.absolute(routes, "warehouses.products.show", {project: "alpha", warehouse: "main", code: "café bolt"})
+            == Ok("https://inventory.test/projects/alpha/warehouses/main/products/caf%C3%A9%20bolt").
+
+assert(run());
+println("Generated product key, named CRUD link and scoped warehouse link passed").

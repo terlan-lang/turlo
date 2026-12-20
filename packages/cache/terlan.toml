@@ -1,0 +1,10 @@
+[package]
+name = "turlo-cache"
+version = "0.1.0"
+license = "MIT"
+repository = "https://github.com/terlan-lang/turlo"
+namespace = "turlo_cache"
+
+[build]
+source_roots = ["src"]
+artifact = "library"

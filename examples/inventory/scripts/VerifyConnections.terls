@@ -1,0 +1,134 @@
+#!/usr/bin/env -S terlc run
+/** Check named databases and parameter-free query events on separate PostgreSQL databases. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{NewProduct, ProductChange}.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.http.{Request, Router}.
+import turlo.auth.Members.BearerScope.
+import turlo.orm.Pagination.Pagination.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.RouteSet.
+import turlo.testing.TestClient.TestClient.
+import std.db.Postgres.Connection.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{Connections, Session, UnknownConnection, AmbiguousConnection, StorageUnconfigured}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryListener}.
+
+/** Record only the observer payload and registration order for inspection. */
+struct Capture { path: String, tag: String }.
+
+/** Test sink for synchronous query events. */
+impl QueryListener for Capture {
+    /** Write the entire payload so any accidental inclusion of values is detectable. */
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let data = Json.encode(event);
+        let result = File.append_text(listener.path, listener.tag + data.to_string() + "\n");
+        assert(result == Ok(Unit)); Unit.
+}.
+
+/** No connection is opened while declaring sources or rejecting a missing or ambiguous name. */
+selection(): Bool ->
+    let offline = Session(None);
+    let sources = Connections({"default", offline}, {"twice", offline}, {"twice", offline});
+    when {
+        Err(missing) <- sources.connection("absent");
+        Err(duplicate) <- sources.connection("twice");
+        Ok(storage) <- sources.connection("default");
+        Err(empty) <- storage.pool(connect)
+    } else { _ -> false };
+    missing.code == UnknownConnection and duplicate.code == AmbiguousConnection and empty.code == StorageUnconfigured.
+
+/** Use the same observer chain for a bulk insert, parent read and related read. */
+related(storage: Session, connection: Connection): Result[Unit, Error] ->
+    let current = storage.borrow(connection);
+    let products = Product.bind(connection, "secret-scope").observing(current.events);
+    when {
+        Ok([part]) <- Product.create_many_in(current, "secret-scope", [
+            NewProduct("secret-part", "secret-depot").with_description(Some("secret-description"))]);
+        Ok(Some(saved)) <- Product.find_in(current, part.key);
+        Ok([Some(parent)]) <- products.load_warehouse([saved]);
+        true <- parent.value.label == "secret-label";
+        Ok(_) <- Product.update_in(current, saved.key, saved.revision, ProductChange().set_quantity(13))
+    } else { _ -> Err(Error(InvalidQuery, "Could not observe related writes")) };
+    Ok(Unit).
+
+/** An unexpected failure from a mapper inside the test transaction. */
+type InvalidQuery.
+
+/** An unauthorized request produces no statement. The collection page uses the selected database. */
+collection(storage: Session): Bool ->
+    let guard = BearerScope(Some("secret-scope"), Some(Hash.sha256("secret-token")));
+    let routes = RouteSet().resource("/projects/:project/products",
+        Product.crud("projects.products", "Product", guard, storage));
+    let client = TestClient(routes.mount(Router()));
+    let path = "/projects/secret-scope/products";
+    let denied = client.send(Request(path = path));
+    let result = client.send(Request(path = path, headers = [{"authorization", "Bearer secret-token"}]));
+    when { Some(body) <- result.body_text() } else { _ -> false };
+    denied.status_code() == 401 and result.status_code() == 200 and body.contains("secret-description").
+
+/** A successful lookup, including an empty result, counts. Failed SQL has no event. */
+exercise(primary: String, reports: String, path: String): Bool ->
+    let source = Session(Some(reports)).listen(Capture(path = path, tag = "A"));
+    let sources = Connections({"primary", Session(Some(primary))}, {"reports", source});
+    when {
+        Ok(main) <- sources.connection("primary");
+        Ok(named) <- sources.connection("reports");
+        true <- source.events.connection == "default" and named.events.connection == "reports"
+    } else { _ -> false };
+    let reporting = named.listen(Capture(path = path, tag = "B"));
+    let place = NewWarehouse("secret-depot", "secret-label");
+    when {
+        Ok(shared) <- reporting.pooled(connect);
+        Ok(saved) <- Warehouse.create_in(shared, "secret-scope", place);
+        Ok(None) <- Warehouse.find_in(main, saved.key);
+        Err(_) <- Warehouse.create_in(shared, "secret-scope", place);
+        Ok(_) <- shared.run[Unit](connect, (connection) -> related(shared, connection));
+        Ok(None) <- Warehouse.find_in(shared, {tenant: "secret-scope", depot: "secret-missing"});
+        true <- collection(reporting);
+        Ok(pool) <- shared.pool(connect);
+        Ok(page) <- Pagination(default_size = 1).read(Request());
+        Ok(simple) <- Product.bind(pool, "secret-scope").observing(shared.events).query()
+            .order_by_quantity(true).filter(Product.by_quantity(13)).simple(page);
+        [_] <- simple.data;
+        false <- simple.has_more;
+        Ok(contents) <- File.read_text(path)
+    } else { _ -> false };
+    let lines = [line | line <- contents.split("\n"), line != ""];
+    when { [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] <- lines } else { _ -> false };
+    a.starts_with("A") and b.starts_with("B") and c.starts_with("A") and d.starts_with("B")
+        and e.starts_with("A") and f.starts_with("B") and g.starts_with("A") and h.starts_with("B")
+        and i.starts_with("A") and j.starts_with("B") and k.starts_with("A") and l.starts_with("B")
+        and m.starts_with("A") and n.starts_with("B") and m.contains("WITH filtered AS")
+        and m.contains("count(*)") and o.starts_with("A") and p.starts_with("B")
+        and o.contains("ORDER BY quantity DESC, code ASC LIMIT $3 OFFSET $4")
+        and not o.contains("count(") and not o.contains("__total")
+        and a.contains("INSERT INTO public.warehouses") and c.contains("MERGE INTO public.products")
+        and e.contains("FROM public.products") and g.contains("FROM public.warehouses")
+        and i.contains("UPDATE public.products") and k.contains("FROM public.warehouses")
+        and a.contains("\"connection\":\"reports\"") and c.contains("\"parameter_count\":1")
+        and g.contains("\"dialect\":\"postgres\"") and l.contains("\"duration_ns\":")
+        and a.contains("$1") and not contents.contains("secret-") and not contents.contains("postgres://").
+
+/** Clean the event log even when a verification returns false. */
+run(): Bool ->
+    when {
+        Some(primary) <- Environment.get("TERLAN_DATABASE_URL");
+        Some(reports) <- Environment.get("TURLO_REPORTS_URL");
+        Ok(root) <- Directory.create_temporary("turlo-query-events")
+    } else { _ -> false };
+    let passed = exercise(primary, reports, root + "/events");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(selection());
+assert(run());
+println("Named PostgreSQL connections, ordered listeners and parameter redaction passed").

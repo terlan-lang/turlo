@@ -1,0 +1,74 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Option.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Process}.
+
+struct Reply { status: String, cookie: String, cache: String, body: String }.
+struct SessionPair { cookie: String, csrf: String }.
+
+header(lines: List[String], wanted: String): String ->
+    case lines {
+        [] -> "";
+        [line | rest] -> case line.split_once(":") {
+            Some({name, value}) -> if { name.lowercase() == wanted -> value.trim(); _ -> header(rest, wanted) };
+            None -> header(rest, wanted)
+        }
+    }.
+
+fetch(base: String, path: String, cookie: String, csrf: String, credential: String): Reply ->
+    let method = if { path == "/login" or path == "/logout" -> "POST"; _ -> "GET" };
+    when {
+        Ok(output) <- Process.command("curl").with_arguments([
+            "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "15",
+            "--request", method, "--header", "Cookie: " + cookie, "--header", "X-CSRF-Token: " + csrf,
+            "--header", "Authorization: Bearer " + credential, "--dump-header", "-", "--write-out", "\nHTTP %{http_code}",
+            base + "/browser" + path
+        ]).with_timeout_ms(20_000).run();
+        0 <- output.status;
+        Some({headers, payload}) <- output.stdout.split_once("\r\n\r\n");
+        Some({body, status}) <- payload.split_once("\nHTTP ")
+    } else { _ -> Reply(status = "failed", cookie = "", cache = "", body = "") };
+    let lines = headers.split("\r\n");
+    Reply(status = status, cookie = header(lines, "set-cookie"), cache = header(lines, "cache-control"), body = body).
+
+pair(reply: Reply): Option[SessionPair] ->
+    when {
+        "200" <- reply.status;
+        "no-store" <- reply.cache;
+        Some({cookie, attributes}) <- reply.cookie.split_once(";");
+        true <- cookie.starts_with("terlan_session=") and attributes.contains("HttpOnly") and attributes.contains("Secure")
+            and attributes.contains("SameSite=Lax") and attributes.contains("Path=/");
+        Ok(document) <- Json.parse(reply.body);
+        Ok(field) <- document.get("csrf");
+        Ok(csrf) <- field.as_string();
+        43 <- csrf.byte_size()
+    } else { _ -> let _printed = eprintln("Unexpected browser session response, HTTP " + reply.status); None };
+    Some(SessionPair(cookie = cookie, csrf = csrf)).
+
+check(base: String): Bool ->
+    let token = "turlo-browser-fixture";
+    when {
+        Some(guest) <- pair(fetch(base, "/session", "", "", ""));
+        Some(other) <- pair(fetch(base, "/session", "", "", ""));
+        true <- other.csrf != guest.csrf and other.cookie != guest.cookie;
+        "401" <- fetch(base, "/me", guest.cookie, "", "").status;
+        "403" <- fetch(base, "/login", guest.cookie, "", token).status;
+        "403" <- fetch(base, "/login", guest.cookie, other.csrf, token).status;
+        "401" <- fetch(base, "/login", guest.cookie, guest.csrf, "invalid").status;
+        Some(user) <- pair(fetch(base, "/login", guest.cookie, guest.csrf, token));
+        true <- user.cookie != guest.cookie and user.csrf != guest.csrf;
+        "401" <- fetch(base, "/me", guest.cookie, "", "").status;
+        "403" <- fetch(base, "/logout", user.cookie, guest.csrf, "").status;
+        "200" <- fetch(base, "/me", user.cookie, "", "").status
+    } else { _ -> let _printed = eprintln("Session creation, login or rotation failed"); false };
+    let ended = fetch(base, "/logout", user.cookie, user.csrf, "");
+    ended.status == "200" and ended.cookie.contains("Max-Age=0")
+        and fetch(base, "/me", user.cookie, "", "").status == "401"
+        and fetch(base, "/logout", user.cookie, user.csrf, "").status == "403".
+
+assert(case Arguments.get(0) { Some(base) -> check(base); None -> false });
+println("Browser session, CSRF, login rotation, stale identity and logout checks passed").

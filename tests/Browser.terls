@@ -1,0 +1,66 @@
+#!/usr/bin/env -S terlc run
+/** Verify the browser entry and projection before packaging an application. */
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.io.{Directory, File}.
+import std.io.Console.{println, eprintln}.
+import std.system.{Environment, Process}.
+
+compile(root: String, expected: String): Bool ->
+    let framework = Environment.current_directory();
+    when {
+        Some(compiler) <- Environment.get("TERLAN_COMPILER");
+        Ok(output) <- Process.command(framework + "/bin/browser").with_arguments([framework, compiler])
+            .with_working_directory(root).with_timeout_ms(120000).run()
+    } else { _ -> false };
+    if {
+        expected == "" and output.status == 0 -> true;
+        expected != "" and output.status != 0 and output.stderr.contains(expected) -> true;
+        _ -> let _reported = eprintln(output.stdout + output.stderr); false
+    }.
+
+check(root: String): Bool ->
+    let module_path = root + "/ui/Workspace.terl";
+    let output = root + "/_build/turlo-ui";
+    let catalog = output + "/catalog.json";
+    let resource = root + "/db/resources/Widget.model";
+    let model = "shop.Widget widgets project code title,note --write title,note --public ";
+    when {
+        Ok(_) <- Directory.create_all(root + "/ui");
+        Ok(_) <- Directory.create_all(root + "/db/resources");
+        Ok(_) <- File.write_text(root + "/ui/index.html", "<!doctype html><main></main>");
+        Ok(source) <- File.read_text("templates/api/Workspace.terl.in");
+        Ok(_) <- File.write_text(module_path, source.replace("__APP__", "shop"));
+        true <- compile(root, "");
+        Ok("[]") <- File.read_text(catalog);
+        Ok(_) <- File.write_text(resource, model + "code,title,revision\n");
+        true <- compile(root, "");
+        Ok(good) <- File.read_text(catalog);
+        true <- good.contains("\"Widget\"") and good.contains("[\"code\",\"title\",\"revision\"]")
+            and not good.contains("note") and not good.contains("project");
+        false <- File.exists(output + "/Workspace.terl");
+        Ok(_) <- File.write_text(resource, model + "project,title");
+        true <- compile(root, "Widget.model requires distinct public fields");
+        Ok(_) <- File.write_text(resource, model + "title,title");
+        true <- compile(root, "Widget.model requires distinct public fields");
+        Ok(_) <- File.write_text(resource, model + "missing");
+        true <- compile(root, "Widget.model requires distinct public fields");
+        true <- File.read_text(catalog) == Ok(good);
+        Ok(_) <- File.write_text(module_path, source.replace("-> \"__APP__\"", "-> 42"));
+        true <- compile(root, "Workspace.terl:");
+        true <- File.read_text(catalog) == Ok(good)
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    case Directory.create_temporary("turlo-browser") {
+        Err(_) -> false;
+        Ok(root) ->
+            let passed = check(root);
+            let cleaned = Directory.remove_all(root);
+            passed and cleaned == Ok(Unit)
+    }.
+
+assert(run());
+println("Typed browser module, public projection and recovery passed").

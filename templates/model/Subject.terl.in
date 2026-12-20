@@ -1,0 +1,171 @@
+
+__SUBJECT_TYPES__
+
+/** The mutually exclusive targets of each __MODEL__ row. Pattern match on
+ * the variant to retrieve the corresponding typed snapshot. */
+pub type __MODEL__Subject = __SUBJECT_UNION__.
+
+/** Match a loaded subject by its branch and scoped key. Equal local keys
+ * on different subject types do not match each other. */
+pub belongs_to_subject(subject: __MODEL__Subject): __MODEL__Filter ->
+    case subject {
+        __SUBJECT_PREDICATES__
+    }.
+
+/** Return the loaded subject or None if the selected branch was skipped,
+ * filtered out or outside the mapper's scope. This performs no SQL. */
+pub (item: __MODEL__Relations) subject(): Option[__MODEL__Subject] ->
+    case {__SUBJECT_VALUES__} {
+        __SUBJECT_CASES__
+        _ -> None
+    }.
+
+/** Load one tagged target per row, preserving empty and repeated slots.
+ * Each populated target type requires one batch. Filters apply only to
+ * their own branch. */
+pub (mapper: __MODEL__Mapper) load_subject(rows: List[__MODEL__Record], __SUBJECT_FILTERS__): Result[List[Option[__MODEL__Subject]], Error] ->
+    when { Ok(items) <- mapper.load_links(rows, [__SUBJECT_LINKS__]) }
+    else { Err(error) -> Err(error) };
+    Ok([item.subject() | item <- items]).
+
+/** Load the typed subject. Use through with a generated branch path to
+ * continue from a specific variant while retaining other subjects. */
+pub subject_path(__SUBJECT_FILTERS__): RelationshipPath[__SCOPE_TYPE__, __MODEL__Record, __MODEL__Subject] ->
+    RelationshipPath[__SCOPE_TYPE__, __MODEL__Record, __MODEL__Subject](
+        (context: Context[__SCOPE_TYPE__], rows: List[__MODEL__Record]) ->
+            bind(context.target, context.scope).observing(context.events).load_subject(rows, __SUBJECT_ARGS__)).
+
+__SUBJECT_PATHS__
+
+__SUBJECT_KEY_TYPES__
+
+/** A scoped reference to one of the declared subjects, without a loaded record. */
+pub type __MODEL__SubjectKey = __SUBJECT_KEY_UNION__.
+
+/** Recover the selected branch without reading its target. An invalid
+ * in-memory snapshot with zero or multiple references yields None. */
+pub (item: __MODEL__) subject_key(): Option[__MODEL__SubjectKey] ->
+    case {__SUBJECT_KEY_VALUES__} {
+        __SUBJECT_KEY_CASES__
+        _ -> None
+    }.
+
+/** Look up exactly one declared subject. Missing targets and foreign scopes
+ * return None. A foreign scope skips SQL. */
+pub (mapper: __MODEL__Mapper) find_subject(subject: __MODEL__SubjectKey): Result[Option[__MODEL__Subject], Error] ->
+    case subject {
+        __SUBJECT_FIND__
+    }.
+
+/** Bind only the selected branch. A foreign key occupies an empty slot. */
+subject_slot(scope: __SCOPE_TYPE__, subject: __MODEL__SubjectKey): Json ->
+    case subject {
+        __SUBJECT_SLOT__
+    }.
+
+/** Encode scoped subject keys in request order. */
+subject_ids(mapper: __MODEL__Mapper, keys: List[__MODEL__SubjectKey]): List[Json] ->
+    [subject_slot(mapper.#scope, key) | key <- keys].
+
+/** Share the scoped child filter and ordered key bindings between reads and counts. */
+subject_source(mapper: __MODEL__Mapper, keys: List[__MODEL__SubjectKey], matching: List[__MODEL__Filter]): Conditions ->
+    let ids = subject_ids(mapper, keys);
+    let child = join_source(matching, [Json.encode(mapper.#scope), Json.string(Json.encode(ids).to_string())]);
+    {sql: " FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS k(item, slot) LEFT JOIN ("
+        + child.sql + ") s ON __SUBJECT_MATCH__", params: child.params}.
+
+/** Fetch children for mixed subject keys in one statement. Preserve repeated,
+ * missing and foreign slots. Each group is ordered by its child key. */
+pub (mapper: __MODEL__Mapper) for_subjects(keys: List[__MODEL__SubjectKey], matching: List[__MODEL__Filter] = []): Result[List[List[__MODEL__Record]], Error] ->
+    when { false <- keys.is_empty() } else { _ -> Ok([]) };
+    let source = subject_source(mapper, keys, matching);
+    let sql = "SELECT k.slot AS __slot, s.*" + source.sql
+        + " WHERE s.__KEY__ IS NOT NULL ORDER BY k.slot DESC, s.__KEY__ DESC";
+    when { Ok(rows) <- mapper.#events.rows(mapper.#target, sql, source.params) } else { Err(reason) -> Err(reason) };
+    grouped[__MODEL__Record](rows, keys.length(), decode).
+
+/** Count filtered children in one statement, returning zero for empty slots. */
+pub (mapper: __MODEL__Mapper) count_for_subjects(keys: List[__MODEL__SubjectKey], matching: List[__MODEL__Filter] = []): Result[List[Int], Error] ->
+    when { false <- keys.is_empty() } else { _ -> Ok([]) };
+    let source = subject_source(mapper, keys, matching);
+    let sql = "SELECT k.slot AS __slot, count(s.__KEY__) AS __total" + source.sql + " GROUP BY k.slot ORDER BY k.slot DESC";
+    when { Ok(rows) <- mapper.#events.rows(mapper.#target, sql, source.params) } else { Err(reason) -> Err(reason) };
+    counts_by_slot(rows, keys.length()).
+
+/** Reconstruct the same one-branch JSON object as subject_slot. The database
+ * constraint requires exactly one non-null reference. Keep filters scoped. */
+subject_metrics(column: String, matching: List[__MODEL__Filter]): Deferred ->
+    let sql = "SELECT jsonb_strip_nulls(jsonb_build_object(__SUBJECT_OWNERS__)) AS __owner, "
+        + column + " AS __metric FROM public.__TABLE__ WHERE __SCOPE_COLUMN__ = $1";
+    Deferred((params: List[Json]) -> conditions(matching, {sql: sql, params: params})).
+
+/** Count matching children and summarize non-null integers by subject.
+ * Use exact() on the report to preserve totals beyond the Int range. */
+pub (field: __MODEL__Column[Int]) stats_for_subjects(matching: List[__MODEL__Filter] = []): Report[__MODEL__SubjectKey, NumberStats] ->
+    RelatedStats.numbers[__MODEL__SubjectKey](subject_metrics(field.#source, matching)).
+
+/** Count matching children by subject and find the smallest and largest
+ * non-null text values. Empty and all-null groups have no extrema. */
+pub (field: __MODEL__Column[String]) stats_for_subjects(matching: List[__MODEL__Filter] = []): Report[__MODEL__SubjectKey, TextStats] ->
+    RelatedStats.text[__MODEL__SubjectKey](subject_metrics(field.#source, matching)).
+
+/** Summarize mixed subject keys in one scoped statement on this mapper.
+ * Preserve input order and repeats. Missing and foreign keys have zero
+ * children. Empty input skips SQL. Query and decoding errors propagate. */
+pub (mapper: __MODEL__Mapper) load_subject_stats[V](keys: List[__MODEL__SubjectKey], report: Report[__MODEL__SubjectKey, V]): Result[List[Measured[__MODEL__SubjectKey, V]], Error] ->
+    let ids = subject_ids(mapper, keys);
+    report.load(mapper.#target, mapper.#events, Json.encode(mapper.#scope), keys, ids).
+
+/** Serialize the selected branch with its target's public projection only.
+ * A target without a public projection yields JSON null. No SQL runs. */
+pub public_subject(subject: __MODEL__Subject): Json ->
+    case subject {
+        __SUBJECT_PUBLIC__
+    }.
+
+/** Return JSON null for an unloaded or filtered subject. The serializer
+ * never fetches a missing target or emits the raw relationship record. */
+pub (item: __MODEL__Relations) subject_json(): Json ->
+    case item.subject() { Some(value) -> public_subject(value); None -> Json.null() }.
+__SUBJECT_FACTORY__
+/** A draft for any subject branch. Only the supplied subject key can
+ * populate the mutually exclusive references. */
+pub struct __MODEL__ForSubject { #fields: List[Assignment] }.
+
+/** Construct a draft independent of the parent type. */
+pub constructor __MODEL__ForSubject {
+    /** Supply required non-subject values and retain database defaults. */
+    (__CHILD_REQUIRED__): __MODEL__ForSubject ->
+        __MODEL__ForSubject { #fields: [__CHILD_INITIAL__] }
+}.
+__CHILD_SETTERS__
+/** Bind a single branch, including its scope, without loading the parent. */
+pub (draft: __MODEL__ForSubject) relate_subject(subject: __MODEL__SubjectKey): __MODEL__Insert ->
+    case subject {
+        __SUBJECT_BINDINGS__
+    }.
+
+/** Resolve the scope without decoding a wire representation or issuing SQL. */
+subject_scope(subject: __MODEL__SubjectKey): __SCOPE_TYPE__ ->
+    case subject {
+        __SUBJECT_SCOPES__
+    }.
+
+/** Rotate stored subject keys by sequence and insert all branches together.
+ * A foreign candidate rejects the entire rotation before drafts run.
+ * Branches receive the selected parent before ordinary creation listeners.
+ * A changed reference or callback failure rolls back the graph. */
+pub (hooks: __MODEL__Creation) reuse_subjects(storage: Session, scope: __SCOPE_TYPE__,
+    parents: Parents[__MODEL__SubjectKey], factory: Factory[__MODEL__ForSubject],
+    count: Int = 1, start: Int = 1,
+    branches: List[FactoryBranch[__MODEL__SubjectKey, __MODEL__Record]] = []): Result[List[__MODEL__Record], FactoryError | Error] ->
+    when { [] <- [key | key <- parents.values(), subject_scope(key) != scope] }
+    else { _ -> Err(Error(InvalidParentScope, "Subject belongs to a different scope")) };
+    when { Ok(rows) <- parents.drafts(factory, count, start) } else { Err(reason) -> Err(reason) };
+    case hooks.create_graph(storage, [row.draft.relate_subject(row.parent) | row <- rows],
+        (session: Session, stored: List[__MODEL__Record]) ->
+            PostgresRelationships.share_parents[__MODEL__SubjectKey, __MODEL__Record](session,
+                [row.parent | row <- rows], stored, (key: __MODEL__SubjectKey, record: __MODEL__Record) -> record.value.subject_key() == Some(key), branches)) {
+        Ok(records) -> Ok(records);
+        Err(reason) -> Err(reason)
+    }.

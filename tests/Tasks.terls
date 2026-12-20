@@ -1,0 +1,81 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import std.io.{Directory, File}.
+import std.vm.Process.
+import turlo.runtime.Tasks.
+import turlo.runtime.Tasks.{InvalidParallelism, TaskExpired}.
+import turlo.runtime.Work.
+import turlo.runtime.Work.Budget.
+
+double(value: Int, budget: Budget): Result[Int, Error] ->
+    _ <- Process.sleep(Process.timer(5 - value));
+    Ok(value * 2).
+
+type Refused.
+
+/** Neither callback can finish alone. The second releases the first. */
+await_marker(path: String, budget: Budget): Bool ->
+    if {
+        File.exists(path) -> true;
+        not budget.active() -> false;
+        _ -> _ <- Process.yield_now(); await_marker(path, budget)
+    }.
+
+barrier(path: String, value: Int, budget: Budget): Result[String, Error] ->
+    if {
+        value == 1 -> assert(File.append_text(path + "/started", "1") == Ok(Unit));
+            assert(await_marker(path + "/ready", budget));
+            Ok("first");
+        value == 2 -> assert(await_marker(path + "/started", budget));
+            assert(not File.exists(path + "/third"));
+            assert(File.append_text(path + "/ready", "2") == Ok(Unit));
+            Ok("second");
+        _ -> assert(File.append_text(path + "/third", "3") == Ok(Unit));
+            assert(File.exists(path + "/ready"));
+            Ok("third")
+    }.
+
+overlap(): Bool ->
+    when {
+        Ok(scope) <- Tasks.parallel(2);
+        Ok(budget) <- Work.within_ms(3000);
+        Ok(path) <- Directory.create_temporary("turlo-parallel")
+    } else { _ -> false };
+    let result = scope.map([1,2,3], budget, (value: Int, current: Budget) -> barrier(path, value, current));
+    let removed = Directory.remove_all(path);
+    removed == Ok(Unit) and result == Ok(["first", "second", "third"]).
+
+reject(value: Int, budget: Budget): Result[Int, Error] ->
+    if {
+        value == 1 -> Err(Error(Refused, "first"));
+        _ -> double(value, budget)
+    }.
+
+waiting(value: Int, budget: Budget): Result[Int, Error] ->
+    let _wait = Process.receive[Int]();
+    Ok(value).
+
+check(): Bool ->
+    when {
+        Err(Error {code: InvalidParallelism, message: _}) <- Tasks.parallel(0);
+        Ok(budget) <- Work.within_ms(3000);
+        Ok(scope) <- Tasks.parallel(2);
+        Ok([]) <- scope.map[Int, Int](List[Int](), budget, double);
+        Ok(values) <- scope.map[Int, Int]([1,2,3,4], budget, double);
+        true <- values == [2,4,6,8];
+        _ <- println("Parallel map and ordering passed");
+        Err(Error {code: Refused, message: "first"}) <- scope.map[Int, Int]([1,2,3], budget, reject);
+        _ <- println("Sibling cancellation passed");
+        Ok(short) <- Work.within_ms(50);
+        Err(Error {code: TaskExpired, message: _}) <- scope.map[Int, Int]([1,2], short, waiting);
+        _ <- println("Deadline passed");
+        Ok(again) <- scope.map[Int, Int]([4], budget, double)
+    } else { _ -> false };
+    again == [8].
+
+assert(check());
+assert(overlap());
+println("Caller reuse, two concurrent callbacks and bounded admission passed").

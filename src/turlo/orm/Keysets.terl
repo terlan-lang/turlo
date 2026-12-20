@@ -1,0 +1,98 @@
+/** Bounded, exclusive cursor traversal for generated model queries. */
+module turlo.orm.Keysets.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import turlo.orm.Pagination.{InvalidChunkSize, InvalidPageResult}.
+
+/** Visible rows in query order with exclusive boundaries for both directions. */
+pub type Window[Item, Marker] = {data: List[Item], previous: Option[Marker], next: Option[Marker]}.
+
+/** A cursor was built for a different scope or ordering. */
+pub type IncompatibleCursor.
+
+/** Reserve a lookahead row before dispatching any storage operation. */
+pub fetch_limit(size: Int): Result[Int, Error] ->
+    when { true <- size > 0; Some(limit) <- size.checked_add(1) }
+    else { _ -> Err(Error(InvalidChunkSize, "Keyset size must be positive with room for lookahead")) };
+    Ok(limit).
+
+/** Trim a lookahead row in scan order and expose both boundaries in query order.
+ * A resumed scan can return toward its starting point using the first visible item.
+ * An empty result has no boundaries.
+ */
+pub window[Item, Marker](size: Int, rows: List[Item], position: (Item) -> Marker,
+    resumed: Bool = false, backward: Bool = false): Result[Window[Item, Marker], Error] ->
+    when { Ok(limit) <- fetch_limit(size) } else { Err(reason) -> Err(reason) };
+    when { true <- rows.length() <= limit }
+    else { _ -> Err(Error(InvalidPageResult, "Too many keyset rows")) };
+    when { [first | _] <- rows }
+    else { _ -> Ok({data: [], previous: None, next: None}) };
+    let back = if { resumed -> Some(position(first)); _ -> None };
+    let visible = trim[Item, Marker](rows, size, position, []);
+    if {
+        backward -> Ok({data: visible.data, previous: visible.more, next: back});
+        _ -> Ok({data: reverse[Item](visible.data, []), previous: back, next: visible.more})
+    }.
+
+/** Accumulate visible items in reverse scan order, dropping only the lookahead. */
+trim[Item, Marker](rows: List[Item], remaining: Int, position: (Item) -> Marker,
+    seen: List[Item]): {data: List[Item], more: Option[Marker]} ->
+    case rows {
+        [] -> {data: seen, more: None};
+        [head | tail] -> if {
+            remaining == 1 and not tail.is_empty() -> {data: [head | seen], more: Some(position(head))};
+            _ -> trim[Item, Marker](tail, remaining - 1, position, [head | seen])
+        }
+    }.
+
+/** Restore the requested order after a forward scan. */
+reverse[Item](items: List[Item], seen: List[Item]): List[Item] ->
+    case items { [] -> seen; [head | tail] -> reverse[Item](tail, [head | seen]) }.
+
+/** Visit nonempty batches in keyset order. Stop on the first failure or when the
+ * consumer returns false. The result counts all delivered items including the last batch.
+ */
+pub chunks[Item, Marker](size: Int, read: (Option[Marker]) -> Result[Window[Item, Marker], Error],
+    visit: (List[Item]) -> Result[Bool, Error]): Result[Int, Error] ->
+    when { Ok(_) <- fetch_limit(size) } else { Err(reason) -> Err(reason) };
+    walk[Item, Marker](size, read, (items: List[Item]) ->
+        when { Ok(more) <- visit(items) } else { Err(reason) -> Err(reason) };
+        Ok({count: items.length(), more: more}), None, 0).
+
+/** A visitor may finish before reaching the end of a fetched window. */
+type Progress = {count: Int, more: Bool}.
+
+/** Visit records individually in keyset order. A false result includes the
+ * current record in the count and stops immediately. Errors propagate without
+ * another read. The reader owns the scope, filters and exclusive boundary. */
+pub each[Item, Marker](size: Int, read: (Option[Marker]) -> Result[Window[Item, Marker], Error],
+    visit: (Item) -> Result[Bool, Error]): Result[Int, Error] ->
+    when { Ok(_) <- fetch_limit(size) } else { Err(reason) -> Err(reason) };
+    walk[Item, Marker](size, read, (items: List[Item]) -> deliver[Item](items, visit, 0), None, 0).
+
+/** Stop inside the current window without visiting its remaining rows. */
+deliver[Item](items: List[Item], visit: (Item) -> Result[Bool, Error], count: Int): Result[Progress, Error] ->
+    when { [item | rest] <- items } else { _ -> Ok({count: count, more: true}) };
+    when { Ok(more) <- visit(item) } else { Err(reason) -> Err(reason) };
+    if {
+        more -> deliver[Item](rest, visit, count + 1);
+        _ -> Ok({count: count + 1, more: false})
+    }.
+
+/** Advance only after the current batch succeeds. Never request a trailing empty window. */
+walk[Item, Marker](size: Int, read: (Option[Marker]) -> Result[Window[Item, Marker], Error],
+    visit: (List[Item]) -> Result[Progress, Error], cursor: Option[Marker], delivered: Int): Result[Int, Error] ->
+    when { Ok(batch) <- read(cursor) } else { Err(reason) -> Err(reason) };
+    let count = batch.data.length();
+    let valid = case batch.next { None -> count <= size; Some(_) -> count == size };
+    when { true <- valid }
+    else { _ -> Err(Error(InvalidPageResult, "Invalid keyset window")) };
+    when { true <- count > 0 } else { _ -> Ok(delivered) };
+    when { Ok(progress) <- visit(batch.data) } else { Err(reason) -> Err(reason) };
+    when { Some(total) <- delivered.checked_add(progress.count) }
+    else { _ -> Err(Error(InvalidPageResult, "Keyset delivery count overflow")) };
+    when { true <- progress.more; Some(_) <- batch.next } else { _ -> Ok(total) };
+    walk[Item, Marker](size, read, visit, batch.next, total).

@@ -1,0 +1,62 @@
+
+/** Derive accepted body fields and OpenAPI from the model's write declaration. */
+write_fields(): List[WriteField] ->
+    [__WRITE_FIELDS__].
+
+/** Authorize the parent and apply only caller-writable fields. Return database defaults. */
+pub store[Guard](guard: ScopePolicy[Guard], storage: Session, request: Request): Response ->
+    store_with(guard, storage, request, __MODEL__NoEvent()).
+
+/** Validate the request before running the insert and its listener on one connection. */
+pub store_with[Guard, Listener](guard: ScopePolicy[Guard], storage: Session, request: Request,
+    listener: Created[Listener, __MODEL__Record]): Response ->
+    when { Ok(parent) <- Members.authorized_scope(guard, request, "__SCOPE__");
+        Ok(input) <- WriteRequests.create(request, write_fields()) }
+    else { Err(response) -> response };
+    case create_with(storage, parent, New__MODEL__ { #fields: input.fields }, listener) {
+        Err(_) -> Members.storage_failure();
+        Ok(record) -> Response().with_status(201).json(public_json(record))
+    }.
+
+/** PATCH and DELETE use the same authorized key and optimistic revision check. */
+modify[Guard, Edit, Removal](label: String, guard: ScopePolicy[Guard], storage: Session, request: Request, deleting: Bool,
+    edit: Updated[Edit, __MODEL__Record], removal: Deleted[Removal, __MODEL__Record]): Response ->
+    when { Ok(key) <- route_key(label, guard, request);
+        Ok(input) <- WriteRequests.edit(request, write_fields(), deleting) }
+    else { Err(response) -> response };
+    let result = if {
+        deleting -> delete_with(storage, key, input.revision, removal);
+        _ -> update_with(storage, key, input.revision, __MODEL__Change { #fields: input.fields, #increments: [] }, edit)
+    };
+    case result {
+        Err(error) -> WriteRequests.failure(label, error);
+        Ok(record) -> Response().json(public_json(record))
+    }.
+
+/** Describe the member write and its projected snapshot, including the removed row on DELETE. */
+modify_operation(label: String, deleting: Bool): Json ->
+    let action = if { deleting -> "destroy"; _ -> "update" };
+    member_operation(label, action + label, WriteRequests.edit_errors(label, "__KEY__"))
+        .put("requestBody", WriteRequests.edit_body(write_fields(), deleting)).
+
+/** Explicitly register all five actions. Use collection for read-only access. */
+pub crud[Guard](prefix: String, label: String, guard: ScopePolicy[Guard], storage: Session): Resource ->
+    crud_with(prefix, label, guard, storage, __MODEL__NoEvent()).
+
+/** Register all five actions with an application-supplied transactional creation listener. */
+pub crud_with[Guard, Listener](prefix: String, label: String, guard: ScopePolicy[Guard], storage: Session,
+    listener: Created[Listener, __MODEL__Record]): Resource ->
+    crud_listening(prefix, label, guard, storage, listener, __MODEL__NoEvent(), __MODEL__NoEvent()).
+
+/** Register transactional insert, update and delete listeners for the generated resource.
+ * Pass __MODEL__NoEvent() for operations that have no dependent writes.
+ */
+pub crud_listening[Guard, Insert, Edit, Removal](prefix: String, label: String, guard: ScopePolicy[Guard], storage: Session,
+    listener: Created[Insert, __MODEL__Record], edit: Updated[Edit, __MODEL__Record], removal: Deleted[Removal, __MODEL__Record]): Resource ->
+    collection(prefix, label, guard, storage)
+        .store((request: Request) -> store_with(guard, storage, request, listener),
+            () -> WriteRequests.store_operation(label, "__SCOPE__", write_fields(), public_schema()))
+        .update((request: Request) -> modify(label, guard, storage, request, false, edit, removal),
+            () -> modify_operation(label, false))
+        .destroy((request: Request) -> modify(label, guard, storage, request, true, edit, removal),
+            () -> modify_operation(label, true)).

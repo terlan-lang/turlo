@@ -1,0 +1,19 @@
+{
+  "name": "turlo-tasks-client",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "contracts": "mkdir -p _build && (cd .. && ../../bin/turlo openapi export) > _build/openapi.json && openapi-typescript _build/openapi.json -o _build/api.d.ts",
+    "check": "tsc --strict --noEmit --module nodenext --target es2022 --allowImportingTsExtensions client.ts contract.test.ts",
+    "test": "node --experimental-strip-types contract.test.ts"
+  },
+  "dependencies": {
+    "openapi-fetch": "0.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "ajv": "^8.17.1",
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
+  }
+}

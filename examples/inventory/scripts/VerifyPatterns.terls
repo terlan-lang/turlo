@@ -1,0 +1,83 @@
+#!/usr/bin/env -S terlc run
+/** Verify bound LIKE predicates, grouping, escaping and SQL NULL semantics. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{NewProduct, ProductFilter}.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.Unit.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Patterns.
+import turlo.orm.Patterns.{CaseSensitive, IgnoreCase}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** The scope and each predicate occupy separate bound slots. */
+type Trace.
+impl QueryListener for Trace {
+    (_trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(event.parameter_count == 4);
+        assert(event.sql.contains("quantity > ($2)"));
+        assert(event.sql.contains("(product_description)::text ILIKE $3"));
+        assert(event.sql.contains("(code)::text NOT LIKE $4"));
+        assert(not event.sql.contains("Sam's") and not event.sql.contains("foreign"));
+        Unit.
+}.
+
+matches(pool: Pool, predicate: ProductFilter, expected: List[String]): Bool ->
+    let items = Product.bind(pool, "patterns").query().filter(predicate);
+    when { Ok(actual) <- items.select(Product.column_code()) } else { _ -> false };
+    actual == expected.
+
+verify(pool: Pool): Bool ->
+    let items = Product.bind(pool, "patterns");
+    let outside = Product.bind(pool, "foreign");
+    let label = Product.field_description();
+    let code = Product.field_code();
+    let special = "50%_\\ Sam's";
+    when {
+        Ok(_) <- Warehouse.bind(pool, "patterns").create(NewWarehouse("home", "Home"));
+        Ok(_) <- Warehouse.bind(pool, "foreign").create(NewWarehouse("home", "Home"));
+        Ok(_) <- outside.create(NewProduct("z", "home").with_description(Some("Red mug")));
+        Ok(_) <- items.create(NewProduct("a", "home").with_description(Some("Red mug")));
+        Ok(_) <- items.create(NewProduct("b", "home").with_description(Some("red mugs")));
+        Ok(_) <- items.create(NewProduct("c", "home").with_description(Some("Red rug")));
+        Ok(_) <- items.create(NewProduct("d", "home").with_description(Some(special)));
+        Ok(_) <- items.create(NewProduct("e", "home").with_description(None));
+        Ok(_) <- items.create(NewProduct("f", "home").with_description(Some("")))
+    } else { _ -> false };
+    when {
+        true <- matches(pool, label.like("Red _ug"), ["a", "c"]);
+        true <- matches(pool, label.like("Red m%", CaseSensitive), ["a"]);
+        true <- matches(pool, label.like("Red m%", IgnoreCase), ["a", "b"]);
+        true <- matches(pool, label.not_like("Red%"), ["b", "d", "f"]);
+        true <- matches(pool, label.not_like("Red%", IgnoreCase), ["d", "f"]);
+        true <- matches(pool, label.like(""), ["f"]);
+        true <- matches(pool, label.not_like("%"), []);
+        true <- matches(pool, label.like("%"), ["a", "b", "c", "d", "f"]);
+        true <- matches(pool, label.like(Patterns.literal(special)), ["d"]);
+        true <- matches(pool, label.like("%" + Patterns.literal("%_\\") + "%"), ["d"]);
+        true <- matches(pool, Product.contains_description("%_"), ["d"]);
+        true <- matches(pool, code.like("c").or_where(label.like("Red m%")), ["a", "c"]);
+        true <- matches(pool, code.like("e").or_where(label.not_like("red%", IgnoreCase)), ["d", "e", "f"]);
+        true <- matches(pool, label.not_like("Red%").or_where(Product.by_description(None)), ["b", "d", "e", "f"]);
+        true <- label.like("x").same_as(label.like("x", CaseSensitive));
+        false <- label.like("x").same_as(label.like("x", IgnoreCase));
+        false <- label.like("x").same_as(label.not_like("x"))
+    } else { _ -> false };
+    let tracked = items.observing(QueryEvents().listen(Trace));
+    let alternatives = label.like("%Sam's", IgnoreCase).or_where(code.not_like("_"));
+    when {
+        Ok(1) <- tracked.query().filter(Product.field_quantity().greater_than(-1)).filter(alternatives).count()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) } else { _ -> false };
+    verify(pool).
+
+assert(run());
+println("Bound LIKE, NOT LIKE, ILIKE, NOT ILIKE, wildcard escaping, grouping, NULL and scope checks passed").

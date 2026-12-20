@@ -1,0 +1,168 @@
+/** In-process feature testing against a real Turlo router, service graph and command registry. */
+module turlo.testing.Testing.
+
+import std.collections.List.
+import std.core.{Error, Int, Option, Result, String, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.data.Json.JsonEncodable.
+import std.http.{Request, Response, Router}.
+import turlo.foundation.Application.App.
+import turlo.testing.TestClient.TestClient.
+
+/** A test-owned instant in seconds. The initial instant is supplied by the suite. */
+pub struct FrozenClock { seconds: Int }.
+
+/** Advance without sleeping or changing the host clock. Reject negative steps and overflow. */
+pub (clock: FrozenClock) advance(seconds: Int): Option[FrozenClock] ->
+    when { true <- seconds >= 0; Some(next) <- clock.seconds.checked_add(seconds) } else { _ -> None };
+    Some(FrozenClock(seconds = next)).
+
+/** A host-only test cookie, optionally expiring on the browser's controlled clock. */
+struct StoredCookie { name: String, value: String, path: String, expires: Option[Int] }.
+
+/** One HTTPS test origin. Keep the returned browser after each response to retain cookie changes. */
+pub struct Browser { #client: TestClient, #token: String, #jar: List[StoredCookie], clock: FrozenClock }.
+
+/** Start an anonymous caller without credentials or cookies. */
+pub constructor Browser {
+    /** Bind an in-process router and choose a starting timestamp in seconds. */
+    (router: Router, now: Int = 0): Browser ->
+        Browser { #client: TestClient(router), #token: "", #jar: [], clock: FrozenClock(seconds = now) }
+}.
+
+/** Use the supplied test credential through the real Authorization header. Empty clears the header. */
+pub (browser: Browser) bearer(token: String): Browser ->
+    Browser { #client: browser.#client, #token: token, #jar: browser.#jar, clock: browser.clock }.
+
+/** Reset credentials and cookies without replacing the application's services or clock. */
+pub (browser: Browser) guest(): Browser ->
+    Browser { #client: browser.#client, #token: "", #jar: [], clock: browser.clock }.
+
+/** Check expiry at equality as well as after the deadline. */
+live(cookie: StoredCookie, now: Int): Bool ->
+    case cookie.expires { None -> true; Some(end) -> end > now }.
+
+/** Move only this browser forward and discard expired cookies permanently. */
+pub (browser: Browser) advance(seconds: Int): Option[Browser] ->
+    when { Some(next) <- browser.clock.advance(seconds) } else { _ -> None };
+    let kept = [cookie | cookie <- browser.#jar, live(cookie, next.seconds)];
+    Some(Browser { #client: browser.#client, #token: browser.#token, #jar: kept, clock: next }).
+
+/** Find a named cookie attribute without changing its value's case. */
+attribute(parts: List[String], name: String): Option[String] ->
+    when { [part | rest] <- parts } else { _ -> None };
+    case part.trim().split_once("=") {
+        Some({key, value}) -> if { key.lowercase() == name -> Some(value); _ -> attribute(rest, name) };
+        None -> attribute(rest, name)
+    }.
+
+/** Use the directory containing the request when the server omits Path. */
+directory(path: String, index: Int): String ->
+    if {
+        index <= 0 -> "/";
+        path.utf8_byte_at(index) == 47 -> path.utf8_slice(0, index);
+        _ -> directory(path, index - 1)
+    }.
+
+/** Apply Max-Age on the test clock. Session cookies persist until the caller resets the browser. */
+expiry(attributes: List[String], now: Int): Option[Int] ->
+    when { Some(text) <- attribute(attributes, "max-age"); Some(delta) <- Int.from_string(text) }
+    else { _ -> None };
+    if { delta <= 0 -> Some(now); _ -> now.checked_add(delta) }.
+
+/** Replace or remove a single host-only cookie by its exact name and path. */
+store(jar: List[StoredCookie], line: String, path: String, now: Int): List[StoredCookie] ->
+    when {
+        [pair | attributes] <- line.split(";");
+        Some({name, value}) <- pair.trim().split_once("=");
+        true <- name != "";
+        None <- attribute(attributes, "domain")
+    } else { _ -> jar };
+    let scope = case attribute(attributes, "path") {
+        Some(scope) where scope.starts_with("/") -> scope;
+        _ -> directory(path, path.byte_size() - 1)
+    };
+    let remaining = [item | item <- jar, item.name != name or item.path != scope];
+    let cookie = StoredCookie(name = name, value = value, path = scope, expires = expiry(attributes, now));
+    if { live(cookie, now) -> [cookie | remaining]; _ -> remaining }.
+
+/** Apply every Set-Cookie value in response order. */
+remember(jar: List[StoredCookie], lines: List[String], path: String, now: Int): List[StoredCookie] ->
+    case lines {
+        [] -> jar;
+        [line | rest] -> remember(store(jar, line, path, now), rest, path, now)
+    }.
+
+/** Match complete path segments, including the cookie's own path. */
+matches(path: String, scope: String): Bool ->
+    path == scope or (path.starts_with(scope) and (scope.ends_with("/") or path.starts_with(scope + "/"))).
+
+/** One response and the browser state for the next request. */
+pub struct Visit { response: Response, next: Browser }.
+
+/** Dispatch through ordinary middleware. Supply paths with optional query strings and encoded request bodies. */
+pub (browser: Browser) request(method: String, target: String, body: String = "", headers: List[{String, String}] = []): Visit ->
+    let split = case target.split_once("?") { Some(parts) -> parts; None -> {target, ""} };
+    let {path, query} = split;
+    let cookies = [item.name + "=" + item.value | item <- browser.#jar, matches(path, item.path)];
+    let with_auth = if {
+        browser.#token == "" -> headers;
+        _ -> headers.concat([{"authorization", "Bearer " + browser.#token}])
+    };
+    let outgoing = if {
+        cookies.is_empty() -> with_auth;
+        _ -> with_auth.concat([{"cookie", String.join(cookies, "; ")}])
+    };
+    let response = browser.#client.send(Request(method = method, path = path, query_string = query, body = body, headers = outgoing));
+    let jar = remember(browser.#jar, response.header_values("set-cookie"), path, browser.clock.seconds);
+    Visit(response = response, next = Browser { #client: browser.#client, #token: browser.#token, #jar: jar, clock: browser.clock }).
+
+/** Issue one GET through the current browser. */
+pub (browser: Browser) get(path: String): Visit -> browser.request("GET", path).
+
+/** Submit a JSON-encodable value with the correct media type. */
+pub (browser: Browser) post(path: String, value: JsonEncodable): Visit ->
+    browser.request("POST", path, Json.encode(value).to_string(), [{"content-type", "application/json"}]).
+
+/** Check the HTTP status in a Terlan assertion. */
+pub (visit: Visit) status(expected: Int): Bool -> visit.response.status_code() == expected.
+
+/** Traverse JSON objects and zero-based array offsets. A missing value differs from JSON null. */
+lookup(value: Json, parts: List[String]): Option[Json] ->
+    when { [part | rest] <- parts } else { _ -> Some(value) };
+    case value.get(part) {
+        Ok(field) -> lookup(field, rest);
+        Err(_) -> when { Some(index) <- Int.from_string(part); true <- index >= 0; Ok(item) <- value.at(index) }
+            else { _ -> None };
+            lookup(item, rest)
+    }.
+
+/** Read a dotted JSON path. The empty path selects the whole response. */
+pub (visit: Visit) json(path: String = ""): Option[Json] ->
+    when { Some(text) <- visit.response.body_text(); Ok(value) <- Json.parse(text) } else { _ -> None };
+    if { path == "" -> Some(value); _ -> lookup(value, path.split(".")) }.
+
+/** Compare a selected JSON value against the encoded expectation, preserving JSON types. */
+pub (visit: Visit) json_is(path: String, expected: JsonEncodable): Bool ->
+    when { Some(value) <- visit.json(path) } else { _ -> false };
+    value.to_string() == Json.encode(expected).to_string().
+
+/** Look for the field and code on the same validation error. */
+contains_error(errors: Json, field: String, code: String, index: Int): Bool ->
+    when { Ok(entry) <- errors.at(index) } else { _ -> false };
+    case entry.string_fields(["field", "code"]) {
+        Ok([Some(name), Some(reason)]) where name == field and reason == code -> true;
+        _ -> contains_error(errors, field, code, index + 1)
+    }.
+
+/** Require a 422 validation envelope with a matching field and machine-readable code. */
+pub (visit: Visit) invalid(field: String, code: String): Bool ->
+    when { true <- visit.status(422); true <- visit.json_is("error", "invalid_fields"); Some(errors) <- visit.json("errors") }
+    else { _ -> false };
+    contains_error(errors, field, code, 0).
+
+/** Dispatch a registered application command and match its exit status. Lookup or handler errors fail the check. */
+pub exits[S](app: App[S], name: String, arguments: List[String], status: Int): Bool ->
+    case app.dispatch(name, arguments) { Ok(value) -> value == status; Err(_) -> false }.

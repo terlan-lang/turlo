@@ -1,0 +1,233 @@
+#!/usr/bin/env -S terlc run
+/** Verify direct factory writes and affected counts without returning model rows. */
+import inventory.{Product, Warehouse, Stock, Profile, Delivery}.
+import inventory.Delivery.NewDelivery.
+import turlo.orm.Temporal.ReferenceTime.
+import turlo.orm.Timestamps.Timestamp.
+import inventory.Product.NewProduct.
+import inventory.Warehouse.NewWarehouse.
+import inventory.Stock.NewStock.
+import inventory.Profile.NewProfile.
+import postgres.Driver.connect.
+import std.core.{Unit, Result, Error}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, transaction, batch_execute}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{Session, PooledSession, TransactionSession}.
+import turlo.orm.Factories.{Factory, Fake, Choices, Numbers, UniqueExhausted, InvalidRange, InvalidSeed, InvalidCount, InvalidStart, SequenceOverflow, IncompleteBatch}.
+import turlo.orm.Factories.{Codes, Decimal, Decimals, Floats, ScaleOverflow, Fixtures}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryListener}.
+
+struct Trace { path: String }.
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** PostgreSQL may report a successful statement even when a trigger skips a row. */
+recover(connection: Connection, products: Factory[NewProduct]): Result[Unit, Error] ->
+    let storage = TransactionSession(connection);
+    let items = Product.bind(connection, "bulk-factory");
+    when {
+        Ok(1) <- Product.insert_many_in(storage, "bulk-factory", products, 1, 9);
+        Err(_) <- Product.insert_many_in(storage, "bulk-factory", products, 2, 8);
+        Ok(None) <- items.find("secret8");
+        Ok(_) <- batch_execute(connection,
+            "CREATE FUNCTION skip_factory() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'; "
+            + "CREATE TRIGGER skip_factory BEFORE INSERT ON products FOR EACH ROW "
+            + "WHEN (NEW.code = 'secret7') EXECUTE FUNCTION skip_factory()");
+        Err(Error {code: IncompleteBatch, message: _}) <- Product.insert_many_in(storage, "bulk-factory", products, 2, 6);
+        Ok(None) <- items.find("secret6");
+        Ok(None) <- items.find("secret7");
+        Ok(_) <- batch_execute(connection, "DROP TRIGGER skip_factory ON products; DROP FUNCTION skip_factory()");
+        Ok(1) <- Product.insert_many_in(storage, "bulk-factory", products, 1, 10)
+    } else { _ -> Err(Error(IncompleteBatch, "Expected savepoint recovery")) };
+    Ok(Unit).
+
+/** Substitute field sources without changing how a product draft is built. */
+inventory(depots: Factory[String], quantities: Factory[Int]): Factory[NewProduct] ->
+    depots.combine(quantities, (fake: Fake, depot: String, quantity: Int) ->
+        NewProduct(fake.numbered("unit"), depot).with_quantity(quantity)).
+
+/** Check provider bounds before storage and resume a split series in the same scope. */
+providers(pool: Pool): Bool ->
+    let storage = PooledSession(pool);
+    let sites = Choices("east", "west", "east").unique()
+        .map((fake: Fake, code: String) -> NewWarehouse(code, fake.numbered("Dock ")));
+    let products = Numbers(41, 43).unique().map((fake: Fake, sku: Int) ->
+        NewProduct("sku" + sku.to_string(), fake.choose("east", ["west"])).with_quantity(sku));
+    let invalid = Numbers(2, 1).cycle().map((fake: Fake, sku: Int) -> NewProduct(sku.to_string(), "east"));
+    let items = Product.bind(pool, "providers");
+    let depots = Choices("east", "west").sample(45);
+    let quantities = Numbers(1, 30).sample(46);
+    let sampled = inventory(depots, quantities);
+    let fixed = inventory(Choices("west").cycle(), Factory((fake: Fake) -> fake.sequence + 30));
+    when {
+        Err(InvalidSeed) <- Product.insert_many_in(Session(None), "providers", inventory(depots, Numbers(1, 30).sample(-1)), 2);
+        Err(UniqueExhausted) <- Warehouse.insert_many_in(Session(None), "providers", sites, 3);
+        Err(InvalidRange) <- Product.seed_in(Session(None), "providers", invalid, 1);
+        Ok(2) <- Warehouse.insert_many_in(storage, "providers", sites, 2);
+        Err(UniqueExhausted) <- Product.seed_in(storage, "providers", products, 4);
+        Ok(0) <- items.query().count();
+        Ok([_, _]) <- Product.seed_in(storage, "providers", products, 2);
+        Ok(1) <- Product.insert_many_in(storage, "providers", products, 1, 3);
+        Ok(Some(last)) <- items.find("sku43");
+        true <- last.value.quantity == 43;
+        Ok(3) <- items.query().count();
+        Ok([a, b]) <- Product.seed_in(storage, "providers", sampled, 2);
+        Ok(1) <- Product.insert_many_in(storage, "providers", sampled, 1, 3);
+        Ok(Some(c)) <- items.find("unit3");
+        true <- Ok([a.value.warehouse, b.value.warehouse, c.value.warehouse]) == depots.drafts(3);
+        true <- Ok([a.value.quantity, b.value.quantity, c.value.quantity]) == quantities.drafts(3);
+        Ok([d]) <- Product.seed_in(storage, "providers", fixed, 1, 4);
+        true <- d.value.warehouse == "west" and d.value.quantity == 34
+    } else { _ -> false };
+    true.
+
+/** Use the same application clock for seeded dispatch times and scoped SQL. */
+dispatches(pool: Pool, clock: ReferenceTime): Bool ->
+    let storage = PooledSession(pool);
+    let sent = clock.past(86400).sample(5).map((fake: Fake, time: Timestamp) -> NewDelivery(time));
+    let planned = clock.future(86400).sample(6).map((fake: Fake, time: Timestamp) -> NewDelivery(time));
+    let invalid = clock.past(-1).sample(1).map((fake: Fake, time: Timestamp) -> NewDelivery(time));
+    let rows = Delivery.bind(pool, "timed");
+    when {
+        Err(InvalidRange) <- Delivery.insert_many_in(Session(None), "timed", invalid, 1);
+        Ok(3) <- Delivery.insert_many_in(storage, "timed", sent, 3);
+        Ok([_, _]) <- Delivery.seed_in(storage, "timed", planned, 2);
+        Ok(3) <- rows.query([Delivery.sent_at().less_than(clock)]).count();
+        Ok(2) <- rows.query([Delivery.sent_at().greater_than(clock)]).count();
+        Ok([day]) <- clock.past(86400).dates().sample(0).drafts();
+        Ok(3) <- rows.query([Delivery.sent_at_on(day)]).count()
+    } else { _ -> false };
+    true.
+
+/** Preserve decimal precision in JSONB and replay the paired rating after reading. */
+prices(pool: Pool): Bool ->
+    let costs = Decimals(1, 9, 18).sample(12);
+    let ratings = Floats(0.0, 5.0).sample(31);
+    let profiles = costs.combine(ratings, (fake: Fake, cost: Decimal, rating: Float) ->
+        NewProfile(fake.numbered("offer"), Json.encode({price: cost.text(), rating: rating})));
+    let invalid = Decimals(1, 10, 18).sample(12)
+        .map((fake: Fake, cost: Decimal) -> NewProfile("unused", Json.encode(cost.text())));
+    when {
+        Err(ScaleOverflow) <- Profile.seed_in(Session(None), "prices", invalid, 2);
+        Ok(2) <- Profile.insert_many_in(PooledSession(pool), "prices", profiles, 2, 8);
+        Ok(Some(row)) <- Profile.bind(pool, "prices").find("offer9");
+        Ok(price) <- row.value.settings.get("price");
+        Ok(rating) <- row.value.settings.get("rating");
+        Ok([expected]) <- costs.drafts(1, 9);
+        Ok([score]) <- ratings.drafts(1, 9);
+        true <- price.as_string() == Ok(expected.text());
+        true <- rating.as_float() == Ok(score)
+    } else { _ -> false };
+    true.
+
+/** Join local vocabulary into descriptions while enumerating fixed-width keys. */
+catalog(pool: Pool): Bool ->
+    let storage = PooledSession(pool);
+    let scope = "bulk-factory-catalog";
+    let sites = Factory((fake: Fake) -> NewWarehouse("shelf", "Home"));
+    let words = Choices("blue", "clay").including(["mug", "white", "porcelain", "cup"]);
+    let labels = words.unique().join(3);
+    let products = Codes(4, "0123456789").unique().combine(labels, (fake: Fake, code: String, label: String) ->
+        NewProduct(code, "shelf").with_description(Some(label)));
+    when {
+        Err(UniqueExhausted) <- Product.seed_in(Session(None), scope, products, 3);
+        Ok(1) <- Warehouse.insert_many_in(storage, scope, sites, 1);
+        Ok([a]) <- Product.seed_in(storage, scope, products, 1);
+        true <- a.key.code == "0000" and a.value.description == Some("blue clay mug");
+        Ok(1) <- Product.insert_many_in(storage, scope, products, 1, 2);
+        Ok(Some(b)) <- Product.bind(pool, scope).find("0001");
+        true <- b.value.description == Some("white porcelain cup")
+    } else { _ -> false };
+    true.
+
+verify(pool: Pool, path: String): Bool ->
+    let storage = PooledSession(pool);
+    let scope = "bulk-factory";
+    let items = Product.bind(pool, scope);
+    let sites = Factory((fake: Fake) -> NewWarehouse(fake.numbered("w"), "Shelf"));
+    let products = Factory((fake: Fake) -> NewProduct(fake.numbered("secret"), "w1"))
+        .sequence((fake: Fake, row: NewProduct, i: Int) ->
+            if { i == 0 -> row; i == 1 -> row.with_description(None); _ -> row.with_description(Some("sensitive")) })
+        .after_making((row: NewProduct) -> row.with_quantity(17));
+    let links = Factory((fake: Fake) -> NewStock(fake.numbered("secret"), "w1"));
+    let profiles = Factory((fake: Fake) -> NewProfile(fake.numbered("p"), Json.encode({index: fake.sequence})));
+    assert(Product.insert_many_in(Session(None), scope, products, 0) == Ok(0));
+    assert(Product.insert_many_in(Session(None), scope, products, 1001) == Err(InvalidCount));
+    assert(Product.insert_many_in(Session(None), scope, products, 1, 0) == Err(InvalidStart));
+    assert(Product.insert_many_in(Session(None), scope, products, 2, 9223372036854775807) == Err(SequenceOverflow));
+    when { Ok(1) <- Warehouse.insert_many_in(storage, scope, sites, 1) }
+    else {
+        Err(Error {code: _, message: message}) -> _ <- println(message); false;
+        _ -> false
+    };
+    when {
+        Ok(3) <- Product.insert_many_in(storage.listen(Trace(path = path)), scope, products, 3, 2);
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 2 and sql.contains("12 INSERT INTO public.products");
+        false <- sql.contains("RETURNING") or sql.contains("secret") or sql.contains("sensitive") or sql.contains(scope);
+        Ok(Some(a)) <- items.find("secret2");
+        Ok(Some(b)) <- items.find("secret3");
+        Ok(Some(c)) <- items.find("secret4");
+        true <- a.value.description == Some("Unclassified") and b.value.description == None;
+        true <- c.value.description == Some("sensitive") and a.value.quantity == 17 and c.value.quantity == 17;
+        Ok(3) <- Stock.insert_many_in(storage, scope, links, 3, 2);
+        Ok(3) <- Stock.bind(pool, scope).query().count();
+        Ok(2) <- Profile.insert_many_in(storage, scope, profiles, 2);
+        Ok(Some(profile)) <- Profile.bind(pool, scope).find("p2");
+        Ok(index) <- profile.value.settings.get("index");
+        Ok(2) <- index.as_int();
+        Ok(Unit) <- transaction[Unit](pool, (connection) -> recover(connection, products));
+        Ok(5) <- items.query().count();
+        Ok(Some(_)) <- items.find("secret9");
+        Ok(Some(_)) <- items.find("secret10")
+    } else { _ -> false };
+    true.
+
+/** Keep product identifiers and random quantities on one sequence across depots. */
+stocked(depot: String, seed: Int): Factory[NewProduct] ->
+    inventory(Choices(depot).cycle(), Numbers(1, 30).sample(seed)).
+
+/** Switch providers between generated bulk and returning writes. Replaying
+ * the first batch must reach the original keys and leave stored rows intact. */
+series(pool: Pool): Bool ->
+    let storage = PooledSession(pool);
+    let samples = Fixtures("east", 46);
+    let scope = "series";
+    let items = Product.bind(pool, scope);
+    when {
+        Ok(2) <- Warehouse.insert_many_in(storage, scope, [NewWarehouse("east", "First"), NewWarehouse("west", "Second")]);
+        Ok(first) <- samples.take(stocked, 2);
+        Ok(2) <- Product.insert_many_in(storage, scope, first.values);
+        Ok(next) <- first.rest.with_provider("west").take(stocked);
+        Ok([c]) <- Product.create_many_in(storage, scope, next.values);
+        Ok(replay) <- samples.take(stocked, 2);
+        Err(_) <- Product.insert_many_in(storage, scope, replay.values);
+        Ok(3) <- items.query().count();
+        Ok(Some(a)) <- items.find("unit1");
+        Ok(Some(b)) <- items.find("unit2");
+        true <- c.key.code == "unit3" and c.value.warehouse == "west";
+        true <- a.value.warehouse == "east" and b.value.warehouse == "east";
+        true <- Numbers(1, 30).sample(46).drafts(3) == Ok([a.value.quantity, b.value.quantity, c.value.quantity])
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-direct")
+    } else { _ -> false };
+    let result = series(pool) and catalog(pool) and prices(pool) and dispatches(pool, ReferenceTime(0)) and providers(pool) and verify(pool, root + "/sql");
+    let removed = Directory.remove_all(root);
+    result and removed == Ok(Unit).
+
+assert(run());
+println("Direct factory counts, typed bounds, defaults, JSON, identities and savepoint recovery passed").

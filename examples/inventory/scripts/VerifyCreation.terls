@@ -1,0 +1,139 @@
+#!/usr/bin/env -S terlc run
+/** Verify typed draft access, ordered transformations and transactional preparation. */
+import inventory.{Warehouse, Product, Profile, Delivery}.
+import inventory.Warehouse.{NewWarehouse, WarehouseCreation, WarehouseRecord}.
+import inventory.Product.NewProduct.
+import inventory.Stock.
+import inventory.Stock.StockToWarehouse.
+import inventory.Profile.NewProfile.
+import inventory.Delivery.NewDelivery.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{PooledSession, TransactionSession, Creating, Created}.
+import turlo.orm.Records.Loaded.
+import turlo.orm.Timestamps.
+
+type Veto.
+type Unexpected.
+struct Step { suffix: String }.
+
+impl Creating[String, NewWarehouse] for Step {
+    (step: Step) creating(connection: Connection, scope: String, draft: NewWarehouse): Result[NewWarehouse, Error] ->
+        when {
+            Some(key) <- draft.depot();
+            Some(label) <- draft.label();
+            Ok(None) <- Warehouse.bind(connection, scope).find(key);
+            Ok(_) <- Warehouse.bind(connection, scope + step.suffix).create(NewWarehouse(key, label))
+        } else { _ -> Err(Error(Unexpected, "Preparation must precede insertion")) };
+        if {
+            label == "stop" -> Err(Error(Veto, "Rejected draft"));
+            _ -> Ok(draft.with_label(label + step.suffix))
+        }.
+}.
+
+impl Created[WarehouseRecord] for Step {
+    (step: Step) created(connection: Connection, record: WarehouseRecord): Result[Unit, Error] ->
+        when {
+            Ok(Some(found)) <- Warehouse.bind(connection, record.key.tenant).find(record.key.depot);
+            true <- found == record;
+            Ok(_) <- Warehouse.bind(connection, record.key.tenant + step.suffix).create(NewWarehouse(record.key.depot, record.value.label))
+        } else { _ -> Err(Error(Unexpected, "Expected stored record")) };
+        if {
+            record.key.depot == "reject" -> Err(Error(Veto, "Rejected snapshot"));
+            _ -> Ok(Unit)
+        }.
+}.
+
+/** Distinguish default, SQL NULL and JSON null. Preserve checked enum and timestamp inputs. */
+fields(): Bool ->
+    let profile = NewProfile("key", Json.encode({x: 1}));
+    let product = NewProduct("mug", "shelf");
+    when {
+        None <- profile.notes();
+        Some(None) <- profile.with_notes(None).notes();
+        Some(Some(document)) <- profile.with_notes(Some(Json.null())).notes();
+        true <- document.is_null();
+        Some(settings) <- profile.settings();
+        true <- settings.to_string() == Json.encode({x: 1}).to_string();
+        Some(team) <- Profile.visibility("team");
+        Some(label) <- profile.with_visibility(team).visibility();
+        true <- label == team;
+        Some(sent) <- Timestamps.parse("2026-01-02T10:00:00Z");
+        Some(instant) <- NewDelivery(sent).sent_at();
+        true <- instant == sent;
+        None <- product.quantity();
+        Some(0) <- product.with_quantity(0).quantity()
+    } else { _ -> false };
+    true.
+
+/** A rejected listener rolls back preparation and inserts but keeps earlier caller work. */
+recover(connection: Connection, hooks: WarehouseCreation): Result[Bool, Error] ->
+    let session = TransactionSession(connection);
+    when {
+        Ok(_) <- Warehouse.create_in(session, "prep-keep", NewWarehouse("prior", "Earlier"));
+        Err(reason) <- hooks.create_many_in(session, [{tenant: "prep", input: NewWarehouse("a", "A")},
+            {tenant: "prep", input: NewWarehouse("reject", "B")}]);
+        true <- reason.code == Veto;
+        Ok(0) <- Warehouse.bind(connection, "prep").query().count();
+        Ok(0) <- Warehouse.bind(connection, "prep1").query().count();
+        Ok(0) <- Warehouse.bind(connection, "prep3").query().count()
+    } else { _ -> Ok(false) };
+    Ok(true).
+
+/** The link uses the transformed key. A missing owner rolls back callbacks too. */
+related(pool: Pool, hooks: WarehouseCreation): Bool ->
+    let session = PooledSession(pool);
+    let places = Warehouse.bind(pool, "prepare-link");
+    let missing = StockToWarehouse(session, {project: "prepare-link", code: "missing"});
+    when {
+        Ok(_) <- places.create(NewWarehouse("main", "Home"));
+        Ok(owner) <- Product.bind(pool, "prepare-link").create(NewProduct("mug", "main"));
+        Err(_) <- missing.create_prepared(NewWarehouse("orphan", "Lost"), hooks);
+        Ok(None) <- places.find("orphan");
+        Ok(None) <- Warehouse.bind(pool, "prepare-link1").find("orphan");
+        Ok(None) <- Warehouse.bind(pool, "prepare-link3").find("orphan");
+        Ok([first, second]) <- StockToWarehouse(session, owner.key).create_many_prepared(
+            [NewWarehouse("west", "West"), NewWarehouse("east", "East")], hooks);
+        true <- first.value.label == "West12" and second.value.label == "East12";
+        Ok([[a], [b]]) <- Stock.bind(pool, "prepare-link").product_for_warehouse([first.key, second.key])
+    } else { _ -> false };
+    a.key == owner.key and b.key == owner.key.
+
+verify(pool: Pool): Bool ->
+    let session = PooledSession(pool);
+    let hooks = WarehouseCreation().prepare(Step(suffix = "1")).prepare(Step(suffix = "2")).listen(Step(suffix = "3"));
+    when {
+        Ok([]) <- hooks.create_many_in(session, []);
+        Err(reason) <- hooks.create_many_in(session, [{tenant: "prep", input: NewWarehouse("a", "A")},
+            {tenant: "prep", input: NewWarehouse("b", "stop")}]);
+        true <- reason.code == Veto;
+        Ok(0) <- Warehouse.bind(pool, "prep1").query().count();
+        Ok(0) <- Warehouse.bind(pool, "prep2").query().count();
+        Ok(true) <- transaction[Bool](pool, (connection) -> recover(connection, hooks));
+        Ok(Some(_)) <- Warehouse.bind(pool, "prep-keep").find("prior");
+        Ok([one, two]) <- hooks.create_many_in(session, [{tenant: "prep", input: NewWarehouse("a", "A")},
+            {tenant: "prep-other", input: NewWarehouse("a", "B")}]);
+        true <- one.value.label == "A12" and two.value.label == "B12";
+        Ok(Some(mid)) <- Warehouse.bind(pool, "prep2").find("a");
+        true <- mid.value.label == "A1";
+        Ok(Some(last)) <- Warehouse.bind(pool, "prep-other3").find("a");
+        true <- last.value.label == "B12";
+        Ok(single) <- hooks.create_in(session, "prep", NewWarehouse("solo", "C"));
+        true <- single.value.label == "C12";
+        true <- related(pool, hooks)
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) } else { _ -> false };
+    verify(pool).
+
+assert(fields());
+assert(run());
+println("Typed draft inputs, scoped preparation, ordered transformations and listener rollback passed").

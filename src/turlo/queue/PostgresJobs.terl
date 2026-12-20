@@ -1,0 +1,359 @@
+/** Named PostgreSQL queues with transactional dispatch and savepoint-isolated handlers. */
+module turlo.queue.PostgresJobs.
+
+import std.collections.List.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.data.Json.JsonEncodable.
+import std.db.Postgres.{Pool, Connection, Row, transaction}.
+import std.time.Clock.
+import turlo.events.Events.EventQueue.
+import turlo.database.PostgresSessions.
+import turlo.orm.Locks.{RowLock, ForUpdate, SkipLocked}.
+import turlo.orm.ReadModels.{Relation, Fields, Predicate, ScopedUpdates}.
+import turlo.queue.Queue.{WorkSource, Outcome, Idle, Processed, Quarantined, RetryPolicy, RetryAfter, WorkerExpired}.
+import turlo.runtime.Work.Budget.
+
+/** Invalid queue, message kind, version or delay. No job was inserted. */
+pub type InvalidJob.
+/** A locked job disappeared or an insert returned no identity. */
+pub type MissingJob.
+/** A handler failed and the worker committed a retry time. */
+pub type Released.
+
+/** A named queue bound to the current actor's pool. */
+pub struct Jobs { #pool: Pool, #name: String }.
+
+/** Choose a nonblank name without surrounding whitespace. No connection is opened here. */
+pub named(pool: Pool, name: String): Result[Jobs, Error] ->
+    if {
+        name.is_empty() or name.trim() != name -> Err(Error(InvalidJob, "Invalid queue name"));
+        _ -> Ok(Jobs { #pool: pool, #name: name })
+    }.
+
+/** Return the exact queue identity used to select registered job handlers. */
+pub (jobs: Jobs) name(): String -> jobs.#name.
+
+/** A versioned destination. Delay is relative to each individual dispatch. */
+pub struct Destination { #jobs: Jobs, #kind: String, #version: Int, #delay: Int }.
+
+/** Select a message contract. Versions start at one. Use zero milliseconds for immediate availability. */
+pub (jobs: Jobs) destination(kind: String, version: Int, delay_ms: Int): Result[Destination, Error] ->
+    if {
+        kind.is_empty() or kind.trim() != kind or version < 1 or delay_ms < 0 ->
+            Err(Error(InvalidJob, "Invalid job kind, version or delay"));
+        _ -> Ok(Destination { #jobs: jobs, #kind: kind, #version: version, #delay: delay_ms })
+    }.
+
+/** Insert through a pool or through the transaction that owns a business change. */
+insert_job(dest: Destination, target: Pool | Connection, payload: Json, group_id: Option[Int] = None, predecessor: Option[Int] = None): Result[Int, Error] ->
+    let table = Relation[QueuedJob]("turlo_jobs");
+    let edits = [table.text("queue").set(dest.#jobs.#name), table.text("kind").set(dest.#kind),
+        table.integer("version").set(dest.#version), table.document("payload", payload),
+        table.timestamp("available_at").schedule_after_ms(dest.#delay),
+        table.integer("group_id").set_optional(group_id), table.integer("predecessor").set_optional(predecessor)];
+    when { Ok(Some(id)) <- table.integer("id").insert_returning(target, edits) }
+    else { Err(reason) -> Err(reason); _ -> Err(Error(MissingJob, "Job insert returned no identity")) };
+    Ok(id).
+
+/** Enqueue an encodable value in a standalone statement and return its stable identity. */
+pub (dest: Destination) dispatch(payload: JsonEncodable): Result[Int, Error] ->
+    insert_job(dest, dest.#jobs.#pool, Json.encode(payload)).
+
+/** Enqueue in the supplied transaction. Rolling back the business change removes the job too. */
+pub (dest: Destination) dispatch_in(connection: Connection, payload: JsonEncodable): Result[Int, Error] ->
+    insert_job(dest, connection, Json.encode(payload)).
+
+/** A typed event projection bound to a destination. */
+pub struct QueuedEvent[T] { #dest: Destination, #encode: (T) -> Json }.
+
+/** Select the public payload to persist for each typed event. */
+pub (dest: Destination) events[T](encode: (T) -> Json): QueuedEvent[T] ->
+    QueuedEvent { #dest: dest, #encode: encode }.
+
+/** Deliver projected events to the named queue. */
+pub impl EventQueue[T] for QueuedEvent[T] {
+    /** Acknowledge only after PostgreSQL returns an identity. */
+    (projection: QueuedEvent[T]) enqueue(event: T): Result[Unit, Error] ->
+        let encode = projection.#encode;
+        let dest = projection.#dest;
+        case insert_job(dest, dest.#jobs.#pool, encode(event)) {
+            Ok(_) -> Ok(Unit);
+            Err(reason) -> Err(reason)
+        }.
+}.
+
+/** A stored payload with a stable id and the number of previously committed failures. */
+pub struct QueuedJob { id: Int, kind: String, version: Int, payload: Json, attempts: Int }.
+
+/** Decode the same persisted fields for workers and failure inspection. */
+message(row: Row): Result[QueuedJob, Error] ->
+    when {
+        Ok(id) <- row.int("id");
+        Ok(kind) <- row.string("kind");
+        Ok(version) <- row.int("version");
+        Ok(payload) <- row.json("payload");
+        Ok(attempts) <- row.int("attempts")
+    } else { Err(reason) -> Err(reason) };
+    Ok(QueuedJob(id = id, kind = kind, version = version, payload = payload, attempts = attempts)).
+
+/** Keep inspection and worker projections in sync with the message decoder. */
+message_fields(table: Relation[QueuedJob]): Fields[QueuedJob] ->
+    table.fields(["id", "kind", "version", "payload", "attempts"]).
+
+/** Jobs outside a group remain eligible. Cancelled groups cannot be replayed or claimed. */
+eligible(table: Relation[QueuedJob]): Predicate[QueuedJob] ->
+    let groups = Relation[QueuedJob]("turlo_job_groups");
+    groups.without(groups.integer("id").same_as(table.integer("group_id")), [groups.boolean("cancelled").equal_to(true)]).
+
+/** Inspect the oldest failed identity after a cursor. Start with zero. */
+pub (jobs: Jobs) failed_after(cursor: Int): Result[Option[QueuedJob], Error] ->
+    let table = Relation[QueuedJob]("turlo_jobs");
+    let id = table.integer("id");
+    let query = table.scoped(table.text("queue").equal_to(jobs.#name))
+        .filter(table.timestamp("failed_at").is_not_null()).filter(id.greater_than(cursor)).order_by([id.ascending()]);
+    message_fields(table).first(jobs.#pool, query, message).
+
+/** Reset one failed job without changing its id. Return false for a missing or active job. */
+pub (jobs: Jobs) replay(id: Int): Result[Bool, Error] ->
+    let table = Relation[QueuedJob]("turlo_jobs");
+    let failed = table.timestamp("failed_at");
+    let query = table.scoped(table.text("queue").equal_to(jobs.#name)).filter(table.integer("id").equal_to(id))
+        .filter(failed.is_not_null()).filter(eligible(table));
+    let edits = [failed.clear(), table.integer("attempts").set(0), table.timestamp("available_at").schedule_after_ms(0)];
+    when { Ok(count) <- query.update(jobs.#pool, edits) } else { Err(reason) -> Err(reason) };
+    Ok(count == 1).
+
+/** A consumer that performs database effects on the supplied transaction. */
+pub trait JobHandler[Target] {
+    /** Return an error to roll back handler writes and count a failed attempt.
+     * Check the kind and version before decoding the payload. Use job.id for external deduplication.
+     */
+    (target: Target) perform(connection: Connection, job: QueuedJob, budget: Budget): Result[Unit, Error].
+}.
+
+/** A pending decision after handler savepoint recovery. Excludes payloads and error text. */
+pub struct Decision { id: Int, attempt: Int, state: Settlement, duration_ns: Int }.
+
+/** Persist a decision inside the claim transaction. */
+pub trait DecisionListener[Target] {
+    /** Use the supplied connection. An error aborts the claim and leaves the job available. */
+    (target: Target) decided(connection: Connection, decision: Decision): Result[Unit, Error].
+}.
+
+/** One worker binding for a named queue. Pass this to Queue.Worker.once. */
+pub struct Consumer {
+    #jobs: Jobs, #policy: RetryPolicy, #perform: (Connection, QueuedJob, Budget) -> Result[Unit, Error],
+    #hooks: List[(Connection, Decision) -> Result[Unit, Error]]
+}.
+
+/** Keep the target type through native closure specialization. A non-generic
+ * helper here triggers native_ir.closure_signature on Terlan 0.0.11.
+ */
+bind[T](jobs: Jobs, policy: RetryPolicy, perform: (Connection, QueuedJob, Budget) -> Result[Unit, Error], _target: T,
+    hooks: List[(Connection, Decision) -> Result[Unit, Error]]): Consumer ->
+    Consumer { #jobs: jobs, #policy: policy, #perform: perform, #hooks: hooks }.
+
+/** Bind a handler and the durable per-job retry policy for this worker. */
+pub (jobs: Jobs) consumer[Target](target: JobHandler[Target], policy: RetryPolicy): Consumer ->
+    bind[Target](jobs, policy, (connection: Connection, job: QueuedJob, budget: Budget) -> target.perform(connection, job, budget), target, []).
+
+/** Append a transactional listener. Middleware wrapping preserves registration order. */
+pub (source: Consumer) observe[Target](target: DecisionListener[Target]): Consumer ->
+    Consumer { #jobs: source.#jobs, #policy: source.#policy, #perform: source.#perform,
+        #hooks: source.#hooks.concat([(connection: Connection, decision: Decision) -> target.decided(connection, decision)]) }.
+
+/** A filter around one delivery. Its database effects share the handler savepoint. */
+pub trait JobMiddleware[Filter] {
+    /** Call next.handle(connection, job, budget) once to continue. Return an error
+     * to reject and retry, or return success without continuing to acknowledge a skip.
+     */
+    (filter: Filter) around(connection: Connection, job: QueuedJob, budget: Budget, next: Consumer): Result[Unit, Error].
+}.
+
+/** Wrap this consumer. The last wrapper runs first and unwinds last. */
+pub (source: Consumer) through[Filter](filter: JobMiddleware[Filter]): Consumer ->
+    bind[Filter](source.#jobs, source.#policy, (connection: Connection, job: QueuedJob, budget: Budget) ->
+        filter.around(connection, job, budget, source), filter, source.#hooks).
+
+/** Continue through the remaining middleware and handler on the current claim. */
+pub (source: Consumer) handle(connection: Connection, job: QueuedJob, budget: Budget): Result[Unit, Error] ->
+    let perform = source.#perform;
+    perform(connection, job, budget).
+
+/** The durable decision returned by a queue transaction. Released schedules another attempt. */
+pub type Settlement = Idle | Processed | Quarantined | Released.
+
+/** Run one claim transaction for a custom outbox. Report a retry to the worker
+ * only after its updated due time commits. Preserve transaction errors.
+ */
+pub run_claim(pool: Pool, body: (Connection) -> Result[Settlement, Error]): Result[Outcome, Error] ->
+    case transaction[Settlement](pool, body) {
+        Ok(Idle) -> Ok(Idle);
+        Ok(Processed) -> Ok(Processed);
+        Ok(Quarantined) -> Ok(Quarantined);
+        Ok(Released) -> Err(Error(Released, "Job scheduled for retry"));
+        Err(reason) -> Err(reason)
+    }.
+
+/** Isolate one locked job's effects. Pass its prior failure count and save the
+ * decision and retry delay on the same connection. An expired budget aborts
+ * the whole claim. A handler error rolls back only the handler writes.
+ */
+pub attempt(connection: Connection, budget: Budget, policy: RetryPolicy, failures: Int,
+    handle: () -> Result[Unit, Error], save: (Settlement, Int) -> Result[Settlement, Error]): Result[Settlement, Error] ->
+    let attempt = PostgresSessions.savepoint[Result[Unit, Error]](connection, (active) ->
+        when { Ok(_) <- PostgresSessions.limit_work(active, budget) } else { Err(reason) -> Err(reason) };
+        Ok(handle()), (result) -> case result { Ok(_) -> true; Err(_) -> false });
+    case attempt {
+        Err(reason) -> Err(reason);
+        Ok(Ok(_)) -> save(Processed, 0);
+        Ok(Err(_)) ->
+            when { true <- budget.active() } else { _ -> Err(Error(WorkerExpired, "Worker deadline exceeded")) };
+            case policy.after_failure(failures + 1) {
+                Quarantined -> save(Quarantined, 0);
+                RetryAfter(delay) -> save(Released, delay)
+            }
+    }.
+
+/** Keep the job lock until the effects and the new queue state commit together. */
+settle(connection: Connection, budget: Budget, id: Int, state: Settlement, delay: Int): Result[Settlement, Error] ->
+    let table = Relation[QueuedJob]("turlo_jobs");
+    let query = table.scoped(table.integer("id").equal_to(id));
+    let attempt = table.integer("attempts").increment_by(1);
+    when {
+        Ok(_) <- PostgresSessions.limit_work(connection, budget);
+        Ok(count) <- case state {
+            Processed -> query.delete_in(connection);
+            Released -> query.update_in(connection, [attempt, table.timestamp("available_at").schedule_after_ms(delay)]);
+            _ -> query.update_in(connection, [attempt, table.timestamp("failed_at").schedule_after_ms(0)])
+        }
+    } else { Err(reason) -> Err(reason) };
+    if {
+        not budget.active() -> Err(Error(WorkerExpired, "Worker deadline exceeded"));
+        count != 1 -> Err(Error(MissingJob, "Expected one locked job"));
+        _ -> Ok(state)
+    }.
+
+/** Run observers once per decision. Never publish a decision from a lost transaction. */
+notify(hooks: List[(Connection, Decision) -> Result[Unit, Error]], connection: Connection, decision: Decision): Result[Unit, Error] ->
+    when { [hook | rest] <- hooks } else { _ -> Ok(Unit) };
+    when { Ok(_) <- hook(connection, decision) } else { Err(reason) -> Err(reason) };
+    notify(rest, connection, decision).
+
+/** Write the queue change and observer effects before returning control to the transaction. */
+save_decision(source: Consumer, connection: Connection, budget: Budget, job: QueuedJob, start: Int,
+    state: Settlement, delay: Int): Result[Settlement, Error] ->
+    when { Ok(saved) <- settle(connection, budget, job.id, state, delay) } else { Err(reason) -> Err(reason) };
+    when { false <- source.#hooks.is_empty() } else { _ -> Ok(saved) };
+    let decision = Decision(id = job.id, attempt = job.attempts + 1, state = saved, duration_ns = Clock.monotonic_time_ns() - start);
+    when { Ok(_) <- notify(source.#hooks, connection, decision) } else { Err(reason) -> Err(reason) };
+    if { budget.active() -> Ok(saved); _ -> Err(Error(WorkerExpired, "Worker deadline exceeded")) }.
+
+/** A failed statement aborts the savepoint. Recover it before touching the queue again. */
+consume(source: Consumer, connection: Connection, budget: Budget): Result[Settlement, Error] ->
+    let table = Relation[QueuedJob]("turlo_jobs");
+    let available = table.timestamp("available_at");
+    let query = table.scoped(table.text("queue").equal_to(source.#jobs.#name))
+        .filter(table.timestamp("failed_at").is_null()).filter(available.available())
+        .filter(table.integer("predecessor").is_null()).filter(eligible(table))
+        .order_by([available.ascending(), table.integer("id").ascending()]);
+    when {
+        Ok(_) <- PostgresSessions.limit_work(connection, budget);
+        Ok(found) <- message_fields(table).first_locked(RowLock(connection, ForUpdate, SkipLocked), query, message)
+    } else { Err(reason) -> Err(reason) };
+    when { Some(job) <- found } else { None -> Ok(Idle) };
+    let start = if { source.#hooks.is_empty() -> 0; _ -> Clock.monotonic_time_ns() };
+    attempt(connection, budget, source.#policy, job.attempts,
+        () -> source.handle(connection, job, budget),
+        (state, delay) -> save_decision(source, connection, budget, job, start, state, delay)).
+
+/** Poll one available job using a fresh transaction and the supplied work deadline. */
+pub impl WorkSource for Consumer {
+    /** Skip locked jobs. A lost transaction releases its claim and rolls back database effects. */
+    (source: Consumer) poll(budget: Budget, _attempt: Int): Result[Outcome, Error] ->
+        run_claim(source.#jobs.#pool, (connection) -> consume(source, connection, budget)).
+}.
+
+/** A payload prepared for a batch or chain. Building a specification performs no I/O. */
+pub struct JobSpec { #dest: Destination, #payload: Json }.
+
+/** Capture an encodable payload. The destination's delay starts at dispatch. */
+pub (dest: Destination) job(payload: JsonEncodable): JobSpec ->
+    JobSpec { #dest: dest, #payload: Json.encode(payload) }.
+
+/** A queue-scoped progress snapshot. Pending includes delayed, blocked and failed jobs.
+ * Successful jobs have been removed. Cancellation stops new claims and preserves pending rows.
+ */
+pub struct JobGroup { id: Int, chained: Bool, total: Int, pending: Int, failed: Int, cancelled: Bool }.
+
+/** Insert in order under one transaction. Only chains link adjacent jobs.
+ * Deleting a successful predecessor clears the next link in the same commit.
+ */
+append_jobs(connection: Connection, queue: String, group_id: Int, chained: Bool,
+    previous: Option[Int], specs: List[JobSpec]): Result[Int, Error] ->
+    case specs {
+        [] -> Ok(group_id);
+        [spec | rest] ->
+            when { true <- spec.#dest.#jobs.#name == queue }
+            else { _ -> Err(Error(InvalidJob, "All destinations must use the selected queue")) };
+            when { Ok(id) <- insert_job(spec.#dest, connection, spec.#payload, Some(group_id), previous) }
+            else { Err(reason) -> Err(reason) };
+            append_jobs(connection, queue, group_id, chained, if { chained -> Some(id); _ -> None }, rest)
+    }.
+
+/** Create a nonempty group on the selected pool. A rejected member rolls back the group. */
+start_group(connection: Connection, name: String, specs: List[JobSpec], chained: Bool): Result[Int, Error] ->
+    let total = specs.length();
+    when { true <- total > 0 } else { _ -> Err(Error(InvalidJob, "Expected at least one job")) };
+    let groups = Relation[QueuedJob]("turlo_job_groups");
+    let edits = [groups.text("queue").set(name), groups.boolean("chained").set(chained), groups.integer("total").set(total)];
+    when { Ok(Some(id)) <- groups.integer("id").insert_returning(connection, edits) }
+    else { Err(reason) -> Err(reason); _ -> Err(Error(MissingJob, "Missing job group identity")) };
+    append_jobs(connection, name, id, chained, None, specs).
+
+/** Atomically enqueue independent jobs on this queue. Any ready member can run. */
+pub (jobs: Jobs) batch(specs: List[JobSpec]): Result[Int, Error] ->
+    transaction[Int](jobs.#pool, (connection) -> start_group(connection, jobs.#name, specs, false)).
+
+/** Atomically enqueue ordered jobs. A failed step blocks its successors until successful replay. */
+pub (jobs: Jobs) chain(specs: List[JobSpec]): Result[Int, Error] ->
+    transaction[Int](jobs.#pool, (connection) -> start_group(connection, jobs.#name, specs, true)).
+
+/** Read progress by group ID. Missing groups and groups on other queues return None. */
+pub (jobs: Jobs) progress(id: Int): Result[Option[JobGroup], Error] ->
+    let groups = Relation[QueuedJob]("turlo_job_groups");
+    let members = Relation[QueuedJob]("turlo_jobs");
+    let key = groups.integer("id");
+    let query = groups.scoped(groups.text("queue").equal_to(jobs.#name)).filter(key.equal_to(id));
+    let pending = members.scoped(members.integer("group_id").same_as(key));
+    let fields = groups.fields(["id", "total", "chained", "cancelled"])
+        .with_count("pending", pending).with_count("failed", pending.filter(members.timestamp("failed_at").is_not_null()));
+    fields.first(jobs.#pool, query, group_status).
+
+/** Decode the group and both counts from one PostgreSQL snapshot. */
+group_status(row: Row): Result[JobGroup, Error] ->
+    when {
+        Ok(id) <- row.int("id");
+        Ok(total) <- row.int("total");
+        Ok(pending) <- row.int("pending");
+        Ok(failed) <- row.int("failed");
+        Ok(chained) <- row.bool("chained");
+        Ok(cancelled) <- row.bool("cancelled")
+    } else { Err(reason) -> Err(reason) };
+    Ok(JobGroup(id = id, chained = chained, total = total, pending = pending, failed = failed, cancelled = cancelled)).
+
+/** Stop future claims and replay for a pending group. Already running work can finish.
+ * Return false if no matching active group remains on this queue.
+ */
+pub (jobs: Jobs) cancel_group(id: Int): Result[Bool, Error] ->
+    let groups = Relation[QueuedJob]("turlo_job_groups");
+    let members = Relation[QueuedJob]("turlo_jobs");
+    let key = groups.integer("id");
+    let cancelled = groups.boolean("cancelled");
+    let query = groups.scoped(groups.text("queue").equal_to(jobs.#name)).filter(key.equal_to(id))
+        .filter(cancelled.equal_to(false)).filter(members.has(members.integer("group_id").same_as(key), []));
+    when { Ok(count) <- query.update(jobs.#pool, [cancelled.set(true)]) } else { Err(reason) -> Err(reason) };
+    Ok(count == 1).

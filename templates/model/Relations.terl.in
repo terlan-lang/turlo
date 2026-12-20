@@ -1,0 +1,124 @@
+
+/** A declared relationship on __MODEL__. Construct one with a generated link selector. */
+pub struct __MODEL__Link { #name: String, __REL_FILTER_FIELDS__ }.
+
+/** Keep filters typed for each target even when the model has unrelated links. */
+link_selection(name: String, __REL_FILTER_ARGS__): __MODEL__Link ->
+    __MODEL__Link { #name: name, __REL_FILTER_VALUES__ }.
+
+/** Check whether a link was requested independently of its filters. */
+requested(links: List[__MODEL__Link], link: __MODEL__Link): Bool ->
+    case links {
+        [] -> false;
+        [first | rest] -> first.#name == link.#name or requested(rest, link)
+    }.
+
+/** One __MODEL__ snapshot and its selected relationships. Unrequested fields
+ * are None. Use loaded to distinguish them from a missing target.
+ */
+pub struct __MODEL__Relations { record: __MODEL__Record, __REL_FIELDS__, #links: List[__MODEL__Link] }.
+
+/** Extract each snapshot for the requested relationship path. */
+path_snapshots(mapper: __MODEL__Mapper, rows: List[__MODEL__Relations], link: __MODEL__Link): List[__MODEL__Relations] ->
+    [path_snapshot(mapper, item, link) | item <- rows].
+
+/** Return the parent records in snapshot order. */
+root_records(rows: List[__MODEL__Relations]): List[__MODEL__Record] ->
+    [item.record | item <- rows].
+
+/** Select parents that still need this link loaded. */
+pending_records(rows: List[__MODEL__Relations], link: __MODEL__Link): List[__MODEL__Record] ->
+    [item.record | item <- rows, not item.loaded(link)].
+
+/** Start from an existing parent without requesting any links. */
+pub constructor __MODEL__Relations {
+    /** Retain the record and mark every relationship as unloaded. */
+    (record: __MODEL__Record): __MODEL__Relations ->
+        __MODEL__Relations { record: record, __REL_UNSET__, #links: [] }
+}.
+
+/** Check the root key before reusing a previously loaded relationship. */
+path_in_scope(mapper: __MODEL__Mapper, record: __MODEL__Record): Bool ->
+    record.key.__SCOPE__ == mapper.#scope.
+
+/** Treat an out-of-scope snapshot as a resolved absence during path traversal. */
+path_snapshot(mapper: __MODEL__Mapper, item: __MODEL__Relations, link: __MODEL__Link): __MODEL__Relations ->
+    if {
+        path_in_scope(mapper, item.record) -> item;
+        _ -> __MODEL__Relations { record: item.record, __REL_UNSET__, #links: [link] }
+    }.
+
+/** True when this link was requested, even when its foreign key is absent. */
+pub (item: __MODEL__Relations) loaded(link: __MODEL__Link): Bool ->
+    requested(item.#links, link).
+
+/** Lazy page selection for a set of declared relationships on this model. */
+pub struct __MODEL__RelationsQuery { #parent: __MODEL__Query, #links: List[__MODEL__Link] }.
+
+/** Select links for the filtered and ordered parent window. An empty list
+ * requests only parent records. Repeated selections combine filters with AND.
+ * Each populated link runs at most one batch.
+ */
+pub (builder: __MODEL__Query) include(links: List[__MODEL__Link]): __MODEL__RelationsQuery ->
+    __MODEL__RelationsQuery { #parent: builder, #links: links }.
+
+/** Load every declared link for the same filtered and ordered parent window. */
+pub (builder: __MODEL__Query) include_all(): __MODEL__RelationsQuery ->
+    builder.include([__REL_ALL__]).
+
+/** Zip the ordered batches with their parent records and reject any length mismatch. */
+pair_relations(rows: List[__MODEL__Relations], links: List[__MODEL__Link], __REL_ARGS__): Result[List[__MODEL__Relations], Error] ->
+    case {rows, __REL_LISTS__} {
+        {[], __REL_EMPTY__} -> Ok([]);
+        {[row | rest], __REL_HEADS__} ->
+            when { Ok(pairs) <- pair_relations(rest, links, __REL_TAILS__) } else { Err(error) -> Err(error) };
+            let selected = [link | link <- links, not row.loaded(link)];
+            Ok([__MODEL__Relations { record: row.record, __REL_VALUES__, #links: row.#links.concat(selected) } | pairs]);
+        _ -> Err(Error(InvalidPageResult, "Relationship result length mismatch"))
+    }.
+
+/** Load selected links for an existing batch, retaining duplicate records and
+ * absent targets in input order. Empty batches issue no SQL.
+ */
+pub (mapper: __MODEL__Mapper) load_links(rows: List[__MODEL__Record], links: List[__MODEL__Link]): Result[List[__MODEL__Relations], Error] ->
+    let items = [__MODEL__Relations(row) | row <- rows];
+    mapper.load_missing(items, links).
+
+/** Fill only unrequested relationships. Existing records and known absences
+ * survive later filter changes. Issue at most one batch per missing link. */
+pub (mapper: __MODEL__Mapper) load_missing(rows: List[__MODEL__Relations], links: List[__MODEL__Link]): Result[List[__MODEL__Relations], Error] ->
+    when { false <- rows.is_empty() or links.is_empty() } else { _ -> Ok(rows) };
+    when {
+        __REL_LOADS__
+    } else { Err(error) -> Err(error) };
+    pair_relations(rows, links, __REL_LISTS__).
+
+/** Complete one snapshot using the mapper's scope, connection and listeners. */
+pub (item: __MODEL__Relations) load_missing(mapper: __MODEL__Mapper, links: List[__MODEL__Link]): Result[__MODEL__Relations, Error] ->
+    case mapper.load_missing([item], links) {
+        Ok([loaded]) -> Ok(loaded);
+        Ok(_) -> Err(Error(InvalidPageResult, "Expected one relationship snapshot"));
+        Err(reason) -> Err(reason)
+    }.
+
+/** Read a fresh snapshot and reapply only the original relationship selections,
+ * including their filters and previously absent targets. Return None if the
+ * parent disappeared or belongs to another scope. Leave this snapshot intact. */
+pub (item: __MODEL__Relations) refresh(mapper: __MODEL__Mapper): Result[Option[__MODEL__Relations], Error] ->
+    when { Ok(Some(record)) <- mapper.reload(item.record) }
+    else { Ok(None) -> Ok(None); Err(reason) -> Err(reason) };
+    when { Ok(fresh) <- __MODEL__Relations(record).load_missing(mapper, item.#links) }
+    else { Err(reason) -> Err(reason) };
+    Ok(Some(fresh)).
+
+/** Fetch one parent page and at most one statement per selected link. Preserve totals on empty pages. */
+pub (builder: __MODEL__RelationsQuery) fetch(page: Page): Result[PageResult[__MODEL__Relations], Error] ->
+    let parent = builder.#parent;
+    let mapper = parent.#selection.scope;
+    when { Ok(result) <- parent.fetch(page) } else { Err(error) -> Err(error) };
+    let body = result.body();
+    when { Ok(items) <- mapper.load_links(body.data, builder.#links) } else { Err(error) -> Err(error) };
+    case page.result(items, body.total) {
+        Ok(loaded) -> Ok(loaded);
+        Err(_) -> Err(Error(InvalidPageResult, "Inconsistent relationship page"))
+    }.

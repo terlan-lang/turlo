@@ -1,0 +1,117 @@
+/** Decode required JSON fields and map typed input errors to responses and OpenAPI schemas. */
+module turlo.validation.Input.
+
+import std.core.Result.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.collections.List.
+import std.http.Response.
+import turlo.validation.Validation.Validation.
+import turlo.validation.Validation.{error_schema as validation_error_schema}.
+import turlo.http.OpenApi.
+
+/** The request body could not be parsed as JSON. This is the only input error mapped to HTTP
+ * 400.
+ */
+pub type MalformedJson.
+
+/** The body was valid JSON but was not an object containing named fields. */
+pub type ExpectedObject.
+
+/** The object omitted the named required property. */
+pub type MissingField = {Atom["missing_field"], field: String}.
+
+/** The named property was present with an explicit JSON null value. */
+pub type NullField = {Atom["null_field"], field: String}.
+
+/** The named property contained a non-null value of a different JSON type than string. */
+pub type ExpectedString = {Atom["expected_string"], field: String}.
+
+/** The named string failed a nonblank rule after whitespace trimming. */
+pub type BlankField = {Atom["blank_field"], field: String}.
+
+/** A report containing the accumulated domain validation errors for decoded fields. */
+pub type InvalidFields = {Atom["invalid_fields"], validation: Validation}.
+
+/** All supported body parsing, field decoding and validation failures. Well-formed invalid
+ * input maps to HTTP 422.
+ */
+pub type InputError =
+      MalformedJson
+    | ExpectedObject
+    | MissingField
+    | NullField
+    | ExpectedString
+    | BlankField
+    | InvalidFields.
+
+/** Require an object and read one string without trimming. Distinguish an absent key,
+ * explicit null and the wrong type. Empty strings are allowed here.
+ */
+pub required_text(body: Json, field: String): Result[String, InputError] ->
+    case body.object_length() {
+        Err(_) -> Err(ExpectedObject);
+        Ok(_) ->
+            case body.get(field) {
+                Err(_) -> Err(MissingField(field));
+                Ok(value) ->
+                    case value.as_string() {
+                        Ok(text) -> Ok(text);
+                        Err(_) ->
+                            if {
+                                value.is_null() -> Err(NullField(field));
+                                _ -> Err(ExpectedString(field))
+                            }
+                    }
+            }
+    }.
+
+/** Convert a typed error into its stable JSON envelope, retaining the field name or ordered
+ * validation report when present.
+ */
+pub error_body(error: InputError): Json ->
+    case error {
+        MalformedJson -> Json.encode({error: "malformed_json"});
+        ExpectedObject -> Json.encode({error: "expected_object"});
+        MissingField(field) -> field_error("missing_field", field);
+        NullField(field) -> field_error("null_field", field);
+        ExpectedString(field) -> field_error("expected_string", field);
+        BlankField(field) -> field_error("blank_field", field);
+        InvalidFields(validation) -> validation.error_body()
+    }.
+
+/** Pair a machine-readable error code with the name of the offending property. */
+field_error(code: String, field: String): Json ->
+    Json.encode({error: code, field: field}).
+
+/** Return a JSON response with 400 for malformed JSON or 422 for decoding and validation
+ * failures.
+ */
+pub error_response(error: InputError): Response ->
+    let status =
+        case error {
+            MalformedJson -> 400;
+            _ -> 422
+        };
+    Response().with_status(status).json(error_body(error)).
+
+/** Build OpenAPI responses for required string fields followed by domain validation. The 422
+ * schema covers both single decoding failures and accumulated rule errors.
+ */
+pub required_text_responses(fields: List[String]): Json ->
+    let decoding = OpenApi.typed("object").put("enum",
+        [error_body(ExpectedObject)].concat(text_error_bodies(fields)));
+    let invalid = Json.object().put("oneOf", [decoding, validation_error_schema()]);
+    let malformed = OpenApi.typed("object").put("const", error_body(MalformedJson));
+    Json.object()
+        .put("400", OpenApi.response("Malformed JSON", malformed))
+        .put("422", OpenApi.response("Invalid input", invalid)).
+
+/** Enumerate missing, null and wrong-type error bodies in field declaration order. */
+text_error_bodies(fields: List[String]): List[Json] ->
+    case fields {
+        [] -> [];
+        [field | rest] -> [
+            error_body(MissingField(field)), error_body(NullField(field)), error_body(ExpectedString(field))
+        ].concat(text_error_bodies(rest))
+    }.

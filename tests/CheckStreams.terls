@@ -1,0 +1,135 @@
+#!/usr/bin/env -S terlc run
+/** End-to-end bounded reads with a child that cannot finish before its sink acknowledges. */
+import std.core.{Result, Error, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.Int.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Arguments.
+import std.system.Process.
+import std.system.Process.Chunk.
+import std.time.Clock.
+import std.vm.Bytes.
+import turlo.runtime.Work.
+import turlo.queue.Queue.
+import turlo.http.HttpClient.
+import turlo.runtime.Streams.{Sink, Source, StreamExpired, StreamFailure}.
+import turlo.runtime.Operations.{Operation, Attempt, Observer}.
+import turlo.runtime.Processes.Runner.
+
+type Refused.
+struct Capture { root: String, refuse: Bool }.
+struct Audit { path: String }.
+
+impl Observer for Audit {
+    (audit: Audit) observed(event: Attempt): Unit ->
+        let status = case event.status { None -> "error"; Some(code) -> code.to_string() };
+        assert(File.append_text(audit.path, event.label + " " + event.number.to_string() + " " + status + "\n") == Ok(Unit));
+        Unit.
+}.
+
+impl Sink for Capture {
+    (target: Capture) accept_chunk(source: String, data: Bytes): Result[Unit, Error] ->
+        assert(data.length() > 0 and data.length() <= 4);
+        let path = target.root + "/" + source;
+        let previous = case File.read_bytes(path) { Ok(old) -> old; Err(_) -> Bytes.from_utf8("") };
+        assert(File.write_bytes(path, Bytes.concat(previous, data)) == Ok(Unit));
+        if { target.refuse -> Err(Error(Refused, "Stopped")); _ -> Ok(Unit) }.
+}.
+
+struct Simulated { root: String }.
+
+impl Source for Simulated {
+    (fake: Simulated) read_output(index: Int): Result[Chunk, Error] ->
+        case index {
+            0 -> Ok(Chunk(source = "stdout", data = Bytes.from_utf8("data"), status = 0));
+            1 -> Ok(Chunk(source = "stderr", data = Bytes.from_utf8("503"), status = 0));
+            _ -> Ok(Chunk(source = "exit", data = Bytes.from_utf8(""), status = 0))
+        }.
+    (fake: Simulated) close_output(): Result[Unit, Error] ->
+        assert(File.append_text(fake.root + "/closed", "x") == Ok(Unit));
+        Ok(Unit).
+}.
+
+child(root: String): Bool ->
+    let script = "printf go; while [ ! -e \"$1/stdout\" ]; do sleep 0.01; done; printf done; printf err >&2; exit 75";
+    let command = Process.command("/bin/sh").with_arguments(["-c", script, "test", root]);
+    let sink = Capture(root = root, refuse = false);
+    when {
+        Ok(budget) <- Work.within_ms(4000);
+        Ok(policy) <- Queue.retry_policy(2, 0)
+    } else { _ -> false };
+    let op = Operation("child").retry(policy).listen(Audit(path = root + "/trace"));
+    when {
+        Ok(75) <- Runner(command, op).stream(budget, 4, sink);
+        Ok(out) <- File.read_text(root + "/stdout");
+        Ok(err) <- File.read_text(root + "/stderr");
+        Ok(trace) <- File.read_text(root + "/trace");
+        true <- out == "godone" and err == "err" and trace == "child 1 75\n"
+    } else { _ -> false };
+    true.
+
+cancel(root: String): Bool ->
+    let sink = Capture(root = root, refuse = true);
+    let slow = Process.command("/bin/sh").with_arguments(["-c", "printf x; sleep 0.25; touch \"$1/late\"", "test", root]);
+    when {
+        Ok(budget) <- Work.within_ms(4000);
+        Err(Error {code: Refused, message: _}) <- Runner(slow).stream(budget, 4, sink);
+        Ok(short) <- Work.within_ms(50);
+        Err(Error {code: StreamExpired, message: _}) <- Runner(Process.command("/bin/sleep").with_arguments(["2"])).stream(short, 4, sink);
+        Err(Error {code: StreamFailure, message: _}) <- Runner(Process.command("/bin/echo").with_arguments(["hello"]).with_output_limit_bytes(1)).stream(budget, 4, sink)
+    } else { _ -> false };
+    let _wait = Clock.sleep_ms(300);
+    not File.exists(root + "/late").
+
+injected(root: String): Bool ->
+    let source = Simulated(root = root);
+    let sink = Capture(root = root, refuse = false);
+    when {
+        Ok(budget) <- Work.within_ms(3000);
+        Ok(client) <- HttpClient.client("https://example.test", Operation("fake"));
+        Ok(503) <- client.get("/status").stream_from(budget, 4, source, sink);
+        Ok("data") <- File.read_text(root + "/body");
+        Ok(_) <- File.delete(root + "/body");
+        Err(Error {code: Refused, message: _}) <- Runner(Process.command("/missing")).stream_from(budget, 4, source, Capture(root = root, refuse = true));
+        Err(Error {code: StreamFailure, message: _}) <- Runner(Process.command("/missing")).stream_from(budget, 2, source, sink);
+        Ok("xxx") <- File.read_text(root + "/closed")
+    } else { _ -> false };
+    true.
+
+live(root: String, url: String): Bool ->
+    when {
+        Ok(budget) <- Work.within_ms(4000);
+        Ok(policy) <- Queue.retry_policy(3, 0)
+    } else { _ -> false };
+    let op = Operation("live").listen(Audit(path = root + "/http")).retry(policy);
+    when {
+        Ok(client) <- HttpClient.client(url, op);
+        Ok(200) <- client.get("/public").stream(budget, 4, Capture(root = root, refuse = false));
+        Ok("{\"accepted\":true}") <- File.read_text(root + "/body");
+        Ok(_) <- File.delete(root + "/body");
+        Err(Error {code: Refused, message: _}) <- client.get("/live/feed/topic").stream(budget, 4, Capture(root = root, refuse = true));
+        Ok("live 1 200\nlive 1 error\n") <- File.read_text(root + "/http");
+        true <- File.exists(root + "/body");
+        true <- budget.active()
+    } else { _ -> false };
+    true.
+
+exercise(root: String): Bool ->
+    assert(child(root));
+    println("Live handshake, independent pipes, trace and no replay passed");
+    assert(cancel(root));
+    println("Cancellation, sink refusal, child cleanup and limits passed");
+    assert(injected(root));
+    println("Injected stream cleanup and HTTP status passed");
+    case Arguments.get(0) { Some(url) -> live(root, url); None -> true }.
+
+run(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-streams") } else { _ -> false };
+    let passed = exercise(root);
+    let closed = Directory.remove_all(root);
+    passed and closed == Ok(Unit).
+
+assert(run());
+println("Stream checks passed").

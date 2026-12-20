@@ -1,0 +1,52 @@
+#!/usr/bin/env -S terlc run
+import postgres.Driver.{Pool, connect}.
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.db.Postgres.query_one.
+import std.io.Console.println.
+import std.system.Environment.
+
+/** Fields projected by the package-verified queries below. */
+struct SavedTask { id: Int, project: String, title: String }.
+
+/** LIMIT 1 selects optional-row decoding for both present and absent titles. */
+lookup(title: String): Result[Option[SavedTask], Error] ->
+    sql[SavedTask] {SELECT id, project, title FROM tasks WHERE title = ${title} LIMIT 1}.
+
+/** Bind text and integer slots and exercise many-row decoding independently. */
+matching(project: String, upper: Int): Result[List[SavedTask], Error] ->
+    sql[SavedTask] {SELECT id, project, title FROM tasks WHERE project = ${project} AND id <= ${upper} ORDER BY id}.
+
+/** Check the committed task and the failed outbox transaction from the HTTP fixture. */
+typed_reads(): Bool ->
+    when {
+        Ok(Some(task)) <- lookup("Sam's task");
+        Ok(None) <- lookup("must roll back");
+        Ok([found, second, third]) <- matching("alpha", 200);
+        Ok([]) <- matching("other", 1)
+    } else { _ -> false };
+    task.id == 1 and task.project == "alpha" and task.title == "Sam's task" and task == found
+        and second.id == 100 and second.title == "Second"
+        and third.id == 200 and third.title == "Edited ' task".
+
+/** Cross-check visibility through the driver pool with a positional parameter. */
+count_is(pool: Pool, title: String, expected: Int): Bool ->
+    case query_one(pool, "SELECT COUNT(*) AS n FROM tasks WHERE title = $1", [Json.string(title)]) {
+        Ok(Some(row)) -> row.int("n") == Ok(expected);
+        _ -> false
+    }.
+
+/** Open the provider selected by the tasks application. */
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url)
+    } else { _ -> false };
+    count_is(pool, "Sam's task", 1) and count_is(pool, "must roll back", 0).
+
+assert(run());
+assert(typed_reads());
+println("Driver and typed SQL reads verified the committed and rolled-back tasks").

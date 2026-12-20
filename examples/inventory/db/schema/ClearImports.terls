@@ -1,0 +1,6 @@
+#!/usr/bin/env -S terlc run
+/** Clear the entire disposable import buffer after a catalog upgrade. */
+import turlo.database.Schema.
+import turlo.database.Schema.{Table, AlterTable}.
+
+Schema.emit([Table("import_rows", AlterTable).truncate()]).

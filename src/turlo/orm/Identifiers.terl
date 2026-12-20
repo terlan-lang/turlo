@@ -1,0 +1,63 @@
+/** Reproducible fixture identifiers and documentation addresses. */
+module turlo.orm.Identifiers.
+
+import turlo.orm.Factories.{Codes, Factory, Fake, InvalidRange, Numbers}.
+import turlo.orm.Temporal.ReferenceTime.
+
+/** A seed for sample data. Replaying positions can repeat identifiers.
+ * Use these values only for tests and development fixtures. */
+pub struct Identifiers { seed: Int }.
+
+/** Share a seed across formats or supply separate seeds for independent fields. */
+pub constructor Identifiers {
+    /** A negative seed fails before a nonempty batch is built. */
+    (seed: Int): Identifiers -> Identifiers { seed: seed }
+}.
+
+/** Map an index to one of three documentation networks and a host from 1 to 254. */
+host(index: Int): String ->
+    let prefix = case index div 254 { 0 -> "192.0.2."; 1 -> "198.51.100."; _ -> "203.0.113." };
+    prefix + ((index rem 254) + 1).to_string().
+
+/** Draw IPv4 fixture addresses from the three TEST-NET blocks. */
+pub (ids: Identifiers) ipv4(): Factory[String] ->
+    Numbers(0, 761).sample(ids.seed).map((fake: Fake, index: Int) -> host(index)).
+
+/** Draw six hexadecimal groups after the IPv6 documentation prefix. */
+pub (ids: Identifiers) ipv6(): Factory[String] ->
+    Codes(4, "0123456789abcdef").sample(ids.seed).join(6, ":")
+        .state((groups: String) -> "2001:db8:" + groups).
+
+/** Preserve the low two bits of the hexadecimal digit and set the high bits to 10. */
+variant(digit: String): String ->
+    if {
+        "048c".contains(digit) -> "8";
+        "159d".contains(digit) -> "9";
+        "26ae".contains(digit) -> "a";
+        _ -> "b"
+    }.
+
+/** Format 32 sampled digits with the version and variant at their fixed offsets. */
+version_four(hex: String): String ->
+    hex.utf8_slice(0, 8) + "-" + hex.utf8_slice(8, 4) + "-4" + hex.utf8_slice(13, 3)
+        + "-" + variant(hex.utf8_slice(16, 1)) + hex.utf8_slice(17, 3) + "-" + hex.utf8_slice(20, 12).
+
+/** Produce lower-case UUID version 4 strings with deterministic sample bits. */
+pub (ids: Identifiers) uuid(): Factory[String] ->
+    Codes(32, "0123456789abcdef").sample(ids.seed).state(version_four).
+
+/** Write a 48-bit Unix millisecond timestamp as ten Crockford base32 digits. */
+prefix(milliseconds: Int, width: Int, alphabet: String): String ->
+    when { true <- width > 0 } else { _ -> "" };
+    prefix(milliseconds div 32, width - 1, alphabet) + alphabet.utf8_slice(milliseconds rem 32, 1).
+
+/** Use the supplied clock sample for every ULID in the batch. Draw the
+ * 80-bit suffix by sequence. Negative instants return InvalidRange.
+ * Rows within the same millisecond have no guaranteed sort order. */
+pub (ids: Identifiers) ulid(clock: ReferenceTime): Factory[String] ->
+    let milliseconds = clock.unix_milliseconds();
+    let alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let valid = milliseconds >= 0 and milliseconds <= 281474976710655;
+    let time = if { valid -> prefix(milliseconds, 10, alphabet); _ -> "" };
+    Codes(16, alphabet).sample(ids.seed).requiring(valid, InvalidRange)
+        .state((suffix: String) -> time + suffix).

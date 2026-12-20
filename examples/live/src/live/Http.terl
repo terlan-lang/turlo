@@ -1,0 +1,22 @@
+/** One session-scoped product and two typed callbacks using Turlo’s browser runtime. */
+module live.Http.
+
+import std.collections.Map.
+import std.core.Int.
+import std.core.Option.Some.
+import std.http.{Request, Response, Router}.
+import live.turlo_views.ProductCard.
+import live.turlo_views.Endpoints.
+
+
+/** Declare server functions once. Only the page needs an application route. */
+pub router(): Router -> configure_router(Map()).
+
+/** Allow the HTTP fixture to exercise expiry without waiting five minutes. */
+pub configure_router(environment: Map[String, String]): Router ->
+    let seconds = case environment.get("TURLO_ENDPOINT_SECONDS") {
+        Some(value) -> case Int.from_string(value) { Some(duration) -> duration; _ -> 0 };
+        _ -> 300
+    };
+    Endpoints.mount(Router())
+        .get("/product", (request: Request) -> ProductCard.render(request, "mug", seconds)).

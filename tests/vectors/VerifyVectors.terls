@@ -1,0 +1,155 @@
+#!/usr/bin/env -S terlc run
+/** Verify a generated pgvector model against a migrated PostgreSQL database. */
+import inventory.Document.
+import inventory.Document.{DocumentChange, DocumentRecord, NewDocument}.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{String, Unit, Result}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.data.Json.
+import std.http.{Request, Response}.
+import turlo.auth.Members.ScopePolicy.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.PooledSession.
+import turlo.orm.Keysets.IncompatibleCursor.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+import turlo.orm.Records.Loaded.
+import turlo.orm.Vectors.Vector.
+
+type Trace.
+impl QueryListener for Trace {
+    (_trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(event.sql.contains("features <=> $2::text::public.vector"));
+        assert(event.sql.contains("title IS NOT DISTINCT FROM $3"));
+        assert(event.sql.contains("features <=> $4::text::public.vector"));
+        assert(event.sql.contains("$5::text::double precision"));
+        assert(not event.sql.contains("0.75") and not event.sql.contains("tenant-a"));
+        Unit.
+}.
+
+codes(rows: List[DocumentRecord]): String -> String.concat([row.key.code | row <- rows]).
+
+/** Round-trip the single and batch write paths, including a SQL NULL. */
+seed(pool: Pool, axis: Vector): Bool ->
+    let docs = Document.bind(pool, "tenant-a");
+    let draft = NewDocument("a", "visible").with_embedding(Some(axis));
+    let diagonal = Vector([0.75, 0.75, 0.0]);
+    when {
+        Some(Some(input)) <- draft.embedding();
+        true <- input == axis;
+        Ok(first) <- docs.create(draft);
+        Some(vector) <- first.value.embedding;
+        true <- vector == axis;
+        Ok(_) <- Document.bind(pool, "tenant-b").create(draft);
+        Ok([b, c, d, e, f, g]) <- Document.create_many_in(PooledSession(pool), "tenant-a", [
+            NewDocument("b", "visible").with_embedding(Some(diagonal)),
+            NewDocument("c", "visible").with_embedding(Some(Vector([0.0, 1.0, 0.0]))),
+            NewDocument("d", "visible").with_embedding(Some(Vector([-1.0, 0.0, 0.0]))),
+            NewDocument("e", "hidden").with_embedding(Some(Vector([2.0, 0.0, 0.0]))),
+            NewDocument("f", "visible").with_embedding(None),
+            NewDocument("g", "visible").with_embedding(Some(Vector([0.0, 0.0, 0.0])))
+        ]);
+        true <- b.value.embedding == Some(diagonal) and f.value.embedding == None;
+        true <- codes([b, c, d, e, f, g]) == "bcdefg";
+        Ok([Some(projected)]) <- docs.query().filter(Document.by_code("b")).select(Document.column_embedding());
+        true <- projected == diagonal;
+        Ok(changed) <- f.update(DocumentChange().set_embedding(Some(axis)), docs);
+        true <- changed.value.embedding == Some(axis);
+        Ok(cleared) <- changed.update(DocumentChange().set_embedding(None), docs);
+        true <- cleared.value.embedding == None;
+        Err(_) <- docs.create(NewDocument("bad", "wrong dimension").with_embedding(Some(Vector([1.0, 2.0]))))
+    } else { _ -> false };
+    true.
+
+/** The inclusive threshold uses cosine similarity, independent of magnitude. */
+similarity(pool: Pool, axis: Vector): Bool ->
+    let docs = Document.bind(pool, "tenant-a");
+    let field = Document.field_embedding();
+    let observed = docs.observing(QueryEvents().listen(Trace));
+    when {
+        Ok(rows) <- observed.query().filter(Document.by_title("visible")).similar_to(field, axis, 0.75).take(10);
+        true <- codes(rows) == "a";
+        Ok(exact) <- docs.query().similar_to(field, axis, 1.0).take(10);
+        true <- codes(exact) == "ae";
+        Ok(close) <- docs.query().similar_to(field, axis, 0.7).take(10);
+        true <- codes(close) == "aeb";
+        Ok(4) <- docs.query().filter(field.similar_to(axis, 0.0)).count();
+        Ok(5) <- docs.query().filter(field.similar_to(axis, -1.0)).count();
+        Ok(0) <- docs.query().filter(field.similar_to(Vector([0.0, 0.0, 0.0]), 0.0)).count();
+        Ok(3) <- docs.query().filter(field.similar_to(axis, 1.0).or_where(Document.by_code("f"))).count();
+        Err(_) <- docs.query().order_by_distance(field, Vector([1.0, 0.0])).take(5)
+    } else { _ -> false };
+    true.
+
+/** Non-finite distance from a zero vector precedes SQL NULL, both after
+ * finite scores. Rebind the exact PostgreSQL score across keyset windows. */
+windows(pool: Pool, axis: Vector): Bool ->
+    let query = Document.bind(pool, "tenant-a").query();
+    let field = Document.field_embedding();
+    let ranked = query.order_by_distance(field, axis);
+    when {
+        Ok(page) <- Pagination(default_size = 3).page();
+        Ok(result) <- ranked.fetch(page);
+        true <- result.body().total == 7 and codes(result.body().data) == "aeb";
+        Ok(start) <- ranked.keyset(1);
+        Ok(tie) <- ranked.keyset(1, start.next);
+        true <- codes(start.data) == "a" and codes(tie.data) == "e";
+        Ok(first) <- ranked.keyset(3);
+        Ok(second) <- ranked.keyset(3, first.next);
+        Ok(last) <- ranked.keyset(3, second.next);
+        true <- codes(first.data) == "aeb" and codes(second.data) == "cdg" and codes(last.data) == "f";
+        Ok(back) <- ranked.keyset_before(3, last.previous);
+        true <- codes(back.data) == "cdg";
+        Err(changed) <- query.order_by_distance(field, Vector([0.0, 1.0, 0.0])).keyset(3, first.next);
+        true <- changed.code == IncompatibleCursor
+    } else { _ -> false };
+    true.
+
+type Guard.
+impl ScopePolicy for Guard {
+    (_guard: Guard) authorize_scope(_request: Request): Result[String, Response] -> Ok("web").
+}.
+
+store(pool: Pool, value: String): Response ->
+    let body = "{\"code\":\"new\",\"title\":\"public\",\"embedding\":" + value + "}";
+    Document.store(Guard, PooledSession(pool), Request(method = "POST", params = [{"project", "web"}],
+        headers = [{"content-type", "application/json"}], body = body)).
+
+/** Keep the public field a JSON array of numbers. */
+public_values(pool: Pool): Bool ->
+    when {
+        true <- store(pool, "[]").status_code() == 422;
+        true <- store(pool, "[1,\"x\",0]").status_code() == 422;
+        true <- store(pool, "\"[1,0,0]\"").status_code() == 422;
+        response <- store(pool, "[0.25,0,1]");
+        true <- response.status_code() == 201;
+        Some(text) <- response.body_text();
+        Ok(body) <- Json.parse(text);
+        Ok(vector) <- body.get("embedding");
+        Ok(3) <- vector.length();
+        Ok(component) <- vector.at(0);
+        Ok(value) <- component.as_float();
+        true <- value == 0.25;
+        Ok(properties) <- Document.public_schema().get("properties");
+        Ok(field) <- properties.get("embedding");
+        Ok(items) <- field.get("items");
+        Ok(kind) <- items.get("type");
+        Ok("number") <- kind.as_string()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) } else { _ -> false };
+    when { true <- public_values(pool) } else { _ -> _ <- println("Vector HTTP checks failed"); false };
+    let axis = Vector([1.0, 0.0, 0.0]);
+    when { true <- seed(pool, axis) } else { _ -> _ <- println("Vector writes failed"); false };
+    when { true <- similarity(pool, axis) } else { _ -> _ <- println("Similarity checks failed"); false };
+    when { true <- windows(pool, axis) } else { _ -> _ <- println("Distance windows failed"); false };
+    true.
+
+assert(run());
+println("Mapped pgvector HTTP and database reads and writes, similarity, binding, dimensions and bidirectional distance windows passed").

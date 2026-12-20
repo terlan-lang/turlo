@@ -1,0 +1,217 @@
+/** PostgreSQL password accounts with expiring, single-use email challenges. */
+module turlo.auth.PostgresAccounts.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Pool, Row}.
+import turlo.database.{PostgresSessions, Schema}.
+import turlo.database.PostgresSessions.Session.
+import turlo.orm.ReadModels.{Column, Edit, Relation, ScopedUpdates}.
+import turlo.orm.Timestamps.Timestamp.
+import turlo.orm.Locks.{RowLock, ForUpdate, SkipLocked}.
+import turlo.auth.Identity.{Account, Users, Lookup, ByLogin, ById, ByToken}.
+import turlo.auth.Recovery.{AccountStore, Purpose, EmailVerification, PasswordReset, Recovery, Mailer}.
+import turlo.auth.AccountFlows.{Challenge, ChallengeQueue, Flows}.
+import turlo.auth.Identity.Guard.
+import turlo.routing.Routes.RouteSet.
+import std.http.{Request, Response}.
+
+/** A password account's public projection. Verification policies can check verified. */
+pub struct Member { email: String, verified: Bool }.
+
+/** Keep credentials out of the public member projection. */
+struct Credentials { member: Member, encoded: String, epoch: Int }.
+
+/** Use a URL-backed session for shared routes and a bound pool inside one worker.
+ * Keep one row per canonical email and advance session_epoch on address changes.
+ */
+pub struct Accounts {
+    #storage: Session, #connect: (String) -> Result[Pool, Error],
+    #members: Relation[Credentials], #source: String
+}.
+
+/** Configure password login, account recovery and queued delivery. */
+pub constructor Accounts {
+    /** Validate the unqualified public table name without opening a connection.
+     * Retain its qualified name as the notification source across deployments. */
+    (storage: Session, connect: (String) -> Result[Pool, Error], table: String = "accounts"): Result[Accounts, Error] ->
+        when { Ok(source) <- Schema.public_table(table) } else { Err(reason) -> Err(reason) };
+        Ok(Accounts { #storage: storage, #connect: connect, #members: Relation[Credentials](table), #source: source })
+}.
+
+/** Decode the private login projection before checking the session epoch. */
+credentials(row: Row): Result[Credentials, Error] ->
+    when {
+        Ok(email) <- row.string("email");
+        Ok(verified) <- row.bool("verified");
+        Ok(encoded) <- row.string("password_hash");
+        Ok(epoch) <- row.int("session_epoch")
+    } else { Err(reason) -> Err(reason) };
+    Ok(Credentials(member = Member(email = email, verified = verified), encoded = encoded, epoch = epoch)).
+
+/** Keep database failures separate from a missing or revoked account. */
+lookup(store: Accounts, email: String, epoch: Option[String]): Result[Option[Account[Member]], Error] ->
+    let table = store.#members;
+    let query = table.scoped(table.text("email").equal_to(email));
+    let fields = table.fields(["email", "verified", "password_hash", "session_epoch"]);
+    when {
+        Ok(pool) <- store.#storage.pool(store.#connect);
+        Ok(Some(user)) <- fields.first(pool, query, credentials)
+    } else { Err(reason) -> Err(reason); _ -> Ok(None) };
+    let version = user.epoch.to_string();
+    when { true <- epoch == None or epoch == Some(version) } else { _ -> Ok(None) };
+    Ok(Some(Account[Member](id = version + ":" + user.member.email, encoded = user.encoded, actor = user.member))).
+
+/** Use the same table for password authentication and recovery. */
+pub impl Users[Member] for Accounts {
+    /** Reload the exact address and session epoch. Token authentication needs its own provider. */
+    (store: Accounts) find_user(key: Lookup): Result[Option[Account[Member]], Error] ->
+        case key {
+            ByLogin(email) -> lookup(store, email, None);
+            ById(id) -> case id.split_once(":") {
+                Some({epoch, email}) -> lookup(store, email, Some(epoch));
+                None -> Ok(None)
+            };
+            ByToken(_) -> Ok(None)
+        }.
+}.
+
+/** Keep each purpose's digest and deadline together. */
+challenge_fields(table: Relation[Credentials], purpose: Purpose): {Column[Credentials, String], Column[Credentials, Timestamp]} ->
+    case purpose {
+        EmailVerification -> {table.text("verify_digest"), table.timestamp("verify_until")};
+        PasswordReset -> {table.text("reset_digest"), table.timestamp("reset_until")}
+    }.
+
+/** Run each mutation under the request deadline and commit before sending any mail. */
+write(store: Accounts, action: (Connection) -> Result[Int, Error]): Result[Int, Error] ->
+    when { Ok(pool) <- store.#storage.pool(store.#connect) } else { Err(reason) -> Err(reason) };
+    PostgresSessions.transaction[Int](pool, action).
+
+/** Report whether the single eligible account changed and propagate storage failures. */
+changed(result: Result[Int, Error]): Result[Bool, Error] ->
+    case result { Ok(count) -> Ok(count == 1); Err(reason) -> Err(reason) }.
+
+/** Consume a challenge and perform its purpose-specific edits in the same statement. */
+redeem(store: Accounts, email: String, purpose: Purpose, digest: String, changes: List[Edit[Credentials]]): Result[Bool, Error] ->
+    let table = store.#members;
+    let {secret, deadline} = challenge_fields(table, purpose);
+    let query = table.scoped(table.text("email").equal_to(email))
+        .filter(secret.equal_to(digest)).filter(deadline.unexpired());
+    let edits = changes.concat([secret.clear(), deadline.clear()]);
+    changed(write(store, (connection) -> query.update_in(connection, edits))).
+
+/** PostgreSQL serializes competing updates and rechecks the digest on the winning row. */
+pub impl AccountStore for Accounts {
+    /** Replace one outstanding challenge without modifying the other purpose. */
+    (store: Accounts) issue_token(email: String, purpose: Purpose, digest: String, seconds: Int): Result[Bool, Error] ->
+        let table = store.#members;
+        let account = table.scoped(table.text("email").equal_to(email));
+        let query = case purpose {
+            EmailVerification -> account.filter(table.boolean("verified").equal_to(false));
+            PasswordReset -> account
+        };
+        let {secret, deadline} = challenge_fields(table, purpose);
+        let edits = [secret.set(digest), deadline.schedule_after_seconds(seconds)];
+        changed(write(store, (connection) -> query.update_in(connection, edits))).
+
+    /** A failed delivery may only remove its own digest. */
+    (store: Accounts) discard_token(email: String, purpose: Purpose, digest: String): Result[Unit, Error] ->
+        let table = store.#members;
+        let {secret, deadline} = challenge_fields(table, purpose);
+        let query = table.scoped(table.text("email").equal_to(email)).filter(secret.equal_to(digest));
+        case write(store, (connection) -> query.update_in(connection, [secret.clear(), deadline.clear()])) {
+            Ok(_) -> Ok(Unit);
+            Err(reason) -> Err(reason)
+        }.
+
+    /** Verify and consume the current, unexpired challenge in one update. */
+    (store: Accounts) verify_address(email: String, digest: String): Result[Bool, Error] ->
+        redeem(store, email, EmailVerification, digest, [store.#members.boolean("verified").set(true)]).
+
+    /** Revoke earlier sessions and consume the reset challenge in the same update as the password. */
+    (store: Accounts) replace_password(email: String, digest: String, encoded: String): Result[Bool, Error] ->
+        let table = store.#members;
+        redeem(store, email, PasswordReset, digest,
+            [table.text("password_hash").set(encoded), table.integer("session_epoch").increment_by(1)]).
+}.
+
+/** Bind verification to the current user. Mount on the browser scope used for login. */
+pub (store: Accounts) routes(guard: Guard, flows: Flows): RouteSet ->
+    flows.routes(store, store, (request: Request) -> case guard.user(request, store) {
+        Ok(member) -> Ok(member.email);
+        Err(response) -> Err(response)
+    }).
+
+/** The acknowledgement must match the attempt assigned by PostgreSQL. */
+struct Notification { id: Int, attempt: Int, challenge: Challenge }.
+
+/** The claimed notification disappeared or another worker replaced the delivery attempt. */
+pub type LostNotification.
+
+/** Store only the address, purpose and configured lifetime before looking up eligibility. */
+pub impl ChallengeQueue for Accounts {
+    /** Insert one notification request. The account and pending secret are untouched. */
+    (store: Accounts) enqueue(challenge: Challenge): Result[Unit, Error] ->
+        let table = Relation[Notification]("turlo_account_notifications");
+        let verification = case challenge.purpose { EmailVerification -> true; PasswordReset -> false };
+        let edits = [table.text("source").set(store.#source), table.text("email").set(challenge.request.email),
+            table.boolean("verification").set(verification), table.integer("lifetime").set(challenge.request.seconds)];
+        case write(store, (connection) -> table.insert_in(connection, edits)) {
+            Ok(_) -> Ok(Unit);
+            Err(reason) -> Err(reason)
+        }.
+}.
+
+/** Read the new attempt number and reconstruct the challenge after a claim. */
+notification(row: Row): Result[Notification, Error] ->
+    when {
+        Ok(id) <- row.int("id");
+        Ok(attempt) <- row.int("attempts");
+        Ok(email) <- row.string("email");
+        Ok(verification) <- row.bool("verification");
+        Ok(lifetime) <- row.int("lifetime")
+    } else { Err(reason) -> Err(reason) };
+    let purpose = if { verification -> EmailVerification; _ -> PasswordReset };
+    let challenge = Challenge(request = Recovery(email = email, seconds = lifetime), purpose = purpose);
+    Ok(Notification(id = id, attempt = attempt, challenge = challenge)).
+
+/** Lock the oldest eligible identity, then read the updated lease before committing. */
+claim(connection: Connection, table: Relation[Notification], source: String): Result[Option[Notification], Error] ->
+    let id = table.integer("id");
+    let attempts = table.integer("attempts");
+    let ready = table.timestamp("ready_at");
+    let queue = table.scoped(table.text("source").equal_to(source));
+    let pending = queue.filter(attempts.less_than(3)).filter(ready.ready_now()).order_by([id.ascending()]);
+    let lock = RowLock(connection, ForUpdate, SkipLocked);
+    when { Ok(Some(key)) <- table.fields(["id"]).first_locked(lock, pending, (row: Row) -> row.int("id")) }
+    else { Err(reason) -> Err(reason); _ -> Ok(None) };
+    let fields = table.fields(["id", "email", "verification", "lifetime", "attempts"]);
+    let edits = [attempts.increment_by(1), ready.schedule_after_seconds(60)];
+    when { Ok([item]) <- queue.filter(id.equal_to(key)).update_returning_in(connection, fields, edits, notification) }
+    else { Err(reason) -> Err(reason); _ -> Err(Error(LostNotification, "Recovery notification disappeared")) };
+    Ok(Some(item)).
+
+/** Claim one pending notification and commit its lease before sending mail.
+ * Return false when no unlocked row qualifies. Failed delivery can retry after
+ * a minute. Three failed attempts leave the row for inspection. Workers must
+ * finish within the lease. A later delivery can supersede an earlier token.
+ * A stale acknowledgement fails without removing the new worker's attempt.
+ */
+pub (store: Accounts) deliver_next(mail: Mailer): Result[Bool, Error] ->
+    let table = Relation[Notification]("turlo_account_notifications");
+    let source = store.#source;
+    when {
+        Ok(pool) <- store.#storage.pool(store.#connect);
+        Ok(Some(item)) <- PostgresSessions.transaction[Option[Notification]](pool, (connection) -> claim(connection, table, source))
+    } else { Err(reason) -> Err(reason); _ -> Ok(false) };
+    let lease = table.scoped(table.text("source").equal_to(source))
+        .filter(table.integer("id").equal_to(item.id))
+        .filter(table.integer("attempts").equal_to(item.attempt));
+    when {
+        Ok(_) <- item.challenge.deliver(store, mail);
+        Ok(removed) <- PostgresSessions.transaction[Int](pool, (connection) -> lease.delete_in(connection))
+    } else { Err(reason) -> Err(reason) };
+    if { removed == 1 -> Ok(true); _ -> Err(Error(LostNotification, "Recovery notification lease changed")) }.

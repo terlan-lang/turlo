@@ -1,0 +1,99 @@
+#!/bin/sh
+# Run the newer framework CLI in an existing generated PostgreSQL project.
+# Validate the candidate first and keep rollback copies until every swap succeeds.
+set -eu
+framework=$1
+compiler=$2
+fail() { echo "turlo upgrade: $*" >&2; exit 1; }
+for item in terlan.toml terlan.lock scripts/Console.terls; do
+    [ -f "$item" ] && [ ! -L "$item" ] || fail "expected generated file $item"
+done
+for item in scripts src vendor vendor/turlo vendor/turlo.sha256 turlo; do
+    [ ! -L "$item" ] || fail "refusing symlink $item"
+done
+grep -qx 'sql_verifier = "terlan-postgres"' terlan.toml || fail 'expected a generated PostgreSQL application'
+app=$(sed -n 's/^namespace = "\([a-z][a-z0-9_]*\)"$/\1/p' terlan.toml)
+[ -n "$app" ] && [ -f "src/$app/Http.terl" ] || fail 'invalid application namespace'
+[ "$(grep -c '^turlo = { path = ".*" }$' terlan.toml)" = 1 ] || fail 'expected a single Turlo path dependency'
+# The existing project owns the layout, even when invoked by a different CLI.
+native=0
+if [ -e vendor/turlo ] || [ -e vendor/turlo.sha256 ] || [ -e turlo ] || grep -qx 'turlo = { path = "vendor/turlo" }' terlan.toml; then
+    grep -qx 'turlo = { path = "vendor/turlo" }' terlan.toml || fail 'existing launcher or vendor files are not managed by Turlo'
+    [ -s vendor/turlo.sha256 ] && [ -d vendor/turlo ] || fail 'incomplete Turlo installation'
+    (cd vendor/turlo && "$framework/bin/fingerprint") | cmp -s - vendor/turlo.sha256 || fail 'framework snapshot has been edited'
+    if [ -f vendor/turlo/templates/api/turlo.in ]; then
+        [ -f turlo ] || fail 'incomplete Turlo installation'
+        cmp -s turlo vendor/turlo/templates/api/turlo.in || fail 'local launcher has been edited'
+    else
+        [ ! -e turlo ] && [ -f "src/$app/Main.terl" ] || fail 'expected a compiled application without a project launcher'
+        native=1
+    fi
+fi
+# A nested project can resolve missing imports through the running release.
+# Check outside the application, then prepare the swap on its filesystem.
+project=$(pwd -P)
+stage=$(mktemp -d)
+stage=$(CDPATH= cd -- "$stage" && pwd -P)
+swap=''
+changes=''
+cleanup() {
+    if [ -n "$changes" ]; then
+        for path in $changes; do
+            if [ -e "$swap/backup/$path" ]; then
+                if [ -e "$path" ]; then mv "$path" "$swap/discard/$path"; fi
+                mv "$swap/backup/$path" "$path"
+            elif [ ! -e "$swap/$path" ] && [ -e "$path" ]; then
+                mv "$path" "$swap/discard/$path"
+            fi
+        done
+    fi
+    if [ -n "$swap" ]; then rm -r -- "$swap"; fi
+    rm -r -- "$stage"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+case "$stage/" in "$project/"*) fail 'set TMPDIR outside the application for upgrade checks' ;; esac
+TURLO_NATIVE_PROJECT="$native" "$framework/bin/snapshot" "$framework" "$stage"
+set -- src scripts terlan.lock
+if [ -d db ]; then set -- "$@" db; fi
+for package in vendor/*; do
+    case "$package" in vendor/turlo|vendor/turlo.sha256) continue ;; esac
+    if [ -d "$package" ]; then set -- "$@" "$package"; fi
+done
+tar --exclude=.terlan --exclude=_build -cf "$stage/application.tar" "$@"
+tar -xf "$stage/application.tar" -C "$stage"
+rm -- "$stage/application.tar"
+sed 's|^turlo = { path = ".*" }$|turlo = { path = "vendor/turlo" }|' terlan.toml >"$stage/terlan.toml"
+sed "s/__APP__/$app/g" "$framework/templates/api/LegacyConsole.terls.in" >"$stage/original"
+sed "s/__APP__/$app/g" "$framework/templates/api/PreDiagnosticsConsole.terls.in" >"$stage/pre_diagnostics"
+sed "s/__APP__/$app/g" "$framework/templates/api/Console.terls.in" >"$stage/current"
+files="vendor/turlo vendor/turlo.sha256"
+if [ "$native" = 0 ]; then files="$files turlo terlan.toml"; fi
+if [ "$native" = 0 ] && { cmp -s scripts/Console.terls "$stage/original" || cmp -s scripts/Console.terls "$stage/pre_diagnostics"; }; then
+    cp "$stage/current" "$stage/scripts/Console.terls"
+    files="$files scripts/Console.terls"
+else
+    echo 'Keeping existing console registrations.'
+fi
+export TERLAN_PACKAGE_CACHE_DIR=${TERLAN_PACKAGE_CACHE_DIR:-"$PWD/.terlan/packages"}
+case "$TERLAN_PACKAGE_CACHE_DIR" in /*) ;; *) export TERLAN_PACKAGE_CACHE_DIR="$PWD/$TERLAN_PACKAGE_CACHE_DIR" ;; esac
+case "$compiler" in /*) ;; */*) compiler="$PWD/$compiler" ;; esac
+(cd "$stage"
+    # Consumer checks alone can accept an unresolved transitive import.
+    "$compiler" --cache-dir "$stage/framework-cache" check vendor/turlo/src
+    "$framework/bin/restore" "$framework" "$compiler"
+    "$compiler" check scripts/Console.terls
+    if [ "$native" = 1 ]; then "$compiler" check "src/$app/Main.terl"; fi
+    if [ "$native" = 0 ] && cmp -s current scripts/Console.terls; then
+        TERLC="$compiler" ./turlo command route:list >/dev/null
+    fi)
+swap=$(mktemp -d "$PWD/.turlo-upgrade.XXXXXXXX")
+mkdir -p vendor "$swap/vendor" "$swap/scripts" "$swap/backup/vendor" "$swap/backup/scripts" "$swap/discard/vendor" "$swap/discard/scripts"
+for path in $files; do mv "$stage/$path" "$swap/$path"; done
+for path in $files; do
+    changes="$path $changes"
+    if [ -e "$path" ]; then mv "$path" "$swap/backup/$path"; fi
+    mv "$swap/$path" "$path"
+done
+changes=''
+echo 'Upgraded Turlo. Review the changes, rebuild the server and restart workers. Migrations remain unapplied.'

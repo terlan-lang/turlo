@@ -1,0 +1,48 @@
+#!/usr/bin/env -S terlc run
+/** Check in-process auth, cookie scope, controlled expiry and structured assertions. */
+import std.core.Option.{Some, None}.
+import std.crypto.Hash.
+import std.http.{Request, Response, Router}.
+import std.io.Console.println.
+import turlo.auth.Auth.
+import turlo.testing.Testing.Browser.
+
+login(request: Request): Response ->
+    if {
+        Auth.verified_bearer(request.header("authorization"), Hash.sha256("test")) ->
+            Response().json({ok: true}).with_header("Set-Cookie", "sid=abc; Path=/account; Max-Age=5; HttpOnly");
+        _ -> Auth.unauthenticated()
+    }.
+
+account(request: Request): Response ->
+    if {
+        request.cookie("sid") == Some("abc") -> Response().json({data: [{id: 1}]});
+        _ -> Auth.unauthenticated()
+    }.
+
+save(request: Request): Response ->
+    assert(request.header("content-type") == Some("application/json"));
+    Response().with_status(422).json({error: "invalid_fields", errors: [{field: "title", code: "blank"}, {field: "id", code: "missing"}]}).
+
+check(): Bool ->
+    let browser = Browser(Router().get("/login", login).get("/account", account).get("/accounts", account)
+        .post("/save", save).get("/logout", (_request: Request) -> Response.text("ok").with_header("set-cookie", "sid=; Path=/account; Max-Age=0")));
+    assert(browser.get("/login").status(401));
+    let visit = browser.bearer("test").get("/login");
+    assert(visit.json_is("ok", true));
+    assert(visit.next.get("/account?test=1").json_is("data.0.id", 1));
+    assert(not visit.next.get("/account").json_is("data.0.id", "1"));
+    assert(visit.next.get("/accounts").status(401));
+    assert(visit.next.guest().get("/account").status(401));
+    assert(visit.next.get("/logout").next.get("/account").status(401));
+    when { Some(before) <- visit.next.advance(4); Some(expired) <- before.advance(1); None <- expired.advance(-1) }
+    else { _ -> false };
+    assert(before.get("/account").status(200));
+    assert(expired.get("/account").status(401));
+    let invalid = browser.post("/save", {title: ""});
+    assert(invalid.invalid("title", "blank"));
+    assert(not invalid.invalid("id", "blank"));
+    true.
+
+assert(check());
+println("Feature browser, credentials, scoped cookies, time and validation passed").

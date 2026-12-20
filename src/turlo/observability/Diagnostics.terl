@@ -1,0 +1,168 @@
+/** Structured request diagnostics with transactional handoff to PostgreSQL workers. */
+module turlo.observability.Diagnostics.
+
+import std.core.{Error, Option, Result, String, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.data.Json.JsonEncodable.
+import std.db.Postgres.{Pool, Connection, execute, transaction}.
+import turlo.orm.Keysets.
+import turlo.orm.ReadModels.Relation.
+import std.http.{Request, Response}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.console.Commands.Input.
+import std.time.Clock.
+import turlo.http.Failures.{Incident, Reporter}.
+import turlo.queue.PostgresJobs.{Destination, Decision, DecisionListener, Released}.
+import turlo.scheduling.PostgresSchedules.{Runner, ScheduleHandler, ScheduleOutcome, Completed, Overlapping}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryListener}.
+import turlo.queue.Queue.{Processed, Quarantined}.
+import turlo.scheduling.Scheduling.{Occurrence, AlreadyDispatched}.
+import turlo.observability.Tracing.
+
+/** A diagnostics table shared by one application and its workers. */
+pub struct Journal { pool: Pool }.
+
+/** A trusted correlation key and optional sampled upstream identity. Never use these values for authorization. */
+pub struct Scope { #journal: Journal, request_id: String, trace_id: String, parent_span_id: String }.
+
+/** No usable request identity or no decodable export. */
+pub type InvalidReport.
+
+/** Start a scope for a scheduler, command or test with its own nonempty correlation key. */
+pub (journal: Journal) scope(id: String): Option[Scope] ->
+    if {
+        id.trim() == "" -> None;
+        _ -> Some(Scope { #journal: journal, request_id: id, trace_id: "", parent_span_id: "" })
+    }.
+
+/** Read only host identity. Unsampled requests retain a local ID without any upstream trace fields. */
+pub (journal: Journal) request(request: Request): Option[Scope] ->
+    when { Some(context) <- request.context(); Some(local) <- journal.scope(context.request_id) }
+    else { _ -> None };
+    case Tracing.capture(context) {
+        None -> Some(local);
+        Some(origin) -> Some(Scope { #journal: journal, request_id: local.request_id,
+            trace_id: origin.trace_id, parent_span_id: origin.parent_span_id })
+    }.
+
+/** A journal row may refer to a queued job or to a standalone observation. */
+type Entry.
+
+/** Persist only framework-selected fields. Zero denotes a non-job event. */
+write(scope: Scope, target: Pool | Connection, event: String, job: Int, fields: Json): Result[Unit, Error] ->
+    let entries = Relation[Entry]("turlo_diagnostics");
+    let linked = if { job == 0 -> None; _ -> Some(job) };
+    when {
+        Ok(plan) <- entries.insert_statement([entries.text("request_id").set(scope.request_id),
+            entries.text("trace_id").set(scope.trace_id), entries.text("parent_span_id").set(scope.parent_span_id),
+            entries.text("event").set(event), entries.integer("job_id").set_optional(linked), entries.document("fields", fields)]);
+        Ok(_) <- execute(target, plan.sql, plan.params)
+    } else { Err(reason) -> Err(reason) };
+    Ok(Unit).
+
+/** Append an application checkpoint. Supply a fixed public operation label, never user input. */
+pub (scope: Scope) info(operation: String): Result[Unit, Error] ->
+    write(scope, scope.#journal.pool, "log.info", 0, Json.encode({operation: operation})).
+
+/** Time a handler and return its response unchanged even if diagnostic storage fails. */
+pub (scope: Scope) http(request: Request, handler: (Request) -> Response): Response ->
+    let start = Clock.monotonic_time_ns();
+    let response = handler(request);
+    let _saved = write(scope, scope.#journal.pool, "http.response", 0,
+        Json.encode({status: response.status_code(), duration_ns: Clock.monotonic_time_ns() - start}));
+    response.
+
+/** Observe server exceptions through FailurePolicy without retaining the exception or message. */
+pub impl Reporter for Scope {
+    /** Keep the numeric status only. A reporting outage never replaces the original response. */
+    (scope: Scope) report(event: Incident): Unit ->
+        let _saved = write(scope, scope.#journal.pool, "http.exception", 0, Json.encode({status: event.status}));
+        Unit.
+}.
+
+/** Observe successful SQL on a session with an independent connection available for reporting. */
+pub impl QueryListener for Scope {
+    /** Discard SQL, literals, names, bindings and rows. Store elapsed time and placeholder count. */
+    (scope: Scope) executed(event: ExecutedQuery): Unit ->
+        let _saved = write(scope, scope.#journal.pool, "db.query", 0,
+            Json.encode({duration_ns: event.duration_ns, parameter_count: event.parameter_count}));
+        Unit.
+}.
+
+/** Enqueue a job and link its identity inside an existing business transaction. Propagate errors to roll back. */
+pub (scope: Scope) dispatch_in(connection: Connection, dest: Destination, payload: JsonEncodable): Result[Int, Error] ->
+    when {
+        Ok(id) <- dest.dispatch_in(connection, payload);
+        Ok(_) <- write(scope, connection, "job.queued", id, Json.object())
+    } else { Err(reason) -> Err(reason) };
+    Ok(id).
+
+/** Commit the job and its origin together using this journal's pool. */
+pub (scope: Scope) dispatch(dest: Destination, payload: JsonEncodable): Result[Int, Error] ->
+    let value = Json.encode(payload);
+    transaction[Int](scope.#journal.pool, (connection) -> scope.dispatch_in(connection, dest, value)).
+
+/** Record decisions in the worker's own transaction. Unlinked jobs produce no rows. */
+pub impl DecisionListener for Journal {
+    /** Copy correlation from the original enqueue without loading payloads or exposing handler errors. */
+    (journal: Journal) decided(connection: Connection, decision: Decision): Result[Unit, Error] ->
+        let event = case decision.state {
+            Processed -> "job.processed";
+            Quarantined -> "job.failed";
+            Released -> "job.retry";
+            _ -> "job.idle"
+        };
+        let entries = Relation[Entry]("turlo_diagnostics");
+        let kind = entries.text("event");
+        let job = entries.integer("job_id");
+        let origin = entries.scoped(kind.equal_to("job.queued")).filter(job.equal_to(decision.id));
+        let fields = Json.encode({attempt: decision.attempt, duration_ns: decision.duration_ns});
+        case entries.copy_in(connection, origin, [entries.text("request_id").retain(), entries.text("trace_id").retain(),
+            entries.text("parent_span_id").retain(), kind.set(event), job.retain(), entries.document("fields", fields)]) {
+            Ok(_) -> Ok(Unit);
+            Err(reason) -> Err(reason)
+        }.
+}.
+
+/** Observe one scheduler decision after commit or rollback. Output and failure messages stay private. */
+pub (scope: Scope) schedule(runner: Runner, item: Occurrence, handler: ScheduleHandler): Result[ScheduleOutcome, Error] ->
+    let start = Clock.monotonic_time_ns();
+    let result = runner.dispatch(item, handler);
+    let event = case result {
+        Ok(Completed(_)) -> "schedule.completed";
+        Ok(AlreadyDispatched) -> "schedule.duplicate";
+        Ok(Overlapping) -> "schedule.busy";
+        Err(_) -> "schedule.failed"
+    };
+    let _saved = write(scope, scope.#journal.pool, event, 0,
+        Json.encode({minute: item.minute, duration_ns: Clock.monotonic_time_ns() - start}));
+    result.
+
+/** Export up to 200 entries as a JSON report. Return the newest decisions in ascending identity order.
+ * A missing ID yields an empty events array. Restrict this operation to authorized operators.
+ */
+pub (journal: Journal) inspect(id: String): Result[Json, Error] ->
+    when { Some(_) <- journal.scope(id) } else { _ -> Err(Error(InvalidReport, "Missing request ID")) };
+    let entries = Relation[Entry]("turlo_diagnostics");
+    let recent = entries.scoped(entries.text("request_id").equal_to(id)).order_by([entries.integer("id").descending()]);
+    let fields = entries.fields(["id", "recorded_at", "trace_id", "parent_span_id", "event", "job_id", "fields"]);
+    when {
+        Ok(limit) <- Keysets.fetch_limit(200);
+        Ok(rows) <- fields.json_rows(journal.pool, recent, limit);
+        Ok(page) <- Keysets.window[Json, Bool](200, rows, (_item: Json) -> true, false, true)
+    } else { Err(reason) -> Err(reason) };
+    Ok(Json.encode({request_id: id, truncated: page.previous == Some(true), events: page.data})).
+
+/** Print a request report for the generated trace:show command. Hide connection and database error text. */
+pub show(connect: (String) -> Result[Pool, Error], input: Input): Result[Int, Error] ->
+    when {
+        Some(id) <- input.text("request");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(report) <- Journal(pool = pool).inspect(id)
+    } else { _ -> Err(Error(InvalidReport, "Check the request ID, database connection and diagnostics migration")) };
+    let _printed = println(report.to_string());
+    Ok(0).

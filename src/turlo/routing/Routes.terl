@@ -1,0 +1,292 @@
+/** Declare endpoints once for mounting, named URL generation and OpenAPI export. */
+module turlo.routing.Routes.
+
+import turlo.http.UrlEncoding.component.
+import std.collections.List.
+import std.collections.Map.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.{Int, Result, String}.
+import std.data.Json.
+import std.http.Router.
+import std.http.Router.RouteInfo.
+import std.http.{Request, Response}.
+import std.io.Console.println.
+
+/** Register a GET handler for reading a resource. */
+pub type Get.
+/** Register a POST handler for submitting a request body. */
+pub type Post.
+/** Register a PUT handler for replacing a resource. */
+pub type Put.
+/** Register a PATCH handler for applying a partial change. */
+pub type Patch.
+/** Register a DELETE handler for removing a resource. */
+pub type Delete.
+/** Register an explicit HEAD handler for response metadata. */
+pub type Head.
+/** Register an OPTIONS handler for discovering supported operations. */
+pub type Options.
+/** The HTTP methods supported by Turlo route declarations and contract export. */
+pub type Method = Get | Post | Put | Patch | Delete | Head | Options.
+
+/** One endpoint with a method, path pattern, request handler, deferred OpenAPI description
+ * and optional name. An empty name disables reverse lookup.
+ */
+pub struct Route {
+    method: Method,
+    path: String,
+    handler: (Request) -> Response,
+    describe: () -> Json,
+    name: String,
+}.
+
+/** Create an unnamed endpoint. Use named to include it in reverse URL lookup. */
+pub constructor Route {
+    /** Bind the method and path to a handler and description callback. Registration does not
+     * invoke either callback.
+     */
+    (method: Method, path: String, handler: (Request) -> Response, describe: () -> Json): Route ->
+        Route {method: method, path: path, handler: handler, describe: describe, name: ""}
+}.
+
+/** Return a copy with the supplied name. Duplicate names are detected when generating a URL. */
+pub (route: Route) named(name: String): Route ->
+    Route {method: route.method, path: route.path, handler: route.handler, describe: route.describe, name: name}.
+
+/** Return a copy with the group prefix joined to its path. Keep the existing name and
+ * callbacks.
+ */
+pub (route: Route) prefixed(prefix: String): Route ->
+    Route {method: route.method, path: group_path(prefix, route.path), handler: route.handler, describe: route.describe, name: route.name}.
+
+/** Return the uppercase HTTP verb used by route listings and contract generation. */
+pub (route: Route) method_name(): String ->
+    case route.method {
+        Get -> "GET"; Post -> "POST"; Put -> "PUT"; Patch -> "PATCH";
+        Delete -> "DELETE"; Head -> "HEAD"; Options -> "OPTIONS"
+    }.
+
+/** An immutable ordered collection of endpoints. Adding, grouping or mounting routes leaves
+ * existing routers unchanged.
+ */
+pub struct RouteSet { entries: List[Route] }.
+/** Build a route collection from an ordered list or start empty. */
+pub constructor RouteSet {
+    /** Preserve input order and names. Duplicate route names remain visible to URL lookup. */
+    (entries: List[Route] = []): RouteSet -> RouteSet {entries: entries}
+}.
+
+/** Append one endpoint to a new collection without mounting it. */
+pub (routes: RouteSet) add(route: Route): RouteSet ->
+    RouteSet(entries = routes.entries.concat([route])).
+
+/** Prefix every child path and append the children in their original order. Names are
+ * preserved.
+ */
+pub (routes: RouteSet) group(prefix: String, children: RouteSet): RouteSet ->
+    let prefixed = [route.prefixed(prefix) | route <- children.entries];
+    RouteSet(entries = routes.entries.concat(prefixed)).
+
+/** Register each handler on the supplied router in order and return the resulting router.
+ * Contract callbacks are not evaluated.
+ */
+pub (routes: RouteSet) mount(router: Router): Router -> mount_entries(router, routes.entries).
+
+/** Dispatch each endpoint to the standard router method matching its HTTP verb. */
+mount_entries(router: Router, routes: List[Route]): Router ->
+    case routes {
+        [] -> router;
+        [route | rest] ->
+            let mounted = case route.method {
+                Get -> router.get(route.path, route.handler);
+                Post -> router.post(route.path, route.handler);
+                Put -> router.put(route.path, route.handler);
+                Patch -> router.patch(route.path, route.handler);
+                Delete -> router.delete(route.path, route.handler);
+                Head -> router.head(route.path, route.handler);
+                Options -> router.options(route.path, route.handler)
+            };
+            mount_entries(mounted, rest)
+    }.
+
+/** Join a prefix and child pattern with one slash at their boundary. A root child retains
+ * the group path.
+ */
+group_path(prefix: String, path: String): String ->
+    if {
+        prefix.ends_with("/") -> group_path(prefix.utf8_slice(0, prefix.byte_size() - 1), path);
+        path == "/" and prefix != "" -> prefix;
+        path.starts_with("//") -> group_path(prefix, path.utf8_slice(1, path.byte_size() - 1));
+        path.starts_with("/") -> prefix + path;
+        _ -> prefix + "/" + path
+    }.
+
+/** No endpoint has this nonempty name, or the requested name was empty. */
+pub struct UnknownRoute { name: String }.
+/** More than one endpoint uses this name. Choose unique names before generating a URL. */
+pub struct AmbiguousRoute { name: String }.
+/** A required parameter is absent from the map. A final wildcard uses the key *. */
+pub struct MissingParameter { name: String }.
+/** The supplied value cannot fill its capture. The error retains the original name and
+ * value.
+ */
+pub struct InvalidParameter { name: String, value: String }.
+/** The route path is unsuitable for relative URL generation or contains an unsupported
+ * capture.
+ */
+pub struct InvalidPattern { path: String }.
+/** Named URL generation failures distinguish lookup, missing values, invalid values and
+ * malformed patterns.
+ */
+pub type UrlError = UnknownRoute | AmbiguousRoute | MissingParameter | InvalidParameter | InvalidPattern.
+
+/** Generate a relative URL by unique name, ignoring extra keys. Supports colon captures with
+ * optional literal suffixes, typed String, Int and Bool captures and a final wildcard.
+ * Supply the wildcard under * with slash-separated components. An empty wildcard is allowed.
+ * Empty interior and dot segments are rejected.
+ */
+pub (routes: RouteSet) url(name: String, parameters: Map[String, String]): Result[String, UrlError] ->
+    when { Ok(route) <- routes.resolve(name) } else { Err(error) -> Err(error) };
+    route.url(parameters).
+
+/** Resolve a unique name so URL generation can retain the declared HTTP method. */
+pub (routes: RouteSet) resolve(name: String): Result[Route, UrlError] ->
+    let matches = [route | route <- routes.entries, route.name == name and name != ""];
+    case matches {
+        [] -> Err(UnknownRoute(name = name));
+        [route] -> Ok(route);
+        _ -> Err(AmbiguousRoute(name = name))
+    }.
+
+/** Fill a resolved route's captures using the same checks as named relative URLs. */
+pub (route: Route) url(parameters: Map[String, String]): Result[String, UrlError] ->
+    render_path(route.path, parameters).
+
+/** Require a single leading slash and reject query strings and fragments before rendering
+ * path segments.
+ */
+render_path(path: String, parameters: Map[String, String]): Result[String, UrlError] ->
+    if {
+        not path.starts_with("/") or path.starts_with("//") or path.contains("?") or path.contains("#") -> Err(InvalidPattern(path = path));
+        path == "/" -> Ok("/");
+        _ -> when { Ok(value) <- render_segments(path.utf8_slice(1, path.byte_size() - 1).split("/"), parameters, path) }
+            else { Err(error) -> Err(error) };
+            Ok("/" + value)
+    }.
+
+/** Render segments in order and permit a wildcard only at the end of the pattern. */
+render_segments(segments: List[String], parameters: Map[String, String], path: String): Result[String, UrlError] ->
+    case segments {
+        [] -> Ok("");
+        [""] -> Ok("");
+        ["*"] -> wildcard_value(parameters);
+        ["*", ""] -> wildcard_value(parameters);
+        ["*" | _] -> Err(InvalidPattern(path = path));
+        [segment | rest] ->
+            when { Ok(value) <- render_segment(segment, parameters, path); Ok(tail) <- render_segments(rest, parameters, path) }
+            else { Err(error) -> Err(error) };
+            case rest { [] -> Ok(value); _ -> Ok(value + "/" + tail) }
+    }.
+
+/** Resolve a colon or typed capture, preserving any literal suffix. Reject malformed or
+ * unsafe literal segments.
+ */
+render_segment(segment: String, parameters: Map[String, String], path: String): Result[String, UrlError] ->
+    if {
+        segment.starts_with(":") ->
+            let capture = segment.utf8_slice(1, segment.byte_size() - 1);
+            case capture.split_once(".") {
+                None -> parameter_value(capture, "String", parameters, path);
+                Some({name, suffix}) -> if {
+                    not suffix_text(suffix, 0) -> Err(InvalidPattern(path = path));
+                    _ -> when { Ok(value) <- parameter_value(name, "String", parameters, path) }
+                        else { Err(error) -> Err(error) };
+                        Ok(value + "." + suffix)
+                }
+            };
+        segment.starts_with("{") and segment.ends_with("}") ->
+            case segment.utf8_slice(1, segment.byte_size() - 2).split(":") {
+                [name, kind] -> parameter_value(name, kind, parameters, path);
+                _ -> Err(InvalidPattern(path = path))
+            };
+        segment == "" or segment.contains("{") or segment.contains("}") or segment.contains(":") or segment.contains("*") or segment == "." or segment == ".." -> Err(InvalidPattern(path = path));
+        _ -> Ok(segment)
+    }.
+
+/** Validate an ASCII suffix containing only letters, digits, dots, underscores or hyphens. */
+suffix_text(value: String, index: Int): Bool ->
+    if {
+        index >= value.byte_size() -> true;
+        _ -> let byte = value.utf8_byte_at(index);
+            ((byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122)
+                or (byte >= 48 and byte <= 57) or byte == 46 or byte == 95 or byte == 45)
+                and suffix_text(value, index + 1)
+    }.
+
+/** Read the wildcard parameter and preserve an explicitly empty tail. */
+wildcard_value(parameters: Map[String, String]): Result[String, UrlError] ->
+    case parameters.get("*") {
+        None -> Err(MissingParameter(name = "*"));
+        Some("") -> Ok("");
+        Some(value) -> encode_wildcard(value.split("/"), value)
+    }.
+
+/** Encode wildcard components independently and reject empty or relative path components. */
+encode_wildcard(segments: List[String], original: String): Result[String, UrlError] ->
+    case segments {
+        [] -> Ok("");
+        [segment | rest] -> if {
+            segment == "" or segment == "." or segment == ".." -> Err(InvalidParameter(name = "*", value = original));
+            _ -> when { Ok(tail) <- encode_wildcard(rest, original) }
+                else { Err(error) -> Err(error) };
+                let value = component(segment);
+                case rest { [] -> Ok(value); _ -> Ok(value + "/" + tail) }
+        }
+    }.
+
+/** Validate a parameter name, type and supplied value before encoding it as one path
+ * component.
+ */
+parameter_value(name: String, kind: String, parameters: Map[String, String], path: String): Result[String, UrlError] ->
+    if {
+        name == "" or not parameter_name(name, 0) or not (kind == "String" or kind == "Int" or kind == "Bool") -> Err(InvalidPattern(path = path));
+        _ -> case parameters.get(name) {
+            None -> Err(MissingParameter(name = name));
+            Some(value) ->
+                let valid = case kind {
+                    "Int" -> case Int.from_string(value) { Some(_) -> true; None -> false };
+                    "Bool" -> value == "true" or value == "false";
+                    _ -> true
+                };
+                if {
+                    not valid or value == "" or value == "." or value == ".." -> Err(InvalidParameter(name = name, value = value));
+                    _ -> Ok(component(value))
+                }
+        }
+    }.
+
+/** Check capture identifiers byte by byte. The first character must be a lowercase ASCII
+ * letter.
+ */
+parameter_name(name: String, index: Int): Bool ->
+    if {
+        index >= name.byte_size() -> true;
+        _ ->
+            let byte = name.utf8_byte_at(index);
+            let valid = (byte >= 97 and byte <= 122)
+                or (index > 0 and ((byte >= 65 and byte <= 90) or byte == 95 or (byte >= 48 and byte <= 57)));
+            valid and parameter_name(name, index + 1)
+    }.
+
+/** Print the mounted router's methods and paths in registration order for CLI inspection. */
+pub list_routes(router: Router): Unit -> print_routes(router.routes()).
+
+/** Print one method and path per line until all route entries have been visited. */
+print_routes(routes: List[RouteInfo]): Unit ->
+    case routes {
+        [] -> Unit;
+        [route | rest] ->
+            let _printed = println(route.method + " " + route.path);
+            print_routes(rest)
+    }.

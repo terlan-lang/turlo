@@ -1,0 +1,9 @@
+/** Domain names for the generated task identity and snapshot. */
+module tasks.Records.
+
+import tasks.TaskRow.{TaskRowKey, TaskRowRecord}.
+
+/** A task identity always includes the authorized project. */
+pub type TaskKey = TaskRowKey.
+/** The generated snapshot is the resource's only record representation. */
+pub type TaskRecord = TaskRowRecord.

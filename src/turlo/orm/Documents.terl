@@ -1,0 +1,209 @@
+/** Typed JSON and JSONB path predicates and edits for generated PostgreSQL mappings. */
+module turlo.orm.Documents.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.data.Json.
+import turlo.orm.Patterns.
+import turlo.orm.Patterns.{TextCase, CaseSensitive}.
+import std.db.Postgres.Row.
+import turlo.orm.Subqueries.{Deferred, ScalarField, ScalarOperand, Statement, ValueSet}.
+
+/** Add or overwrite one literal object key, including a key containing punctuation. */
+pub type PutMember = {Atom["put_member"], name: String, value: Json}.
+
+/** Remove an existing object member, including one whose value is JSON null. */
+pub type RemoveMember = {Atom["remove_member"], name: String}.
+
+/** Overwrite an existing zero-based array position without extending the array. */
+pub type ReplaceElement = {Atom["replace_element"], index: Int, value: Json}.
+
+/** A single change relative to an existing parent in a stored document. */
+pub type DocumentEdit = PutMember | RemoveMember | ReplaceElement.
+
+/** Build the final assignment and guarded WHERE clause for generated updates.
+ * Column names come from the mapping. Bind scope first, then the parent path,
+ * member or position and optional JSON value. Further predicates follow these slots. */
+pub document_update(column: String, scope_column: String, scope: Json, parent: List[String], edit: DocumentEdit): Statement ->
+    let path = "ARRAY(SELECT jsonb_array_elements_text($2::jsonb))";
+    let root = column + "::jsonb";
+    let target = "array_append(" + path + ", $3::text)";
+    let kind = "jsonb_typeof(" + root + " #> " + path + ")";
+    let present = " AND (" + root + " #> " + target + ") IS NOT NULL";
+    let guard = case edit {
+        PutMember(_, _) -> kind + " = 'object'";
+        RemoveMember(_) -> kind + " = 'object'" + present;
+        ReplaceElement(_, _) -> kind + " = 'array' AND $3::text::bigint >= 0" + present
+    };
+    let change = case edit {
+        RemoveMember(_) -> root + " #- " + target;
+        PutMember(_, _) -> "jsonb_set(" + root + ", " + target + ", $4::jsonb)";
+        ReplaceElement(_, _) -> "jsonb_set(" + root + ", " + target + ", $4::jsonb, false)"
+    };
+    let args = case edit {
+        PutMember(name, value) -> [Json.string(name), Json.string(value.to_string())];
+        RemoveMember(name) -> [Json.string(name)];
+        ReplaceElement(index, value) -> [Json.string(index.to_string()), Json.string(value.to_string())]
+    };
+    {sql: column + " = " + change + " WHERE " + scope_column + " = $1 AND " + guard,
+        params: [scope, Json.string(Json.encode(parent).to_string())].concat(args)}.
+
+/** An unevaluated path on a mapped document. Each segment names an object
+ * key or an array index. The empty path selects the document itself. */
+pub struct JsonPath[Filter, Scope, Model] {
+    #parts: List[String],
+    #suffix: String,
+    #root: ScalarField[Filter, Scope, Json, Model],
+    #build: (Deferred) -> Filter,
+}.
+
+/** Bind a path to the model's filter type. Generated fields supply the adapter. */
+pub constructor JsonPath[Filter, Scope, Model] {
+    /** Capture path segments as data. They are bound when the query runs. */
+    (parts: List[String], root: ScalarField[Filter, Scope, Json, Model], build: (Deferred) -> Filter): JsonPath[Filter, Scope, Model] ->
+        JsonPath { #parts: parts, #suffix: "", #root: root, #build: build }
+}.
+
+/** Select a literal object key. A numeric key never selects an array element. */
+pub (path: JsonPath[Filter, Scope, Model]) key(name: String): JsonPath[Filter, Scope, Model] ->
+    JsonPath { #parts: path.#parts, #suffix: path.#suffix + "." + Json.string(name).to_string(), #root: path.#root, #build: path.#build }.
+
+/** Select a zero-based array position. Non-arrays and out-of-range indices
+ * yield an absent path, including when a scalar is encountered at index zero. */
+pub (path: JsonPath[Filter, Scope, Model]) index(position: Int): JsonPath[Filter, Scope, Model] ->
+    JsonPath { #parts: path.#parts, #suffix: path.#suffix + "[" + position.to_string() + "]", #root: path.#root, #build: path.#build }.
+
+/** Treat the mapped scalar selection as one SQL expression. */
+document_root[Filter, Scope, Model](path: JsonPath[Filter, Scope, Model], params: List[Json]): Statement ->
+    let root = path.#root.scalar_operand().statement(params);
+    {sql: "(" + root.sql + ")", params: root.params}.
+
+/** Bind all segments in one parameter, including commas, quotes and empty keys. */
+prefix_path(parts: List[String], plan: Statement): Statement ->
+    when { true <- parts != [] } else { _ -> plan };
+    let slot = "$" + (plan.params.length() + 1).to_string();
+    {sql: "(" + plan.sql + " #> ARRAY(SELECT jsonb_array_elements_text(" + slot + "::jsonb)))",
+        params: plan.params.concat([Json.string(Json.encode(parts).to_string())])}.
+
+/** Strict SQL/JSON traversal prevents implicit array wrapping and unwrapping.
+ * Suppress structural errors so a missing step returns SQL NULL. */
+select_path[Filter, Scope, Model](path: JsonPath[Filter, Scope, Model], plan: Statement): Statement ->
+    let base = prefix_path(path.#parts, plan);
+    when { true <- path.#suffix != "" } else { _ -> base };
+    let slot = "$" + (base.params.length() + 1).to_string();
+    {sql: "jsonb_path_query_first(" + base.sql + ", " + slot + "::text::jsonpath, '{}'::jsonb, true)",
+        params: base.params.concat([Json.string("strict $" + path.#suffix)])}.
+
+/** Carry the mapped scope, filter and decoder into each derived expression. */
+projection[Filter, Scope, Model, T](path: JsonPath[Filter, Scope, Model],
+    render: (String) -> String, read: (Row, String) -> Result[T, Error]): ScalarField[Filter, Scope, T, Model] ->
+    let plan = Deferred((params: List[Json]) ->
+        let field = select_path(path, document_root(path, params));
+        {sql: render(field.sql), params: field.params});
+    let source = ValueSet[Scope, T]({plan: plan, read: read});
+    ScalarField[Filter, Scope, T, Model](path.#build, source.scalar()).
+
+/** Read a document fragment. An explicit JSON null remains a present value.
+ * Missing paths and SQL NULL yield None in a projection. */
+pub (path: JsonPath[Filter, Scope, Model]) value(): ScalarField[Filter, Scope, Json, Model] ->
+    projection(path, (sql: String) -> sql, (row: Row, name: String) -> row.json(name)).
+
+/** Read a JSON string without quotes. Missing and nonstring values yield SQL NULL. */
+pub (path: JsonPath[Filter, Scope, Model]) text(): ScalarField[Filter, Scope, String, Model] ->
+    projection(path, string_value, (row: Row, name: String) -> row.string(name)).
+
+/** Apply the same kind check to pattern tests and text projections. */
+string_value(sql: String): String ->
+    "CASE WHEN jsonb_typeof(" + sql + ") = 'string' THEN " + sql + " #>> '{}' END".
+
+/** Allocate the operand after the path and all preceding filters. */
+bound[Filter, Scope, Model](path: JsonPath[Filter, Scope, Model], value: Json, predicate_sql: (String, String) -> String): Filter ->
+    let build = path.#build;
+    build(Deferred((params: List[Json]) ->
+        let plan = document_root(path, params);
+        let field = select_path(path, plan);
+        let slot = "$" + (field.params.length() + 1).to_string();
+        {sql: predicate_sql(field.sql, slot), params: field.params.concat([value])}
+    )).
+
+/** Compare a JSON value, including JSON null. Missing paths never match. */
+pub (path: JsonPath[Filter, Scope, Model]) equal_to(value: Json | Int | Float | String | Bool): Filter ->
+    bound(path, Json.string(Json.encode(value).to_string()), (field, slot) -> field + " = " + slot + "::jsonb").
+
+/** Require a present value distinct from the operand under JSONB equality. */
+pub (path: JsonPath[Filter, Scope, Model]) not_equal_to(value: Json | Int | Float | String | Bool): Filter ->
+    bound(path, Json.string(Json.encode(value).to_string()), (field, slot) -> field + " <> " + slot + "::jsonb").
+
+/** Restrict ordering to one JSON kind so a string cannot satisfy a numeric threshold. */
+ordered[Filter, Scope, Model](path: JsonPath[Filter, Scope, Model], operator: String, value: Int | Float | String | Bool): Filter ->
+    bound(path, Json.string(Json.encode(value).to_string()), (field, slot) ->
+        "(jsonb_typeof(" + field + ") = jsonb_typeof(" + slot + "::jsonb) AND "
+            + field + operator + slot + "::jsonb)").
+
+/** Select smaller values of the same JSON kind. */
+pub (path: JsonPath[Filter, Scope, Model]) less_than(value: Int | Float | String | Bool): Filter -> ordered(path, " < ", value).
+
+/** Select values of the same JSON kind up to and including the bound. */
+pub (path: JsonPath[Filter, Scope, Model]) at_most(value: Int | Float | String | Bool): Filter -> ordered(path, " <= ", value).
+
+/** Select larger values of the same JSON kind. */
+pub (path: JsonPath[Filter, Scope, Model]) greater_than(value: Int | Float | String | Bool): Filter -> ordered(path, " > ", value).
+
+/** Select values of the same JSON kind at or above the bound. */
+pub (path: JsonPath[Filter, Scope, Model]) at_least(value: Int | Float | String | Bool): Filter -> ordered(path, " >= ", value).
+
+/** Extract only strings as unquoted text. Other JSON kinds yield SQL NULL. */
+pattern_test[Filter, Scope, Model](path: JsonPath[Filter, Scope, Model], pattern: String, mode: TextCase, negative: Bool): Filter ->
+    let build = path.#build;
+    build(Deferred((params: List[Json]) ->
+        let plan = document_root(path, params);
+        let field = select_path(path, plan);
+        let text = string_value(field.sql);
+        Patterns.append({sql: "", params: field.params}, text, pattern, mode, negative)
+    )).
+
+/** Match a text pattern against a JSON string. Missing and nonstring values never match. */
+pub (path: JsonPath[Filter, Scope, Model]) like(pattern: String, mode: TextCase = CaseSensitive): Filter ->
+    pattern_test(path, pattern, mode, false).
+
+/** Select JSON strings that do not match the pattern. */
+pub (path: JsonPath[Filter, Scope, Model]) not_like(pattern: String, mode: TextCase = CaseSensitive): Filter ->
+    pattern_test(path, pattern, mode, true).
+
+/** Require PostgreSQL JSONB containment at the selected path. */
+pub (path: JsonPath[Filter, Scope, Model]) contains(value: Json): Filter ->
+    bound(path, Json.string(value.to_string()), (field, slot) -> field + " @> " + slot + "::jsonb").
+
+/** Match when containment is false or unknown, including missing paths
+ * and SQL NULL. Combine with exists() to require a present value. */
+pub (path: JsonPath[Filter, Scope, Model]) does_not_contain(value: Json): Filter ->
+    bound(path, Json.string(value.to_string()), (field, slot) -> "(" + field + " @> " + slot + "::jsonb) IS NOT TRUE").
+
+/** Count a JSON array's elements as a mapped integer expression.
+ * Missing paths, SQL NULL and non-arrays yield SQL NULL. */
+pub (path: JsonPath[Filter, Scope, Model]) length(): ScalarField[Filter, Scope, Int, Model] ->
+    projection(path, (sql: String) ->
+        "CASE WHEN jsonb_typeof(" + sql + ") = 'array' THEN jsonb_array_length(" + sql + ")::bigint END",
+        (row: Row, name: String) -> row.int(name)).
+
+/** Match an array of exactly this length. Other JSON types never match. */
+pub (path: JsonPath[Filter, Scope, Model]) has_length(size: Int): Filter ->
+    path.length().equal_to(size).
+
+/** Exclude SQL NULL documents from both presence and absence tests. */
+presence[Filter, Scope, Model](path: JsonPath[Filter, Scope, Model], present: Bool): Filter ->
+    let build = path.#build;
+    build(Deferred((params: List[Json]) ->
+        let plan = document_root(path, params);
+        let field = select_path(path, plan);
+        let check = if { present -> " IS NOT NULL"; _ -> " IS NULL" };
+        {sql: "(" + plan.sql + " IS NOT NULL AND " + field.sql + check + ")", params: field.params}
+    )).
+
+/** Match an existing path, including an explicit JSON null. */
+pub (path: JsonPath[Filter, Scope, Model]) exists(): Filter ->
+    presence(path, true).
+
+/** Match an absent path in a stored document. Use the column's is_null for SQL NULL. */
+pub (path: JsonPath[Filter, Scope, Model]) is_missing(): Filter ->
+    presence(path, false).

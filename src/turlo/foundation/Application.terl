@@ -1,0 +1,207 @@
+/** Typed application bootstrap for HTTP, CLI and worker entry points.
+ * The application owns its service type. No process-wide registry is used. */
+module turlo.foundation.Application.
+
+import std.collections.{List, Map}.
+import std.core.{Error, Int, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.http.Router.
+import turlo.events.Channels.Channels.
+import turlo.routing.RouterFilters.Filters.
+import std.io.Console.eprintln.
+import turlo.routing.Routes.RouteSet.
+import turlo.foundation.Lifecycle.
+import turlo.foundation.Lifecycle.Participant.
+import turlo.orm.Factories.Fixtures.
+import turlo.orm.FixtureDefaults.FixtureDefaults.
+
+/** A blank or repeated command name was registered before startup. */
+pub type InvalidCommand = std.vm.Port.InvalidCommand.
+/** No registered command matched the requested name. */
+pub type UnknownCommand.
+
+/** A command receives the application's validated services and raw arguments. */
+type Command[S] = { name: String, invoke: (S, List[String]) -> Result[Int, Error] }.
+
+/** Immutable startup instructions. Configuration and provisioning run only
+ * when booting. Use a pure provider when constructing a server router. */
+pub struct Bootstrap[C, S] {
+    #prepare: (Map[String, String], Bootstrap[C, S]) -> Result[Bootstrap[C, S], Error],
+    #configure: (Map[String, String]) -> Result[C, Error],
+    #provide: (C) -> Result[S, Error],
+    #routes: (S) -> RouteSet,
+    #channels: Channels,
+    #filters: Filters,
+    #fixtures: (S) -> FixtureDefaults,
+    #commands: List[Command[S]],
+    #plugins: List[Participant],
+    #hooks: List[(S) -> Result[Unit, Error]],
+}.
+
+/** Define the configuration parser, service provider and route declaration once. */
+pub constructor Bootstrap[C, S] {
+    /** Start without commands or shutdown hooks. */
+    (configure: (Map[String, String]) -> Result[C, Error],
+        provide: (C) -> Result[S, Error], routes: (S) -> RouteSet): Bootstrap[C, S] ->
+        Bootstrap { #prepare: (_environment: Map[String, String], plan: Bootstrap[C, S]) -> Ok(plan),
+            #channels: Channels(), #filters: Filters(), #configure: configure, #provide: provide, #routes: routes,
+            #fixtures: (_services: S) -> FixtureDefaults(),
+            #plugins: [], #commands: List[Command[S]](), #hooks: List[(S) -> Result[Unit, Error]]() }
+}.
+
+/** Resolve environment-dependent declarations once per boot before validation.
+ * The callback receives the complete plan including commands added by the caller.
+ * A later call replaces the previous preparation callback. */
+pub (plan: Bootstrap[C, S]) preparing[C, S](prepare: (Map[String, String], Bootstrap[C, S]) -> Result[Bootstrap[C, S], Error]): Bootstrap[C, S] ->
+    Bootstrap { #prepare: prepare, #channels: plan.#channels, #filters: plan.#filters,
+        #configure: plan.#configure, #provide: plan.#provide, #routes: plan.#routes,
+        #fixtures: plan.#fixtures, #plugins: plan.#plugins, #commands: plan.#commands, #hooks: plan.#hooks }.
+
+/** Set the settings parser while preserving service substitutions and command registrations. */
+pub (plan: Bootstrap[C, S]) configuring[C, S](configure: (Map[String, String]) -> Result[C, Error]): Bootstrap[C, S] ->
+    Bootstrap { #prepare: plan.#prepare, #channels: plan.#channels, #filters: plan.#filters,
+        #configure: configure, #provide: plan.#provide, #routes: plan.#routes,
+        #fixtures: plan.#fixtures, #plugins: plan.#plugins, #commands: plan.#commands, #hooks: plan.#hooks }.
+
+/** Substitute service construction for one test or deployment. Preserve the
+ * original settings validation, route declarations, commands and shutdown hooks. */
+pub (plan: Bootstrap[C, S]) providing[C, S](provide: (C) -> Result[S, Error]): Bootstrap[C, S] ->
+    Bootstrap { #prepare: plan.#prepare, #channels: plan.#channels, #filters: plan.#filters, #configure: plan.#configure, #provide: provide, #routes: plan.#routes,
+        #fixtures: plan.#fixtures,
+        #plugins: plan.#plugins, #commands: plan.#commands, #hooks: plan.#hooks }.
+
+/** Derive fixture settings from this application's services. The provider
+ * runs on each call to app.fixtures(), never during boot or route setup. */
+pub (plan: Bootstrap[C, S]) fixture_defaults[C, S](resolve: (S) -> FixtureDefaults): Bootstrap[C, S] ->
+    Bootstrap { #prepare: plan.#prepare, #channels: plan.#channels, #filters: plan.#filters, #configure: plan.#configure, #provide: plan.#provide, #routes: plan.#routes,
+        #fixtures: resolve, #plugins: plan.#plugins, #commands: plan.#commands, #hooks: plan.#hooks }.
+
+/** Register a command. Boot rejects duplicate or blank names before provisioning. */
+pub (plan: Bootstrap[C, S]) command[C, S](name: String, invoke: (S, List[String]) -> Result[Int, Error]): Bootstrap[C, S] ->
+    let entry = { name: name, invoke: invoke };
+    Bootstrap { #prepare: plan.#prepare, #channels: plan.#channels, #filters: plan.#filters, #configure: plan.#configure, #provide: plan.#provide, #routes: plan.#routes,
+        #fixtures: plan.#fixtures, #plugins: plan.#plugins, #commands: plan.#commands.concat([entry]), #hooks: plan.#hooks }.
+
+/** Register a shutdown action. Later hooks run first, including after failures. */
+pub (plan: Bootstrap[C, S]) on_shutdown[C, S](hook: (S) -> Result[Unit, Error]): Bootstrap[C, S] ->
+    Bootstrap { #prepare: plan.#prepare, #channels: plan.#channels, #filters: plan.#filters, #configure: plan.#configure, #provide: plan.#provide, #routes: plan.#routes,
+        #fixtures: plan.#fixtures, #plugins: plan.#plugins, #commands: plan.#commands, #hooks: [hook | plan.#hooks] }.
+
+/** Attach package callbacks to this bootstrap. Registration performs no I/O. */
+pub (plan: Bootstrap[C, S]) plugins[C, S](items: List[Participant]): Bootstrap[C, S] ->
+    Bootstrap { #prepare: plan.#prepare, #channels: plan.#channels, #filters: plan.#filters, #configure: plan.#configure, #provide: plan.#provide, #routes: plan.#routes,
+        #fixtures: plan.#fixtures, #plugins: plan.#plugins.concat(items), #commands: plan.#commands, #hooks: plan.#hooks }.
+
+/** Append application-wide filters before routing. Commands never dispatch them. */
+pub (plan: Bootstrap[C, S]) middleware[C, S](filters: Filters): Bootstrap[C, S] ->
+    Bootstrap { #prepare: plan.#prepare, #channels: plan.#channels, #filters: plan.#filters.then(filters), #configure: plan.#configure, #provide: plan.#provide,
+        #routes: plan.#routes, #fixtures: plan.#fixtures, #plugins: plan.#plugins, #commands: plan.#commands, #hooks: plan.#hooks }.
+
+/** Add guarded transports. Boot validates them against the final application routes. */
+pub (plan: Bootstrap[C, S]) channels[C, S](channels: Channels): Bootstrap[C, S] ->
+    Bootstrap { #prepare: plan.#prepare, #channels: plan.#channels.then(channels), #filters: plan.#filters, #configure: plan.#configure,
+        #provide: plan.#provide, #routes: plan.#routes, #fixtures: plan.#fixtures, #plugins: plan.#plugins,
+        #commands: plan.#commands, #hooks: plan.#hooks }.
+
+/** Validated application services shared by all routes and commands for one boot. */
+pub struct App[S] {
+    #channels: Channels,
+    #filters: Filters,
+    #fixtures: (S) -> FixtureDefaults,
+    services: S, routes: RouteSet, #plugins: List[Participant], #commands: List[Command[S]], #hooks: List[(S) -> Result[Unit, Error]],
+}.
+
+/** Verify command names before running any application callbacks. */
+validate_commands[S](commands: List[Command[S]]): Result[Unit, Error] ->
+    when { [entry | rest] <- commands } else { _ -> Ok(Unit) };
+    let duplicates = [other.name | other <- rest, other.name == entry.name];
+    if {
+        entry.name.trim() == "" or entry.name.trim() != entry.name -> Err(Error(InvalidCommand, "Expected a nonblank command name without surrounding whitespace"));
+        not duplicates.is_empty() -> Err(Error(InvalidCommand, "Duplicate command " + entry.name));
+        _ -> validate_commands[S](rest)
+    }.
+
+/** Validate the environment once, provision dependencies once and declare routes
+ * from that exact service value. A failed stage skips all following stages. */
+pub (base: Bootstrap[C, S]) boot[C, S](environment: Map[String, String]): Result[App[S], Error] ->
+    let prepare = base.#prepare;
+    when { Ok(plan) <- prepare(environment, base) } else { Err(reason) -> Err(reason) };
+    let configure = plan.#configure;
+    let provide = plan.#provide;
+    let routes = plan.#routes;
+    when {
+        Ok(_) <- validate_commands[S](plan.#commands);
+        Ok(settings) <- configure(environment);
+        Ok(_) <- Lifecycle.configured(plan.#plugins);
+        Ok(services) <- provide(settings)
+    } else { Err(error) -> Err(error) };
+    let declared = routes(services);
+    when { Ok(_) <- plan.#channels.validate(declared); Ok(active) <- Lifecycle.start(plan.#plugins) } else {
+        Err(reason) -> let _closed = cleanup[S](services, plan.#hooks, Some(reason));
+            Err(reason)
+    };
+    Ok(App { #channels: plan.#channels, #filters: plan.#filters, services: services, routes: declared, #plugins: active, #commands: plan.#commands, #hooks: plan.#hooks,
+        #fixtures: plan.#fixtures }).
+
+/** Start an independent sequence with the application's fixture provider.
+ * The default samples the wall clock and uses std.crypto.Password. */
+pub (app: App[S]) fixtures[S](seed: Int = 0): Fixtures[FixtureDefaults] ->
+    let resolve = app.#fixtures;
+    Fixtures(resolve(app.services), seed).
+
+/** Mount routes and transfer shutdown responsibility to the HTTP generation.
+ * The server runs hooks in reverse registration order after the final handler
+ * releases its lease. Manual and in-process owners still call shutdown(). */
+pub (app: App[S]) router[S](): Router ->
+    let router = app.routes.mount(app.#channels.mount(app.#filters.mount(Router())));
+    if {
+        app.#hooks.is_empty() and app.#plugins.is_empty() -> router;
+        _ -> mount_shutdown[S](router, app.services, app.#hooks, app.#plugins)
+    }.
+
+/** Capture only the validated services and callbacks for the retiring generation. */
+mount_shutdown[S](router: Router, services: S, hooks: List[(S) -> Result[Unit, Error]], plugins: List[Participant]): Router ->
+    router.on_shutdown(() -> case cleanup[S](services, hooks, Lifecycle.stop(plugins)) {
+        Ok(_) -> Unit;
+        Err(reason) -> eprintln(reason.message)
+    }).
+
+/** List registered command names in definition order. */
+pub (app: App[S]) command_names[S](): List[String] ->
+    [entry.name | entry <- app.#commands].
+
+/** Dispatch a registered command with the same dependencies as the router. */
+pub (app: App[S]) dispatch[S](name: String, arguments: List[String] = []): Result[Int, Error] ->
+    let matches = [entry | entry <- app.#commands, entry.name == name];
+    when { [entry] <- matches } else { _ -> Err(Error(UnknownCommand, "Unknown command " + name)) };
+    let invoke = entry.invoke;
+    invoke(app.services, arguments).
+
+/** Retain the first failure while giving every registered action a chance to run. */
+cleanup[S](services: S, hooks: List[(S) -> Result[Unit, Error]], failure: Option[Error]): Result[Unit, Error] ->
+    when { [hook | rest] <- hooks } else {
+        _ -> case failure { Some(error) -> Err(error); None -> Ok(Unit) }
+    };
+    let next = case hook(services) {
+        Ok(_) -> failure;
+        Err(error) -> case failure { None -> Some(error); Some(_) -> failure }
+    };
+    cleanup[S](services, rest, next).
+
+/** Release a manually booted application once, after all work is complete.
+ * An owner that needs automatic cleanup should use run instead. */
+pub (app: App[S]) shutdown[S](): Result[Unit, Error] ->
+    cleanup[S](app.services, app.#hooks, Lifecycle.stop(app.#plugins)).
+
+/** Boot, execute a command or worker body, then run every shutdown action.
+ * Preserve a body error ahead of cleanup errors. The caller owns process exit. */
+pub (plan: Bootstrap[C, S]) run[C, S, T](environment: Map[String, String],
+    body: (App[S]) -> Result[T, Error]): Result[T, Error] ->
+    when { Ok(app) <- plan.boot(environment) } else { Err(error) -> Err(error) };
+    let result = body(app);
+    let closed = app.shutdown();
+    case result {
+        Err(error) -> Err(error);
+        Ok(value) -> case closed { Err(error) -> Err(error); Ok(_) -> Ok(value) }
+    }.

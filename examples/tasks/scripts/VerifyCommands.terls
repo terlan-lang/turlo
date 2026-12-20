@@ -1,0 +1,56 @@
+#!/usr/bin/env -S terlc run
+/** Run the registered handlers against a disposable, freshly migrated database. */
+import std.collections.Map.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.io.Console.println.
+import std.system.Environment.
+import postgres.Driver.connect.
+import tasks.Http.
+import tasks.Operations.
+import turlo.console.Discovery.
+
+check(): Bool ->
+    let plan = Discovery.register(Operations.register(Http.bootstrap()), Http.routes, Http.document);
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(app) <- plan.boot(Map({"TERLAN_DATABASE_URL", url}));
+        15 <- app.command_names().length();
+        Ok(2) <- app.dispatch("queue:work");
+        Ok(2) <- app.dispatch("queue:work", ["--max-jobs=0"]);
+        Ok(2) <- app.dispatch("queue:work", ["--once", "--max-jobs=2"]);
+        Ok(2) <- app.dispatch("workflow:work");
+        Ok(2) <- app.dispatch("schedule:run", ["unexpected"]);
+        Ok(2) <- app.dispatch("workflow:signal", ["1", "2", "3"]);
+        Ok(1) <- app.dispatch("trace:show", ["00000000000000000000000000000000"]);
+        Ok(1) <- app.dispatch("seed", ["project", "1", "0"]);
+        Ok(0) <- app.dispatch("seed", ["operator's project", "1", "7"]);
+        Ok(Some(job)) <- pool.query_one("SELECT o.id FROM task_outbox o JOIN tasks t ON t.id = o.task_id WHERE t.title = 'Task 7' AND t.project = 'operator''s project'", []);
+        Ok(id) <- job.int("id");
+        Ok(1) <- pool.execute("INSERT INTO task_spans(trace_id, operation, task_id) SELECT repeat('a', 32), 'queue.enqueue', task_id FROM task_outbox", []);
+        Ok(1) <- pool.execute("UPDATE task_outbox SET failed_at = now(), attempts = 5", []);
+        Ok(0) <- app.dispatch("queue:failed");
+        Ok(0) <- app.dispatch("queue:stats");
+        Ok(1) <- app.dispatch("queue:retry", [id.to_string(), "-1"]);
+        Ok(0) <- app.dispatch("queue:retry", [id.to_string(), "3600000"]);
+        Ok(0) <- app.dispatch("queue:work", ["--once"]);
+        Ok(1) <- pool.execute("UPDATE task_outbox SET failed_at = now(), attempts = 5 WHERE processed_at IS NULL AND failed_at IS NULL AND attempts = 0 AND available_at > now()", []);
+        Ok(0) <- app.dispatch("queue:retry", [id.to_string()]);
+        Ok(0) <- app.dispatch("queue:work", ["--once"]);
+        Ok(Some(span)) <- pool.query_one("SELECT attempt FROM task_spans WHERE operation = 'queue.processed' AND trace_id = repeat('a', 32)", []);
+        Ok(1) <- span.int("attempt");
+        Ok(0) <- app.dispatch("trace:show", ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
+        Ok(0) <- app.dispatch("seed", ["bulk", "2"]);
+        Ok(0) <- app.dispatch("queue:work", ["--max-jobs=2"]);
+        Ok(Some(total)) <- pool.query_one("SELECT count(*) AS n FROM task_activity a JOIN tasks t ON t.id=a.task_id WHERE project='bulk'", []);
+        Ok(2) <- total.int("n");
+        Ok(0) <- app.dispatch("schedule:list");
+        Ok(0) <- app.dispatch("schedule:run");
+        Ok(_) <- app.shutdown()
+    } else { _ -> false };
+    true.
+
+assert(check());
+println("Registered task commands, delayed retry, processing and trace passed").

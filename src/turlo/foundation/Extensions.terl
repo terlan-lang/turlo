@@ -1,0 +1,576 @@
+/** Compose explicitly selected package contributions without a process-wide registry. */
+module turlo.foundation.Extensions.
+
+import std.collections.{List, Map}.
+import std.core.{Error, Int, Result, String, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import std.http.{Request, Router}.
+import std.template.Template.
+import turlo.http.Failures.FailurePolicy.
+import turlo.observability.Logging.{Logger, LogHandler}.
+import turlo.cache.FeatureFlags.{Definitions, FeatureKey, Flags}.
+import turlo.events.Channels.Channels.
+import turlo.events.Broadcast.{Topic, Protocol}.
+import turlo.events.Events.Dispatcher.
+import turlo.http.PackageWeb.{Asset, Pages}.
+import std.db.Postgres.Pool.
+import turlo.database.PostgresSessions.Session.
+import turlo.orm.Seeders.Seeds.
+import turlo.foundation.Application.Bootstrap.
+import turlo.foundation.Background.{Background, Handlers}.
+import turlo.queue.PostgresJobs.JobHandler.
+import turlo.scheduling.PostgresSchedules.ScheduleHandler.
+import turlo.scheduling.Scheduling.{Schedule, ScheduleError}.
+import turlo.foundation.Lifecycle.{Hook, Participant, Stage}.
+import turlo.routing.Routes.RouteSet.
+import turlo.routing.Middleware.{RequestFilter, ResponseFilter}.
+import turlo.routing.RouterFilters.{Filters, RouterFilters}.
+import turlo.database.Schema.
+import turlo.database.Schema.Table.
+
+/** Duplicate or empty package, setting, route, command or migration identity. */
+pub type RegistrationError.
+/** No installed package supplies the requested migration. */
+pub type UnknownMigration.
+/** A requested seed name is absent from this application's declarations. */
+pub type UnknownSeeder.
+
+/** Defer the use of private package settings and the transaction until execution. */
+type SeedStep = {name: String, run: (Map[String, String], Session) -> Result[Unit, Error]}.
+/** A named plan bound to one application, suitable for dispatch or composition. */
+type NamedSeed = {name: String, plan: Seeds}.
+
+/** A dependency controls which settings are passed to its callbacks. */
+type Setting = {key: String, fallback: String}.
+/** A command only receives the configuration declared by its package. */
+type Command = {name: String, invoke: (Map[String, String], List[String]) -> Result[Int, Error]}.
+/** A named migration is rendered without connecting to the database. */
+type Migration = {name: String, tables: List[Table]}.
+
+/** One immutable set of contributions. Routes and commands are optional. */
+pub struct Package {
+    #logger: Logger,
+    #features: Definitions,
+    #work: Background,
+    #channels: Channels,
+    #pages: Pages,
+    #name: String,
+    #hooks: List[Hook],
+    #settings: List[Setting],
+    #seeders: List[SeedStep],
+    #routes: (Map[String, String]) -> RouteSet,
+    #commands: List[Command],
+    #filters: Filters,
+    #migrations: List[Migration],
+}.
+
+/** Default to a package with no HTTP surface. */
+empty_routes(_settings: Map[String, String]): RouteSet -> RouteSet().
+
+/** Begin a package declaration with a unique name. */
+pub constructor Package {
+    /** Registration occurs only when the application explicitly adds the provider. */
+    (name: String): Package ->
+        Package { #logger: Logger(), #features: Definitions(), #work: Background(), #channels: Channels(), #pages: Pages(), #seeders: [], #filters: Filters(), #name: name, #hooks: [], #settings: [], #routes: empty_routes, #commands: [], #migrations: [] }
+}.
+
+/** Wrap earlier plugin log handlers. Use a fixed public operation label. */
+pub (package: Package) log(handler: LogHandler): Package ->
+    Package { #logger: package.#logger.wrap(handler), #features: package.#features, #work: package.#work,
+        #channels: package.#channels, #pages: package.#pages, #seeders: package.#seeders,
+        #filters: package.#filters, #name: package.#name, #hooks: package.#hooks,
+        #settings: package.#settings, #routes: package.#routes, #commands: package.#commands, #migrations: package.#migrations }.
+
+/** Declare a feature without evaluating it during startup. */
+pub (package: Package) feature(key: FeatureKey, decide: (String) -> Result[Bool, Error]): Package ->
+    Package { #logger: package.#logger, #features: package.#features.feature(key, decide), #work: package.#work,
+        #channels: package.#channels, #pages: package.#pages, #seeders: package.#seeders,
+        #filters: package.#filters, #name: package.#name, #hooks: package.#hooks,
+        #settings: package.#settings, #routes: package.#routes, #commands: package.#commands, #migrations: package.#migrations }.
+
+/** Retain the rest of the package when adding work. */
+with_work(package: Package, work: Background): Package ->
+    Package { #logger: package.#logger, #features: package.#features, #work: work, #channels: package.#channels, #pages: package.#pages,
+        #seeders: package.#seeders, #filters: package.#filters, #name: package.#name, #hooks: package.#hooks,
+        #settings: package.#settings, #routes: package.#routes, #commands: package.#commands, #migrations: package.#migrations }.
+
+/** Register a versioned job on a named queue. The worker supplies the transaction. */
+pub (package: Package) job(queue: String, kind: String, version: Int, handler: JobHandler): Package ->
+    with_work(package, package.#work.job(queue, kind, version, handler)).
+
+/** Register a UTC schedule and its transaction and outcome callbacks.
+ * A rejected rule fails package resolution. */
+pub (package: Package) schedule(rules: Result[Schedule, ScheduleError], handler: ScheduleHandler): Package ->
+    with_work(package, package.#work.schedule(rules, handler)).
+
+/** Reserve a fixed prefix for guarded /events and /socket transports.
+ * Each application must assign a distinct topic and prefix to every channel. */
+pub (package: Package) channel[Codec, Event](prefix: String, topic: Topic, guard: RequestFilter, codec: Protocol[Codec, Event]): Package ->
+    Package { #logger: package.#logger, #features: package.#features, #work: package.#work, #channels: package.#channels.channel(prefix, topic, guard, codec), #pages: package.#pages,
+        #seeders: package.#seeders, #filters: package.#filters, #name: package.#name, #hooks: package.#hooks,
+        #settings: package.#settings, #routes: package.#routes, #commands: package.#commands, #migrations: package.#migrations }.
+
+/** Declare a configuration key. An explicit empty value overrides its default. */
+pub (package: Package) setting(key: String, fallback: String): Package ->
+    Package { #logger: package.#logger, #features: package.#features, #work: package.#work, #channels: package.#channels, #pages: package.#pages, #seeders: package.#seeders, #filters: package.#filters, #name: package.#name, #hooks: package.#hooks, #settings: package.#settings.concat([{key: key, fallback: fallback}]),
+        #routes: package.#routes, #commands: package.#commands, #migrations: package.#migrations }.
+
+/** Choose the package's pure route builder. Keep paths stable across configurations. */
+pub (package: Package) routes(build: (Map[String, String]) -> RouteSet): Package ->
+    Package { #logger: package.#logger, #features: package.#features, #work: package.#work, #channels: package.#channels, #pages: package.#pages, #seeders: package.#seeders, #filters: package.#filters, #name: package.#name, #hooks: package.#hooks, #settings: package.#settings, #routes: build,
+        #commands: package.#commands, #migrations: package.#migrations }.
+
+/** Preserve all other declarations when adding a view or an asset. */
+with_pages(package: Package, pages: Pages): Package ->
+    Package { #logger: package.#logger, #features: package.#features, #work: package.#work, #channels: package.#channels, #pages: pages, #seeders: package.#seeders, #filters: package.#filters,
+        #name: package.#name, #hooks: package.#hooks, #settings: package.#settings,
+        #routes: package.#routes, #commands: package.#commands, #migrations: package.#migrations }.
+
+/** Serve a typed Terlan HTML page at a GET path alongside the package API. */
+pub (package: Package) view(path: String, render: (Request) -> Template.Html): Package ->
+    with_pages(package, package.#pages.view(path, render)).
+
+/** Mount a public asset under this package's vendor directory. */
+pub (package: Package) asset(item: Asset): Package ->
+    with_pages(package, package.#pages.asset(item)).
+
+/** Link to a declared asset without repeating the package namespace. */
+pub (package: Package) asset_url(item: Asset): String -> item.url(package.#name).
+
+/** Register an application command using the package's resolved settings. */
+pub (package: Package) command(name: String, invoke: (Map[String, String], List[String]) -> Result[Int, Error]): Package ->
+    Package { #logger: package.#logger, #features: package.#features, #work: package.#work, #channels: package.#channels, #pages: package.#pages, #seeders: package.#seeders, #filters: package.#filters, #name: package.#name, #hooks: package.#hooks, #settings: package.#settings, #routes: package.#routes,
+        #commands: package.#commands.concat([{name: name, invoke: invoke}]), #migrations: package.#migrations }.
+
+/** Contribute a command-selectable seed step. Use only the supplied session
+ * for writes so that every selected step shares the caller's transaction. */
+pub (package: Package) seeder(name: String, run: (Map[String, String], Session) -> Result[Unit, Error]): Package ->
+    Package { #logger: package.#logger, #features: package.#features, #work: package.#work, #channels: package.#channels, #pages: package.#pages, #seeders: package.#seeders.concat([{name: name, run: run}]), #filters: package.#filters,
+        #name: package.#name, #hooks: package.#hooks, #settings: package.#settings,
+        #routes: package.#routes, #commands: package.#commands, #migrations: package.#migrations }.
+
+/** Declare a forward schema change. The CLI stages it for application review. */
+pub (package: Package) migration(name: String, tables: List[Table]): Package ->
+    Package { #logger: package.#logger, #features: package.#features, #work: package.#work, #channels: package.#channels, #pages: package.#pages, #seeders: package.#seeders, #filters: package.#filters, #name: package.#name, #hooks: package.#hooks, #settings: package.#settings, #routes: package.#routes,
+        #commands: package.#commands, #migrations: package.#migrations.concat([{name: name, tables: tables}]) }.
+
+/** Register a stage callback with the package's private settings. Configured
+ * and Ready run in registration order. Stopping runs in reverse order and
+ * must tolerate partial startup. A returned error rejects startup or reports
+ * a cleanup failure. No callbacks run during registration or resolution. */
+pub (package: Package) on(stage: Stage, invoke: (Map[String, String]) -> Result[Unit, Error]): Package ->
+    let hook = {stage: stage, invoke: invoke};
+    Package { #logger: package.#logger, #features: package.#features, #work: package.#work, #channels: package.#channels, #pages: package.#pages, #seeders: package.#seeders, #filters: package.#filters, #name: package.#name, #hooks: package.#hooks.concat([hook]), #settings: package.#settings,
+        #routes: package.#routes, #commands: package.#commands, #migrations: package.#migrations }.
+
+/** Replace the package filter sequence while retaining its other contributions. */
+with_filters(package: Package, filters: Filters): Package ->
+    Package { #logger: package.#logger, #features: package.#features, #work: package.#work, #channels: package.#channels, #pages: package.#pages, #seeders: package.#seeders, #filters: filters, #name: package.#name, #hooks: package.#hooks, #settings: package.#settings,
+        #routes: package.#routes, #commands: package.#commands, #migrations: package.#migrations }.
+
+/** Contribute application-wide middleware through the standard filter traits. */
+pub impl RouterFilters for Package {
+    /** Inspect requests in installation order, including requests to application routes. */
+    (package: Package) filter(filter: RequestFilter): Package ->
+        with_filters(package, package.#filters.filter(filter)).
+    /** Transform responses in reverse installation order, including rejected requests. */
+    (package: Package) response_filter(filter: ResponseFilter): Package ->
+        with_filters(package, package.#filters.response_filter(filter)).
+}.
+
+/** An optional dependency explicitly describes its own application surface. */
+pub trait Extension[Provider] {
+    /** Return the declarations without running migrations, connecting or performing I/O. */
+    (provider: Provider) contribute(): Package.
+}.
+
+/** Ordered package declarations. No provider is discovered implicitly. */
+pub struct Packages { #logger: Logger, #features: Definitions, #items: List[Package], #seeders: List[NamedSeed] }.
+
+/** Create an application-local extension list. */
+pub constructor Packages {
+    /** Start with no registered packages. */
+    (): Packages -> Packages { #logger: Logger(), #features: Definitions(), #items: [], #seeders: [] }
+}.
+
+/** Collect the explicit environment allowlist for console startup. A package
+ * still receives only its own declared settings at resolution. */
+pub (packages: Packages) setting_keys(): List[String] ->
+    [setting.key | item <- packages.#items, setting <- item.#settings].
+
+/** Add one trait implementation. Resolve the complete list before serving. */
+pub (packages: Packages) add(provider: Extension): Packages ->
+    Packages { #logger: packages.#logger, #features: packages.#features, #items: packages.#items.concat([provider.contribute()]), #seeders: packages.#seeders }.
+
+/** Install an application wrapper outside all package handlers, independent of add order. */
+pub (packages: Packages) log(handler: LogHandler): Packages ->
+    Packages { #logger: packages.#logger.wrap(handler), #features: packages.#features,
+        #items: packages.#items, #seeders: packages.#seeders }.
+
+/** Add an application feature to the same namespace as package features. */
+pub (packages: Packages) feature(key: FeatureKey, decide: (String) -> Result[Bool, Error]): Packages ->
+    Packages { #logger: packages.#logger, #features: packages.#features.feature(key, decide), #items: packages.#items, #seeders: packages.#seeders }.
+
+/** Supply an application step. A matching name replaces the package step in
+ * its original position. New names follow all providers in declaration order. */
+pub (packages: Packages) seeder(name: String, run: (Session) -> Result[Unit, Error]): Packages ->
+    Packages { #logger: packages.#logger, #features: packages.#features, #items: packages.#items, #seeders: packages.#seeders.concat([{name: name, plan: Seeds(run)}]) }.
+
+/** Selections for one command and its package-local settings. */
+type Bound = {command: Command, settings: Map[String, String]}.
+
+/** Resolved contributions for one application startup. */
+pub struct Registry {
+    logger: Logger,
+    features: Flags,
+    background: Handlers,
+    #channels: Channels,
+    #seeders: List[NamedSeed],
+    #routes: RouteSet,
+    #commands: List[Bound],
+    #plugins: List[Participant],
+    #filters: Filters,
+    #migrations: List[Migration],
+}.
+
+/** Match names exactly without normalizing application identifiers. */
+registered(names: List[String], name: String): Bool ->
+    case names {
+        [] -> false;
+        [first | rest] -> first == name or registered(rest, name)
+    }.
+
+/** Validate the individual namespaces independently before invoking builders. */
+unique(kind: String, names: List[String]): Result[Bool, Error] ->
+    when { [name | rest] <- names } else { _ -> Ok(true) };
+    if {
+        name == "" or name.trim() != name -> Err(Error(RegistrationError, "Invalid " + kind + " name"));
+        registered(rest, name) -> Err(Error(RegistrationError, "Duplicate " + kind + " " + name));
+        _ -> unique(kind, rest)
+    }.
+
+/** Resolve only declared setting keys for this dependency. */
+select(items: List[Setting], environment: Map[String, String], result: Map[String, String]): Map[String, String] ->
+    when { [item | rest] <- items } else { _ -> result };
+    let selected = result;
+    let value = case environment.get(item.key) { Some(value) -> value; None -> item.fallback };
+    selected.put(item.key, value);
+    select(rest, environment, selected).
+
+/** Pair commands with their package's configuration without capturing the full environment. */
+bind(commands: List[Command], settings: Map[String, String]): List[Bound] ->
+    [{command: command, settings: settings} | command <- commands].
+
+/** Capture the declared settings once without executing the step. */
+bind_seed(step: SeedStep, settings: Map[String, String]): NamedSeed ->
+    let run = step.run;
+    {name: step.name, plan: Seeds((storage: Session) -> run(settings, storage))}.
+
+/** Preserve dependency order when an application replaces a package default. */
+replace_seed(step: NamedSeed, overrides: List[NamedSeed]): NamedSeed ->
+    case [entry | entry <- overrides, entry.name == step.name] {
+        [replacement] -> replacement;
+        _ -> step
+    }.
+
+/** Retain the order of package routes and commands. */
+build(items: List[Package], environment: Map[String, String], registry: Registry): Registry ->
+    when { [item | rest] <- items } else { _ -> registry };
+    let settings = select(item.#settings, environment, Map[String, String]());
+    let routes = item.#routes;
+    let extra = routes(settings);
+    let plugins = if {
+        item.#hooks.is_empty() -> registry.#plugins;
+        _ -> registry.#plugins.concat([{settings: settings, hooks: item.#hooks}])
+    };
+    build(rest, environment, Registry {
+        logger: registry.logger.then(item.#logger),
+        features: registry.features,
+        background: registry.background,
+        #channels: registry.#channels.then(item.#channels),
+        #seeders: registry.#seeders.concat([bind_seed(step, settings) | step <- item.#seeders]),
+        #filters: registry.#filters.then(item.#filters),
+        #plugins: plugins,
+        #routes: RouteSet(registry.#routes.entries.concat(extra.entries).concat(item.#pages.routes(item.#name).entries)),
+        #commands: registry.#commands.concat(bind(item.#commands, settings)),
+        #migrations: registry.#migrations.concat(item.#migrations)
+    }).
+
+/** Check for duplicate names and literal method/path pairs before mounting. */
+validate_routes(channels: Channels, routes: RouteSet): Result[RouteSet, Error] ->
+    when {
+        Ok(_) <- channels.validate(routes);
+        Ok(_) <- unique("route", [entry.name | entry <- routes.entries, entry.name != ""]);
+        Ok(_) <- unique("endpoint", [entry.method_name() + " " + entry.path | entry <- routes.entries])
+    } else { Err(error) -> Err(error) };
+    Ok(routes).
+
+/** Combine feature declarations before running any route builders. */
+collect_features(items: List[Package], definitions: Definitions): Definitions ->
+    when { [item | rest] <- items } else { _ -> definitions };
+    collect_features(rest, definitions.then(item.#features)).
+
+/** Collect package work in declaration order before the application additions. */
+collect_work(items: List[Package], work: Background): Background ->
+    when { [item | rest] <- items } else { _ -> work };
+    collect_work(rest, work.then(item.#work)).
+
+/** Validate package identities and resolve scoped settings once. Configuration
+ * keys, command names and migration names belong to distinct namespaces. */
+pub (packages: Packages) resolve(environment: Map[String, String]): Result[Registry, Error] ->
+    packages.resolve(environment, Background()).
+
+/** Append the application's own jobs and schedules in the same conflict domains. */
+pub (packages: Packages) resolve(environment: Map[String, String], application: Background): Result[Registry, Error] ->
+    let items = packages.#items;
+    when {
+        Ok(_) <- unique("package", [item.#name | item <- items]);
+        Ok(_) <- unique("setting", [setting.key | item <- items, setting <- item.#settings]);
+        Ok(_) <- unique("command", ["package:migration" | [command.name | item <- items, command <- item.#commands]]);
+        Ok(_) <- unique("package seeder", [step.name | item <- items, step <- item.#seeders]);
+        Ok(_) <- unique("application seeder", [step.name | step <- packages.#seeders]);
+        Ok(_) <- unique("migration", [migration.name | item <- items, migration <- item.#migrations])
+    } else { Err(error) -> Err(error) };
+    when { [] <- [item.#name | item <- items, false <- [item.#pages.valid_paths(item.#name)]] }
+    else { [name | _] -> Err(Error(RegistrationError, "Invalid view or asset path in package " + name)) };
+    let definitions = collect_features(items, Definitions()).then(packages.#features);
+    when { Ok(flags) <- definitions.resolve() } else { Err(reason) -> Err(reason) };
+    let work = collect_work(items, Background()).then(application);
+    when { Ok(handlers) <- work.resolve() } else { Err(reason) -> Err(reason) };
+    let registry = build(items, environment, Registry { logger: Logger(), features: flags, background: handlers, #channels: Channels(), #seeders: [], #filters: Filters(), #plugins: [], #routes: RouteSet(), #commands: [], #migrations: [] });
+    when { Ok(_) <- validate_routes(registry.#channels, registry.#routes) } else { Err(error) -> Err(error) };
+    let names = [step.name | step <- registry.#seeders];
+    let defaults = [replace_seed(step, packages.#seeders) | step <- registry.#seeders];
+    let extra = [step | step <- packages.#seeders, not registered(names, step.name)];
+    Ok(Registry { logger: registry.logger.then(packages.#logger), features: registry.features, background: registry.background, #channels: registry.#channels, #seeders: defaults.concat(extra), #filters: registry.#filters, #routes: registry.#routes,
+        #plugins: registry.#plugins, #commands: registry.#commands, #migrations: registry.#migrations }).
+
+/** Include resolved steps in dependency order without opening a connection. */
+combine(steps: List[NamedSeed], plan: Seeds): Seeds ->
+    when { [step | rest] <- steps } else { _ -> plan };
+    combine(rest, plan.include(step.plan)).
+
+/** Return all registered seeders as one composable transaction plan. */
+pub (registry: Registry) seeds(): Seeds -> combine(registry.#seeders, Seeds()).
+
+/** Select a single seeder by its external command name. No dependencies run implicitly. */
+pub (registry: Registry) seeder(name: String): Result[Seeds, Error] ->
+    case [step | step <- registry.#seeders, step.name == name] {
+        [selected] -> Ok(selected.plan);
+        _ -> Err(Error(UnknownSeeder, "Unknown seeder " + name))
+    }.
+
+/** Append package endpoints after checking collisions with application routes. */
+pub (registry: Registry) mount(routes: RouteSet): Result[RouteSet, Error] ->
+    validate_routes(registry.#channels, RouteSet(routes.entries.concat(registry.#routes.entries))).
+
+/** Discover a previously mounted route set and the package channel pairs.
+ * Install the same filters as HTTP boot without invoking lifecycle callbacks. */
+pub (registry: Registry) router(routes: RouteSet): Router ->
+    routes.mount(registry.#channels.mount(registry.#filters.mount(Router()))).
+
+/** Render one named migration without applying it or writing any files. */
+pub (registry: Registry) migration(name: String): Result[String, Error] ->
+    let matches = [item | item <- registry.#migrations, item.name == name];
+    when { [item] <- matches } else { _ -> Err(Error(UnknownMigration, "Unknown package migration " + name)) };
+    Schema.render(item.tables).
+
+/** Adapt a package command to the application's own service type. */
+handler[S](bound: Bound): (S, List[String]) -> Result[Int, Error] ->
+    (_services: S, args: List[String]) -> execute(bound, args).
+
+/** Invoke the selected command with its private settings. */
+execute(bound: Bound, args: List[String]): Result[Int, Error] ->
+    let invoke = bound.command.invoke;
+    invoke(bound.settings, args).
+
+/** Bind each resolved command through the ordinary bootstrap registry. */
+attach[C, S](plan: Bootstrap[C, S], commands: List[Bound]): Bootstrap[C, S] ->
+    when { [entry | rest] <- commands } else { _ -> plan };
+    attach[C, S](plan.command(entry.command.name, handler[S](entry)), rest).
+
+/** Expose a migration to the CLI's existing staged validation path. */
+emit(registry: Registry, arguments: List[String]): Result[Int, Error] ->
+    when { [name] <- arguments } else { _ -> Err(Error(UnknownMigration, "Expected one package migration name")) };
+    when { Ok(sql) <- registry.migration(name) } else { Err(error) -> Err(error) };
+    let _printed = println(sql);
+    Ok(0).
+
+/** Attach channels, global HTTP filters, lifecycle hooks and commands to a bootstrap. Mount routes separately
+ * with mount so route collisions can be rejected during configuration. */
+pub (registry: Registry) install[C, S](plan: Bootstrap[C, S]): Bootstrap[C, S] ->
+    registry.commands(plan.plugins(registry.#plugins).middleware(registry.#filters).channels(registry.#channels)).
+
+/** Add package commands and package:migration. Boot checks for conflicts
+ * with the application's own commands before any services are provided. */
+pub (registry: Registry) commands[C, S](plan: Bootstrap[C, S]): Bootstrap[C, S] ->
+    attach[C, S](plan, registry.#commands)
+        .command("package:migration", (_services: S, args: List[String]) -> emit(registry, args)).
+
+/** Resolve db:seed arguments before requesting an application session. */
+seed_command[S](registry: Registry, storage: (S) -> Session, connect: (String) -> Result[Pool, Error],
+    services: S, args: List[String]): Result[Int, Error] ->
+    let selected = case args {
+        [] -> Ok(registry.seeds());
+        [name] -> registry.seeder(name);
+        _ -> Err(Error(UnknownSeeder, "Expected at most one seeder name"))
+    };
+    when { Ok(plan) <- selected; Ok(_) <- plan.seed(storage(services), connect) }
+    else { Err(reason) -> Err(reason) };
+    Ok(0).
+
+/** Install the package surface and db:seed with the application's session
+ * provider and selected driver. Database access is deferred to dispatch. */
+pub (registry: Registry) install[C, S](plan: Bootstrap[C, S], storage: (S) -> Session,
+    connect: (String) -> Result[Pool, Error]): Bootstrap[C, S] ->
+    registry.install(plan).command("db:seed", (services: S, args: List[String]) ->
+        seed_command[S](registry, storage, connect, services, args)).
+
+/** The selected extension values and the declarations they contributed.
+ * Values are application-owned and should be safe to share with handlers.
+ * Acquire actor-local resources inside request or job scopes. */
+pub struct ServicePlan[T] { #packages: Packages, #value: T }.
+
+/** Two plugins or two application declarations supplied the same driver key. */
+pub type DuplicateDriver.
+/** The application selected a key with no installed driver. */
+pub type UnknownDriver.
+
+/** One driver family. Use a closed union of named types for K and a concrete
+ * adapter or factory for D. Keep live connections out of the service graph. */
+pub struct Drivers[K, D] {
+    #packages: Packages,
+    #defaults: List[{K, D}],
+    #application: List[{K, D}],
+}.
+
+/** Collect plugin defaults and application choices without opening a connection. */
+pub constructor Drivers[K, D] {
+    /** Start with an independent application. */
+    (): Drivers[K, D] -> Drivers { #packages: Packages(), #defaults: [], #application: [] };
+    /** Retain the application's existing package declarations. */
+    (packages: Packages): Drivers[K, D] -> Drivers { #packages: packages, #defaults: [], #application: [] }
+}.
+
+/** Install an extension once and collect its keyed adapters. Registration is
+ * immediate and must defer I/O to the driver's own operations. */
+pub (drivers: Drivers[K, D]) add[P](provider: Extension[P], register: (P) -> List[{K, D}]): Drivers[K, D] ->
+    Drivers { #packages: drivers.#packages.add(provider),
+        #defaults: drivers.#defaults.concat(register(provider)), #application: drivers.#application }.
+
+/** Supply an application driver, replacing a plugin default for this key only. */
+pub (drivers: Drivers[K, D]) driver(key: K, value: D): Drivers[K, D] ->
+    Drivers { #packages: drivers.#packages, #defaults: drivers.#defaults,
+        #application: drivers.#application.concat([{key, value}]) }.
+
+/** Check every key before choosing a driver. An override cannot hide conflicting defaults. */
+unique_drivers[K, D](entries: List[{K, D}]): Result[Unit, Error] ->
+    when { [{key, _} | rest] <- entries } else { _ -> Ok(Unit) };
+    when { [] <- [other | {other, _} <- rest, other == key] }
+    else { _ -> Err(Error(DuplicateDriver, "Duplicate driver registration")) };
+    unique_drivers[K, D](rest).
+
+/** Select the application adapter first, then the plugin default. The resulting
+ * service plan installs all contributed routes, settings and lifecycle hooks. */
+pub (drivers: Drivers[K, D]) select(key: K): Result[ServicePlan[D], Error] ->
+    when {
+        Ok(_) <- unique_drivers[K, D](drivers.#defaults);
+        Ok(_) <- unique_drivers[K, D](drivers.#application)
+    } else { Err(reason) -> Err(reason) };
+    let entries = drivers.#application.concat(drivers.#defaults);
+    when { [value | _] <- [driver | {candidate, driver} <- entries, candidate == key] }
+    else { _ -> Err(Error(UnknownDriver, "No driver registered for the selected key")) };
+    Ok(ServicePlan { #packages: drivers.#packages, #value: value }).
+
+/** Retain an extension as a typed application service. The same value
+ * supplies the package's declarations and the application's dependency. */
+pub (packages: Packages) service[T](provider: Extension[T]): ServicePlan[T] ->
+    ServicePlan { #packages: packages.add(provider), #value: provider }.
+
+/** Install the first plugin for a typed domain failure. Build the policy
+ * without I/O. Only its public problem descriptions are used for OpenAPI. */
+pub (packages: Packages) errors[P, E](provider: Extension[P], register: (P) -> FailurePolicy[E]): ServicePlan[FailurePolicy[E]] ->
+    ServicePlan { #packages: packages.add(provider), #value: register(provider) }.
+
+/** Prefer a later plugin's mappings and append its reporters and adjustments. */
+pub (services: ServicePlan[FailurePolicy[E]]) errors[P](provider: Extension[P], register: (P) -> FailurePolicy[E]): ServicePlan[FailurePolicy[E]] ->
+    ServicePlan { #packages: services.#packages.add(provider), #value: services.#value.then(register(provider)) }.
+
+/** Start a typed event dispatcher with one extension's registrations.
+ * The provider contributes its ordinary package declarations once. The callback
+ * builds the dispatcher immediately and must defer delivery until dispatch. */
+pub (packages: Packages) listeners[P, T](provider: Extension[P], register: (P) -> Dispatcher[T]): ServicePlan[Dispatcher[T]] ->
+    ServicePlan { #packages: packages.add(provider), #value: register(provider) }.
+
+/** Append another provider's listeners and queue handoffs for the same event.
+ * Each callback supplies only its own registrations. Earlier deliveries stay in order. */
+pub (services: ServicePlan[Dispatcher[T]]) listeners[P](provider: Extension[P], register: (P) -> Dispatcher[T]): ServicePlan[Dispatcher[T]] ->
+    ServicePlan { #packages: services.#packages.add(provider), #value: services.#value.then(register(provider)) }.
+
+/** Install a package whose value the application does not need to retain. */
+pub (services: ServicePlan[T]) add(provider: Extension): ServicePlan[T] ->
+    ServicePlan { #packages: services.#packages.add(provider), #value: services.#value }.
+
+/** Combine services without erasing either type. Destructure the pair
+ * directly or map it into a named application record. */
+pub (services: ServicePlan[T]) service[U](provider: Extension[U]): ServicePlan[{T, U}] ->
+    ServicePlan { #packages: services.#packages.add(provider), #value: {services.#value, provider} }.
+
+/** Combine independently selected services in declaration order. Each package
+ * must be installed once across the two plans. Bootstrap checks the combined
+ * declarations, including conflicts between different driver families. */
+pub (services: ServicePlan[T]) combine[U](next: ServicePlan[U]): ServicePlan[{T, U}] ->
+    let left = services.#packages;
+    let right = next.#packages;
+    let packages = Packages { #logger: left.#logger.then(right.#logger), #items: left.#items.concat(right.#items),
+        #features: left.#features.then(right.#features), #seeders: left.#seeders.concat(right.#seeders) };
+    ServicePlan { #packages: packages, #value: {services.#value, next.#value} }.
+
+/** Give the application a named service graph while retaining all declarations.
+ * The projection runs immediately and must be free of I/O. */
+pub (services: ServicePlan[T]) map[U](project: (T) -> U): ServicePlan[U] ->
+    ServicePlan { #packages: services.#packages, #value: project(services.#value) }.
+
+/** The application's service value and the validated routes used for HTTP
+ * dispatch and offline inspection. */
+pub struct Provided[T] { value: T, routes: RouteSet, background: Handlers, features: Flags, logger: Logger }.
+
+/** Resolve only the failure policy and log handlers for route construction.
+ * This validates package declarations without booting services or running hooks.
+ * Use a booted application's provided values when lifecycle callbacks are needed. */
+pub (services: ServicePlan[FailurePolicy[E]]) resolve_failures(environment: Map[String, String]): Result[FailurePolicy[E], Error] ->
+    when { Ok(registry) <- services.#packages.resolve(environment) } else { Err(reason) -> Err(reason) };
+    Ok(services.#value.report_to(registry.logger)).
+
+/** Finish the error policy for a managed route. Application mappings win,
+ * response adjustments run last and server incidents enter the installed logger. */
+pub (provided: Provided[FailurePolicy[E]]) failures(application: FailurePolicy[E]): FailurePolicy[E] ->
+    provided.value.then(application).report_to(provided.logger).
+
+/** Use package mappings and send server incidents to the installed logger. */
+pub (provided: Provided[FailurePolicy[E]]) failures(): FailurePolicy[E] ->
+    provided.value.report_to(provided.logger).
+
+/** Build an application that serves only package routes. */
+pub (services: ServicePlan[T]) bootstrap(environment: Map[String, String]): Result[Bootstrap[Unit, Provided[T]], Error] ->
+    services.bootstrap(environment, RouteSet()).
+
+/** Use this plan's immutable declarations for one application. Resolve
+ * package identities, settings and route conflicts before any startup hooks.
+ * The environment passed here is the package configuration snapshot. */
+pub (services: ServicePlan[T]) bootstrap(environment: Map[String, String], routes: RouteSet): Result[Bootstrap[Unit, Provided[T]], Error] ->
+    services.bootstrap(environment, routes, Background()).
+
+/** Add application handlers after the package definitions. Access the checked
+ * handlers through app.services.background in a worker or scheduler. */
+pub (services: ServicePlan[T]) bootstrap(environment: Map[String, String], routes: RouteSet, work: Background): Result[Bootstrap[Unit, Provided[T]], Error] ->
+    when {
+        Ok(registry) <- services.#packages.resolve(environment, work);
+        Ok(mounted) <- registry.mount(routes)
+    } else { Err(error) -> Err(error) };
+    let provided = Provided(value = services.#value, routes = mounted, background = registry.background, features = registry.features, logger = registry.logger);
+    let plan = Bootstrap((_environment: Map[String, String]) -> Ok(Unit),
+        (_config: Unit) -> Ok(provided), (active: Provided[T]) -> active.routes);
+    Ok(registry.install(plan)).

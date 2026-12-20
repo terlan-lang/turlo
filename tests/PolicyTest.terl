@@ -1,0 +1,41 @@
+module tests.PolicyTest.
+
+import std.core.{Error, Result}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.http.{Request, Response}.
+import turlo.auth.Auth.
+import turlo.auth.Auth.{Policy, Principal}.
+import turlo.routing.Filters.{AccessFilter, authorize}.
+
+type OfflinePolicy.
+struct Owner { id: Int }.
+type Guard.
+
+impl Policy[Int] for Owner {
+    (owner: Owner) allows(actor: Int): Result[Bool, Error] ->
+        if {
+            owner.id == 0 -> Err(Error(OfflinePolicy, "internal detail"));
+            _ -> Ok(owner.id == actor)
+        }.
+}.
+
+impl AccessFilter[Int] for Guard {
+    (guard: Guard) identify(request: Request): Result[Int, Response] ->
+        if { request.header("authorization") == Some("fixture") -> Ok(7); _ -> Err(Auth.unauthenticated()) }.
+    (guard: Guard) permits(actor: Int, request: Request): Result[Bool, Error] ->
+        let owner = case request.path() { "/mine" -> 7; "/other" -> 9; _ -> 0 };
+        Principal[Int](actor = actor).check(Owner(id = owner)).
+}.
+
+@test
+pub identity_precedes_policy_and_errors_fail_closed(): Bool ->
+    let headers = [{"authorization", "fixture"}];
+    when {
+        Err(guest) <- authorize(Guard, Request(path = "/offline"));
+        Ok(7) <- authorize(Guard, Request(path = "/mine", headers = headers));
+        Err(denied) <- authorize(Guard, Request(path = "/other", headers = headers));
+        Err(failed) <- authorize(Guard, Request(path = "/offline", headers = headers))
+    } else { _ -> false };
+    guest.status_code() == 401 and denied.status_code() == 403 and failed.status_code() == 503
+        and failed.body_text() == Some("{\"error\":\"auth_unavailable\"}").

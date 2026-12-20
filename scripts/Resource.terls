@@ -1,0 +1,75 @@
+#!/usr/bin/env -S terlc run
+/** Expand the validated resource declaration into editable application files. */
+import std.core.String.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.io.File.
+import std.data.Json.
+import std.system.Arguments.
+
+struct Field { name: String, sql: String, sample: String }.
+
+/** The launcher accepts only the three supported field kinds. */
+field(spec: String): Field ->
+    let {name, kind} = case spec.split_once(":") { Some(pair) -> pair; _ -> {"", ""} };
+    case kind {
+        "int" -> Field(name = name, sql = "bigint", sample = "fake.sequence");
+        "bool" -> Field(name = name, sql = "boolean", sample = "true");
+        _ -> Field(name = name, sql = "text", sample = "fake.numbered(\"" + name + " \")")
+    }.
+
+/** Compose each mount in stable module order, preserving the health route. */
+registry(source: String, app: String, names: String): String ->
+    let models = [name | name <- names.split(","), name != ""];
+    let imports = ["import " + app + "." + name + "Resource.\n" | name <- models];
+    let calls = [name + "Resource.mount(" | name <- models];
+    let ends = [", environment)" | _name <- models];
+    source.replace("__APP__", app)
+        .replace("import std.collections", String.concat(imports) + "import std.collections")
+        .replace("    base.", "    " + String.concat(calls) + "base" + String.concat(ends) + ".").
+
+/** Older applications discover ES modules from their existing ui/index.js. */
+legacy_screen(stage: String, model: String, table: String, names: String): Bool ->
+    when { true <- File.exists("ui/index.js") } else { _ -> true };
+    let fields = ("code," + names + ",revision").split(",");
+    let screen = Json.encode({state: "list" + model, model: model, table: table, fields: fields});
+    case File.write_text(stage + "/screen", "export default " + screen.to_string() + ";\n") {
+        Ok(_) -> true;
+        _ -> false
+    }.
+
+generate(): Bool ->
+    when {
+        Some(root) <- Arguments.get(0);
+        Some(stage) <- Arguments.get(1);
+        Some(app) <- Arguments.get(2);
+        Some(before) <- Arguments.get(3);
+        Some(updated) <- Arguments.get(4);
+        Ok(mounted) <- File.read_text(root + "/api/Mounted.terl.in");
+        Ok(_) <- File.write_text(stage + "/before", registry(mounted, app, before));
+        Ok(_) <- File.write_text(stage + "/after", registry(mounted, app, updated))
+    } else { _ -> false };
+    when { Some(model) <- Arguments.get(5); Some(table) <- Arguments.get(6); Some(fields) <- Arguments.get(7) }
+    else { _ -> true };
+    let columns = [field(spec) | spec <- fields.split(",")];
+    let names = String.join([column.name | column <- columns], ",");
+    let samples = String.join([column.sample | column <- columns], ", ");
+    let ddl = String.concat(["    " + column.name + " " + column.sql + " NOT NULL,\n" | column <- columns]);
+    let migration = "-- +terlan Up\nCREATE TABLE " + table + " (\n    project text NOT NULL,\n    code text NOT NULL,\n"
+        + ddl + "    revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),\n    PRIMARY KEY (project, code)\n);\n";
+    let mapping = app + "." + model + " " + table + " project code " + names
+        + " --write " + names + " --public code," + names + ",revision\n";
+    when {
+        Ok(_) <- File.write_text(stage + "/migration", migration);
+        Ok(_) <- File.write_text(stage + "/mapping", mapping);
+        Ok(resource) <- File.read_text(root + "/resource/Resource.terl.in");
+        Ok(factory) <- File.read_text(root + "/resource/Factory.terl.in");
+        Ok(test) <- File.read_text(root + "/resource/Test.terls.in");
+        true <- legacy_screen(stage, model, table, names);
+        Ok(_) <- File.write_text(stage + "/resource", resource.replace("__APP__", app).replace("__MODEL__", model).replace("__TABLE__", table));
+        Ok(_) <- File.write_text(stage + "/factory", factory.replace("__APP__", app).replace("__MODEL__", model).replace("__TABLE__", table).replace("__VALUES__", samples));
+        Ok(_) <- File.write_text(stage + "/test", test.replace("__APP__", app).replace("__MODEL__", model).replace("__TABLE__", table))
+    } else { _ -> false };
+    true.
+
+assert(generate()).

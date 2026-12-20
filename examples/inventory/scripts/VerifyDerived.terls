@@ -1,0 +1,209 @@
+#!/usr/bin/env -S terlc run
+/** Join scoped projections and summaries and inspect SQL and page boundaries. */
+import inventory.{Product, Warehouse}.
+import inventory.Profile.
+import inventory.Profile.NewProfile.
+import inventory.Product.ProductField.
+import std.data.Json.
+import postgres.Driver.connect.
+import std.core.{Error, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Pool, Row}.
+import std.http.Request.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.Having.InvalidGroupKey.
+import turlo.orm.Projections.{Projection, MissingSnapshotDecoder}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Write a single line per completed statement with its placeholder count. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+stock(pair: {String, Int}): String ->
+    let {code, quantity} = pair;
+    code + "-" + quantity.to_string().
+
+/** Project only requested columns and preserve the hidden join key and ordering key. */
+projected(pool: Pool, path: String): Bool ->
+    let trace = QueryEvents().listen(Capture(path = path));
+    let depot = Warehouse.field_depot();
+    let key = Product.field_warehouse();
+    let columns = Product.column_code().and_select(Product.column_quantity()).map(stock);
+    let goods = key.project(columns, [Product.by_quantity(5)]);
+    let watched = Warehouse.bind(pool, "gamma").observing(trace).query().filter(Warehouse.contains_label("n"));
+    let all = Warehouse.bind(pool, "gamma").query();
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(second) <- Pagination(default_size = 1).read(Request(query_string = "page=2"));
+        Ok(report) <- watched.join(second, depot, goods);
+        [item] <- report.body().data;
+        true <- report.body().total == 3 and item.record.key.depot == "main" and item.related == Some("c-5");
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 2 and sql.starts_with("5 WITH filtered")
+            and sql.contains("SELECT code, quantity, warehouse AS __join_value, code AS __tie FROM public.products WHERE project = $1 AND quantity IS NOT DISTINCT FROM $3")
+            and sql.contains("LIMIT $4 OFFSET $5") and not sql.contains("product_description");
+        Ok(outer) <- all.left_join(page, depot, key.project(Product.column_description(), [Product.by_code("b")]));
+        [main, west] <- outer.body().data;
+        Some(None) <- main.related;
+        None <- west.related;
+        Ok(alpha) <- Warehouse.bind(pool, "alpha").query().join(page, depot, key.project(columns));
+        Ok(beta) <- Warehouse.bind(pool, "beta").query().join(page, depot, key.project(columns));
+        [a] <- alpha.body().data;
+        [b] <- beta.body().data
+    } else { _ -> false };
+    a.related == Some("Sam's bolt-0") and b.related == Some("Sam's bolt-9").
+
+type RejectedSnapshot.
+
+/** Mix mapped and grouped targets with independent numbered aliases. */
+composed(pool: Pool): Bool ->
+    let depot = Warehouse.field_depot();
+    let key = Product.field_warehouse();
+    let code = Product.column_code();
+    let stores = Warehouse.bind(pool, "gamma").query();
+    let links = depot.on(key.project(code.and_select(code))).and_join(depot.left_on(key.grouped().sum_quantity()));
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(report) <- stores.join_many(page, links);
+        [first, _, _, _] <- report.body().data;
+        {Some({"b", "b"}), Some(total)} <- first.related;
+        true <- total.value == Some(10);
+        Ok(aliases) <- Product.bind(pool, "gamma").query().filter(Product.by_code("a"))
+            .join(page, key, depot.project(Warehouse.column_label()));
+        [aliased] <- aliases.body().data;
+        true <- aliased.related == Some("Annex");
+        [field] <- code.fields()
+    } else { _ -> false };
+    let direct = Projection[ProductField, String](field, (row: Row) -> row.string("code"));
+    let failure = Error(RejectedSnapshot, "custom decoder rejected the product");
+    let custom = Projection[ProductField, String](field, (row: Row) -> row.string("code"), (data: Json) ->
+        when {
+            Err(_) <- data.get("__join_value");
+            Err(_) <- data.get("__tie");
+            Ok(raw) <- data.get("code");
+            Ok(value) <- raw.as_string()
+        } else { _ -> Err(failure) };
+        if { value == "c" -> Err(failure); _ -> Ok(value) });
+    when {
+        Err(reason) <- stores.join(page, depot, key.project(direct));
+        true <- reason.code == MissingSnapshotDecoder;
+        Ok(filtered) <- stores.join(page, depot, key.project(custom, [Product.by_code("b")]));
+        [selected] <- filtered.body().data;
+        true <- selected.related == Some("b");
+        Err(rejected) <- stores.join(page, depot, key.project(custom));
+        true <- rejected == failure
+    } else { _ -> false };
+    true.
+
+/** The outer scope, root filters, child filters, HAVING and page share one binding sequence. */
+derived(pool: Pool, path: String): Bool ->
+    let trace = QueryEvents().listen(Capture(path = path));
+    let depot = Warehouse.field_depot();
+    let products = Product.field_warehouse().grouped([Product.by_quantity(5)]);
+    let watched = Warehouse.bind(pool, "gamma").observing(trace).query().filter(Warehouse.contains_label("n"));
+    let all = Warehouse.bind(pool, "gamma").query();
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(second) <- Pagination(default_size = 1).read(Request(query_string = "page=2"));
+        Err(reason) <- products.having(Product.field_code().group_key().equal_to("a"));
+        true <- reason.code == InvalidGroupKey;
+        Ok(large) <- products.having(Product.row_count().at_least(2));
+        Ok(report) <- watched.join(page, depot, large.sum_quantity());
+        [main] <- report.body().data;
+        Some(total) <- main.related;
+        true <- main.record.key.depot == "main" and total.key == Some("main") and total.count == 2 and total.value == Some(10);
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 2 and sql.starts_with("6 WITH filtered")
+            and sql.contains("strpos(display_name, $2)") and sql.contains("quantity IS NOT DISTINCT FROM $3")
+            and sql.contains("GROUP BY warehouse HAVING count(*) >= $4") and sql.contains("LIMIT $5 OFFSET $6")
+            and not sql.contains("gamma");
+        Ok(outer) <- all.left_join(second, depot, large.count());
+        [west] <- outer.body().data;
+        None <- west.related;
+        true <- west.record.key.depot == "west" and outer.body().total == 2;
+        Ok(full) <- all.join(second, depot, products.count());
+        [item] <- full.body().data;
+        Some(smaller) <- item.related;
+        true <- full.body().total == 2 and smaller.count == 1 and smaller.key == Some("west")
+    } else { _ -> false };
+    true.
+
+/** Repeated aggregate targets decode independent snapshots, including all-null inputs. */
+derived_values(pool: Pool): Bool ->
+    let depot = Warehouse.field_depot();
+    let groups = Product.field_warehouse().grouped();
+    let stores = Warehouse.bind(pool, "gamma").query();
+    let links = depot.on(groups.avg_quantity()).and_join(depot.left_on(groups.min_description()));
+    let totals = groups.sum_quantity();
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(joined) <- stores.join_many(page, links);
+        [main, west] <- joined.body().data;
+        {Some(first), Some(missing)} <- main.related;
+        {Some(second), Some(present)} <- west.related;
+        true <- first.value == Some(5.0) and second.value == Some(5.5) and missing.value == None and present.value == Some("");
+        Ok(alpha) <- Warehouse.bind(pool, "alpha").query().join(page, depot, totals);
+        Ok(beta) <- Warehouse.bind(pool, "beta").query().join(page, depot, totals);
+        [a] <- alpha.body().data;
+        [b] <- beta.body().data;
+        Some(zero) <- a.related;
+        Some(nine) <- b.related;
+        true <- zero.value == Some(0) and nine.value == Some(9);
+        Ok(right) <- stores.right_join(page, depot, Product.field_backup().grouped().count());
+        [matched, absent] <- right.body().data;
+        Some(place) <- matched.record;
+        None <- absent.record
+    } else { _ -> false };
+    place.key.depot == "west" and matched.related.key == Some("west") and absent.related.key == None and absent.related.count == 2.
+
+/** Preserve typed numeric keys and distinguish the SQL NULL group from JSON null. */
+key_types(pool: Pool): Bool ->
+    let profiles = Profile.bind(pool, "derived");
+    let notes = Profile.field_notes();
+    let quantity = Product.field_quantity();
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- Product.bind(pool, "gamma").query().filter(Product.by_code("b"))
+            .join(page, quantity, quantity.grouped().max_code());
+        [product] <- result.body().data;
+        Some(group) <- product.related;
+        true <- group.key == Some(5) and group.value == Some("c") and group.count == 3;
+        Ok(_) <- profiles.create(NewProfile("first", Json.object()).with_notes(Some(Json.null())));
+        Ok(_) <- profiles.create(NewProfile("second", Json.object()).with_notes(None));
+        Ok(values) <- profiles.query().filter(Profile.by_slug("first")).cross_join(page, notes.project(Profile.column_notes()));
+        [one, two] <- values.body().data;
+        Some(Some(json_null)) <- one.related;
+        true <- json_null.is_null();
+        Some(None) <- two.related;
+        Ok(all) <- profiles.query().filter(Profile.by_slug("first")).cross_join(page, notes.grouped().count());
+        [json_key, sql_key] <- all.body().data;
+        Some(json_group) <- json_key.related;
+        Some(sql_group) <- sql_key.related;
+        Some(document) <- json_group.key;
+        None <- sql_group.key
+    } else { _ -> false };
+    document.is_null() and json_group.count == 1 and sql_group.count == 1.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-joins")
+    } else { _ -> false };
+    let passed = projected(pool, root + "/projected") and composed(pool)
+        and derived(pool, root + "/derived") and derived_values(pool) and key_types(pool);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Scoped projected joins, nullable snapshots, grouped summaries, aggregate filters, key types and pagination passed").

@@ -1,0 +1,5 @@
+module turlo.tests.MissingResponseFilter.
+import std.http.Router.
+import turlo.routing.RouterFilters.RouterFilters.
+type Unchecked.
+pub router(): Router -> Router().response_filter(Unchecked).

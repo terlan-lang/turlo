@@ -1,0 +1,10 @@
+/** Generated registry of Turlo views. */
+module live.turlo_views.Endpoints.
+
+import std.http.Router.
+import turlo.live.Live.
+import turlo.live.EndpointFunctions.
+import live.turlo_views.ProductCard.
+
+/** Mount all generated actions once on this router. */
+pub mount(router: Router): Router -> Live.mount(EndpointFunctions.mount(router, (ProductCard.turlo_actions())), (ProductCard.turlo_feeds())).

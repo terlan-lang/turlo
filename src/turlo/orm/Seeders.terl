@@ -1,0 +1,35 @@
+/** Compose application seed steps within a single PostgreSQL transaction. */
+module turlo.orm.Seeders.
+
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Pool.
+import turlo.database.PostgresSessions.Session.
+
+/** An ordered sequence of seed functions. Each receives a session borrowing
+ * the same transaction and must propagate any error that should abort it. */
+pub struct Seeds { #steps: List[(Session) -> Result[Unit, Error]] }.
+
+/** Start with zero or more named functions in dependency order. */
+pub constructor Seeds {
+    /** Parent seeders usually precede dependent seeders. */
+    (...steps: (Session) -> Result[Unit, Error]): Seeds -> Seeds { #steps: steps }
+}.
+
+/** Append another plan without modifying either original sequence. */
+pub (plan: Seeds) include(other: Seeds): Seeds ->
+    Seeds { #steps: plan.#steps.concat(other.#steps) }.
+
+/** Stop on the first failed step and preserve its error for rollback. */
+apply_steps(storage: Session, steps: List[(Session) -> Result[Unit, Error]]): Result[Unit, Error] ->
+    when { [step | rest] <- steps } else { _ -> Ok(Unit) };
+    when { Ok(_) <- step(storage) } else { Err(error) -> Err(error) };
+    apply_steps(storage, rest).
+
+/** Run the complete plan in one transaction. An empty plan skips storage.
+ * When supplied a borrowed session, propagate the result to its transaction
+ * owner. A step must use the supplied session for all participating writes. */
+pub (plan: Seeds) seed(storage: Session, connect: (String) -> Result[Pool, Error]): Result[Unit, Error] ->
+    when { false <- plan.#steps.is_empty() } else { _ -> Ok(Unit) };
+    storage.run[Unit](connect, (connection) -> apply_steps(storage.borrow(connection), plan.#steps)).

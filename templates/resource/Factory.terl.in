@@ -1,0 +1,9 @@
+/** Deterministic drafts for __MODEL__ tests and seeds. */
+module __APP__.__MODEL__Factory.
+
+import __APP__.__MODEL__.New__MODEL__.
+import turlo.orm.Factories.{Factory, Fake}.
+
+/** Build unique codes and required field values without connecting to storage. */
+pub factory(): Factory[New__MODEL__] ->
+    Factory((fake: Fake) -> New__MODEL__(fake.numbered("__TABLE__-"), __VALUES__)).

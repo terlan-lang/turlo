@@ -1,0 +1,98 @@
+#!/usr/bin/env -S terlc run
+/** Verify two independent database sessions and the transaction boundary for hooks. */
+import orders.Database.
+import std.collections.Map.
+import turlo.foundation.Extensions.{Package, Packages, Extension}.
+import turlo.foundation.Background.{Background, InvalidRegistration}.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Pool, Connection, execute, query_one}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.scheduling.PostgresSchedules.{Completed, Runner, Overlapping, ScheduleHandler}.
+import turlo.scheduling.Scheduling.{AlreadyDispatched, Occurrence, Schedule}.
+
+type Rejected.
+type Contender.
+struct Report { other: Pool, reject: Bool }.
+
+impl ScheduleHandler for Contender {
+    (target: Contender) perform(connection: Connection, item: Occurrence): Result[String, Error] ->
+        Ok("unexpected").
+    (target: Contender) succeeded(item: Occurrence, output: String): Unit -> Unit.
+    (target: Contender) failed(item: Occurrence, reason: Error): Unit -> Unit.
+}.
+
+impl ScheduleHandler for Report {
+    (target: Report) perform(connection: Connection, item: Occurrence): Result[String, Error] ->
+        let other = Runner(pool = target.other, scope = "orders");
+        let later = Occurrence(name = item.name, minute = item.minute + 60);
+        when {
+            Ok(_) <- execute(connection, "INSERT INTO effects VALUES ($1)", [Json.int(item.minute)]);
+            Ok(Overlapping) <- other.dispatch(item, Contender);
+            Ok(Overlapping) <- other.dispatch(later, Contender)
+        } else { _ -> Err(Error(Rejected, "lock or write failed")) };
+        if {
+            target.reject -> Err(Error(Rejected, "rejected"));
+            _ -> Ok("published")
+        }.
+    (target: Report) succeeded(item: Occurrence, output: String): Unit ->
+        let _saved = execute(target.other, "INSERT INTO hooks SELECT $1 FROM effects WHERE minute=$2",
+            [Json.encode(output), Json.int(item.minute)]);
+        Unit.
+    (target: Report) failed(item: Occurrence, reason: Error): Unit ->
+        let _saved = execute(target.other, "INSERT INTO hooks VALUES ($1)", [Json.encode(reason.message)]);
+        Unit.
+}.
+
+impl Extension for Report {
+    (target: Report) contribute(): Package ->
+        Package("reports").schedule(Schedule().hourly_at("report", 5), target).
+}.
+
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(first) <- Database.connect_default(url);
+        Ok(second) <- Database.connect_default(url);
+        Ok(_) <- execute(first, "CREATE TABLE effects(minute bigint PRIMARY KEY)", []);
+        Ok(_) <- execute(first, "CREATE TABLE hooks(message text)", [])
+    } else { _ -> false };
+    let a = Runner(pool = first, scope = "orders");
+    let b = Runner(pool = second, scope = "orders");
+    let handler = Report(other = second, reject = false);
+    let env = Map[String, String]();
+    let packages = Packages().add(handler);
+    let local = Background().schedule(Schedule().every_minutes("local", 5), Contender);
+    when {
+        Err(Error {code: InvalidRegistration}) <- packages.resolve(env, Background().schedule(Schedule().daily_at("report", 0, 0), Contender));
+        Err(Error {code: InvalidRegistration}) <- packages.resolve(env, Background().schedule(Schedule().hourly_at("bad", 60), Contender));
+        Ok(installed) <- packages.resolve(env, local);
+        Ok(isolated) <- Packages().resolve(env);
+        [] <- isolated.background.run_at(a, 65);
+        [] <- installed.background.run_at(a, 6);
+        [first_run, local_run] <- installed.background.run_at(a, 65);
+        "report" <- first_run.occurrence.name;
+        "local" <- local_run.occurrence.name;
+        Ok(Completed("unexpected")) <- local_run.result;
+        Ok(Completed("published")) <- first_run.result;
+        Ok(AlreadyDispatched) <- b.dispatch(first_run.occurrence, Report(other = first, reject = false));
+        Ok(rejecting) <- Packages().add(Report(other = second, reject = true)).resolve(env, local);
+        [failed_run, continued] <- rejecting.background.run_at(a, 125);
+        Ok(Completed("unexpected")) <- continued.result;
+        Err(reason) <- failed_run.result;
+        "rejected" <- reason.message;
+        Ok(Completed("published")) <- b.dispatch(failed_run.occurrence, Report(other = first, reject = false));
+        Ok(Some(row)) <- query_one(first, "SELECT count(*) AS n FROM hooks", []);
+        Ok(3) <- row.int("n");
+        Ok(Some(_)) <- query_one(first, "SELECT 1 AS n FROM hooks WHERE message='rejected'", []);
+        Ok(Some(saved)) <- query_one(first, "SELECT count(*) AS n FROM effects WHERE minute IN (65,125)", []);
+        Ok(2) <- saved.int("n")
+    } else { _ -> false };
+    true.
+
+assert(run());
+println("Schedule locks, skipped minutes, replay, rollback, output and failure hooks passed").

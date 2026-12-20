@@ -1,0 +1,8 @@
+#!/usr/bin/env -S terlc run
+/** Run the shared discovery commands with the tasks API contracts. */
+import tasks.Http.
+import tasks.Operations.
+import turlo.console.Discovery.
+
+Discovery.run(Operations.register(Http.bootstrap()), Http.routes, Http.document,
+    ["TERLAN_DATABASE_URL", "TURLO_WORK_TIMEOUT_MS"]).

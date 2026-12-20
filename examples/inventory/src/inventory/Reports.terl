@@ -1,0 +1,34 @@
+/** Read committed inventory reports on the configured PostgreSQL connection. */
+module inventory.Reports.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import inventory.Product.
+import inventory.Product.ProductMapper.
+import turlo.orm.Aggregates.Summary.
+import turlo.orm.Numerics.Numeric.
+
+/** Keep PostgreSQL's exact aggregate as text even if the total exceeds a signed integer. */
+pub struct StockTotal { warehouse: String, lines: Int, units: String }.
+
+/** Rank warehouses by exact quantity on the caller's scoped mapper and connection. */
+pub scoped_stock(products: ProductMapper, minimum: Int, exceptional: String, threshold: Int): Result[List[Summary[String, Option[Numeric]]], Error] ->
+    let quantity = Product.field_quantity();
+    let total = quantity.total();
+    products.query()
+        .filter(quantity.at_least(minimum).or_where(Product.by_code(exceptional)))
+        .group_by(Product.column_warehouse())
+        .having(quantity.sum().at_least(threshold))
+        .order_by(total, descending = true)
+        .select(total).
+
+/** Include an exceptional product inside the trusted project. Rank by the numeric sum. */
+pub stock(project: String, minimum: Int, exceptional: String, threshold: Int): Result[List[StockTotal], Error] ->
+    sql[StockTotal] {
+        SELECT warehouse, count(*) AS lines, sum(quantity)::text AS units
+        FROM products
+        WHERE project = ${project} AND (quantity >= ${minimum} OR code = ${exceptional})
+        GROUP BY warehouse
+        HAVING sum(quantity) >= ${threshold}
+        ORDER BY sum(quantity) DESC, warehouse
+    }.

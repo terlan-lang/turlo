@@ -1,0 +1,571 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.core.String.
+import std.io.File.
+import std.io.Console.{eprintln, println}.
+import std.system.{Arguments, Environment, Process}.
+
+struct Scenario { source: String, expected: String }.
+struct Suite { name: String, cases: List[Scenario] }.
+
+constructor Scenario {
+    (source: String, expected: String = ""): Scenario -> Scenario { source: source, expected: expected }
+}.
+
+constructor Suite {
+    (name: String, cases: List[Scenario]): Suite -> Suite { name: name, cases: cases }
+}.
+
+/** Match the exact opening position of a SQL template in this generated report. */
+template_location(lines: List[String], number: Int, diagnostic: String): Bool ->
+    when { [line | rest] <- lines } else { _ -> false };
+    case line.split("sql[") {
+        [prefix, _ | _] ->
+            let column = prefix.length() + 1;
+            diagnostic.contains("/inventory/Reports.terl:" + number.to_string() + ":" + column.to_string() + "\n")
+                or template_location(rest, number + 1, diagnostic);
+        _ -> template_location(rest, number + 1, diagnostic)
+    }.
+
+/** The expected explanation and the source span must belong to one compiler error. */
+matches(errors: List[String], source: String, expected: String): Bool ->
+    when { [diagnostic | rest] <- errors } else { _ -> false };
+    (diagnostic.contains(expected) and template_location(source.split("\n"), 1, diagnostic))
+        or matches(rest, source, expected).
+
+check(app: String, source: String, expected: String): Bool ->
+    when {
+        Some(compiler) <- Environment.get("TERLAN_COMPILER");
+        Ok(_) <- File.write_text(app + "/src/inventory/Reports.terl", source);
+        Ok(output) <- Process.command(compiler).with_arguments(["check", "."])
+            .with_working_directory(app).with_timeout_ms(180_000).run()
+    } else { _ -> false };
+    let message = output.stderr + output.stdout;
+    if {
+        expected == "" and output.status == 0 -> true;
+        output.status == 0 -> let _reported = eprintln("Compiler accepted an invalid report. Expected " + expected); false;
+        expected != "" and output.status == 1 and matches(message.split("error["), source, expected) -> true;
+        _ -> let _reported = eprintln("Expected [" + expected + "] from Reports.terl, got " + message); false
+    }.
+
+reports(): List[Scenario] ->
+    when {
+        Ok(source) <- File.read_text("Reports.terl.txt")
+    } else { _ -> [] };
+    let unknown = "unknown column `missing` on relation `public.products`";
+    let distinct = source.replace("count(*)", "count(DISTINCT product_description)");
+    let minimum = source.replace("count(*)", "min(quantity)");
+    let last = source.replace("count(*)", "max(product_description)");
+    [
+        Scenario(source),
+        Scenario(source.replace("AS lines", "AS wrong_alias"), "column `wrong_alias`"),
+        Scenario(source.replace("lines: Int", "lines: String"), "column `lines` decodes as Int"),
+        Scenario(source.replace("SELECT warehouse", "SELECT missing"), unknown),
+        Scenario(source.replace("sum(quantity)::text", "sum(missing)::text"), unknown),
+        Scenario(source.replace("OR code", "OR missing"), unknown),
+        Scenario(source.replace("GROUP BY warehouse", "GROUP BY missing"), unknown),
+        Scenario(source.replace("HAVING sum(quantity)", "HAVING sum(missing)"), unknown),
+        Scenario(source.replace("ORDER BY sum(quantity)", "ORDER BY sum(missing)"), unknown),
+        Scenario(distinct),
+        Scenario(distinct.replace("lines: Int", "lines: String"), "column `lines` decodes as Int"),
+        Scenario(minimum),
+        Scenario(minimum.replace("lines: Int", "lines: String"), "column `lines` decodes as Int"),
+        Scenario(last.replace("lines: Int", "lines: Option[String]")),
+        Scenario(last.replace("lines: Int", "lines: String"), "column `lines` decodes as Option[Binary]")
+    ].
+
+/** Check branch nullability in reads, grouped expressions and write results. */
+branches(): List[Scenario] ->
+    let header = "module inventory.Reports.\nimport std.collections.List.\nimport std.core.{Error, Option, Result}.\npub struct Stock { label: String, units: Option[Int] }.\npub report(): Result[List[Stock], Error] -> sql[Stock] {";
+    let fields = "COALESCE(p.product_description, p.code) AS label, CASE WHEN p.quantity > 0 THEN p.quantity END AS units";
+    let rows = header + "SELECT " + fields + " FROM products p}.\n";
+    let updated = header + "UPDATE products AS p SET quantity = 1 RETURNING " + fields + "}.\n";
+    let groups = header + "SELECT max(coalesce(product_description, 'unknown')) AS label, min(CASE WHEN quantity > 0 THEN quantity END) AS units FROM products GROUP BY warehouse}.\n";
+    let missing = "unknown column `missing` on relation `public.products`";
+    [
+        Scenario(rows),
+        Scenario(updated),
+        Scenario(groups),
+        Scenario(rows.replace("label: String", "label: Int"), "column `label` decodes as Binary"),
+        Scenario(rows.replace("units: Option[Int]", "units: Int"), "column `units` decodes as Option[Int]"),
+        Scenario(rows.replace("p.code", "p.missing"), missing),
+        Scenario(updated.replace("units: Option[Int]", "units: String"), "column `units` decodes as Option[Int]"),
+        Scenario(updated.replace("p.quantity > 0", "p.missing > 0"), missing),
+        Scenario(groups.replace("label: String", "label: Int"), "column `label` decodes as Binary"),
+        Scenario(groups.replace("units: Option[Int]", "units: Int"), "column `units` decodes as Option[Int]")
+    ].
+
+/** Check the same bound fallback report that runs against the inventory database. */
+bound_branches(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("Availability.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.Availability", "module inventory.Reports");
+    let update = source.replace("SELECT COALESCE", "UPDATE products SET quantity = 1 WHERE project = 'gamma' RETURNING COALESCE")
+        .replace("FROM products", "").replace("WHERE project = " + "$" + "{project}", "").replace("ORDER BY code", "");
+    [
+        Scenario(source),
+        Scenario(update),
+        Scenario(source.replace("fallback: String", "fallback: Int"), "$1 has type Int for conditional result (text), expected Binary"),
+        Scenario(source.replace("visible: Bool", "visible: Int"), "$2 has type Int for CASE condition, expected Bool"),
+        Scenario(source.replace("hidden: Int", "hidden: String"), "$3 has type Binary for conditional result (int8), expected Int"),
+        Scenario(source.replace("label: String", "label: Int"), "column `label` decodes as Binary"),
+        Scenario(source.replace("units: Int", "units: String"), "column `units` decodes as Int"),
+        Scenario(update.replace("hidden: Int", "hidden: Bool"), "$3 has type Bool for conditional result (int8), expected Int")
+    ].
+
+/** Check the inventory calculation, its filter and a write returning the same shape. */
+arithmetic(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("StockMargin.terl.txt");
+        Ok(batch_report) <- File.read_text("StockBatches.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.StockMargin", "module inventory.Reports");
+    let header = "module inventory.Reports.\nimport std.collections.List.\nimport std.core.{Error, Result}.\npub struct Saved { code: String, prior: Int }.\npub adjust(project: String, delta: Int): Result[List[Saved], Error] -> sql[Saved] {";
+    let delta = "$" + "{delta}";
+    let batches = batch_report.replace("module inventory.StockBatches", "module inventory.Reports");
+    let update = header + "UPDATE products SET quantity = quantity + " + delta
+        + " WHERE project = " + "$" + "{project} RETURNING code, quantity - " + delta + " AS prior}.\n";
+    [
+        Scenario(source),
+        Scenario(update),
+        Scenario(batches),
+        Scenario(batches.replace("units: Int", "units: String"), "column `units` decodes as Int"),
+        Scenario(batches.replace("shipment: Int", "shipment: String"), "$2 has type Binary for integer function argument (int8), expected Int"),
+        Scenario(source.replace("reserved: Int", "reserved: String"), "$1 has type Binary for integer arithmetic (int8), expected Int"),
+        Scenario(source.replace("per_case: Int", "per_case: Bool"), "$2 has type Bool for integer arithmetic (int8), expected Int"),
+        Scenario(source.replace("minimum: Int", "minimum: String"), "$5 has type Binary for integer comparison (int8), expected Int"),
+        Scenario(source.replace("units: Int", "units: String"), "column `units` decodes as Int"),
+        Scenario(update.replace("delta: Int", "delta: Bool"), "$1 has type Bool for integer arithmetic (int8), expected Int"),
+        Scenario(update.replace("prior: Int", "prior: String"), "column `prior` decodes as Int")
+    ].
+
+/** Check text inputs and inferred text, length and optional write results. */
+labels(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("StockLabels.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.StockLabels", "module inventory.Reports");
+    let header = "module inventory.Reports.\nimport std.collections.List.\nimport std.core.{Error, Option, Result}.\npub struct Saved { label: Option[String], letters: Option[Int] }.\npub save(code: String): Result[List[Saved], Error] -> sql[Saved] {";
+    let update = header + "UPDATE products SET code = UPPER(" + "$" + "{code}) WHERE project = 'gamma' RETURNING LOWER(product_description) AS label, LENGTH(product_description) AS letters}.\n";
+    [
+        Scenario(source),
+        Scenario(update),
+        Scenario(source.replace("label: String", "label: Int"), "column `label` decodes as Binary"),
+        Scenario(source.replace("letters: Int", "letters: String"), "column `letters` decodes as Int"),
+        Scenario(source.replace("minimum: Int", "minimum: String"), "$5 has type Binary for integer comparison (int4), expected Int"),
+        Scenario(source.replace("fallback: String", "fallback: Int"), "conditional result (text), expected Binary"),
+        Scenario(update.replace("code: String", "code: Int"), "text function argument, expected Binary"),
+        Scenario(update.replace("label: Option[String]", "label: String"), "column `label` decodes as Option[Binary]"),
+        Scenario(update.replace("letters: Option[Int]", "letters: Int"), "column `letters` decodes as Option[Int]")
+    ].
+
+/** Check required and nullable predicates, their inputs and null-safe writes. */
+flags(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("StockFlags.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.StockFlags", "module inventory.Reports");
+    let optional = source.replace(" IS TRUE AS matches", " AS matches").replace("matches: Bool", "matches: Option[Bool]");
+    let update = "module inventory.Reports.\nimport std.collections.List.\nimport std.core.{Error, Option, Result}.\npub struct Mark { absent: Bool, same: Option[Bool] }.\npub mark(enabled: Bool): Result[List[Mark], Error] -> sql[Mark] {UPDATE products SET quantity = 1 WHERE "
+        + "$" + "{enabled} RETURNING product_description IS NOT DISTINCT FROM NULL AS absent, product_description = code AS same}.\n";
+    [
+        Scenario(source),
+        Scenario(optional),
+        Scenario(update),
+        Scenario(source.replace("pattern: String", "pattern: Int"), "$3 has type Int for text pattern, expected Binary"),
+        Scenario(source.replace("enabled: Bool", "enabled: String"), "$2 has type Binary for Boolean condition, expected Bool"),
+        Scenario(source.replace("stocked: Bool", "stocked: Int"), "column `stocked` decodes as Bool"),
+        Scenario(source.replace("matches: Bool", "matches: Option[Bool]"), "column `matches` decodes as Bool"),
+        Scenario(optional.replace("matches: Option[Bool]", "matches: Bool"), "column `matches` decodes as Option[Bool]"),
+        Scenario(update.replace("enabled: Bool", "enabled: Int"), "$1 has type Int for Boolean condition, expected Bool"),
+        Scenario(update.replace("absent: Bool", "absent: Option[Bool]"), "column `absent` decodes as Bool"),
+        Scenario(update.replace("same: Option[Bool]", "same: Bool"), "column `same` decodes as Option[Bool]")
+    ].
+
+writes(): List[Scenario] ->
+    let header = "module inventory.Reports.\nimport std.collections.List.\nimport std.core.{Error, Option, Result}.\npub struct Saved { code: String, description: Option[String], units: Int }.\npub save(): Result[List[Saved], Error] -> sql[Saved] {";
+    let insert = header + "INSERT INTO products (project, code, warehouse) VALUES ('gamma', 'mug', 'main') RETURNING code, product_description AS description, quantity AS units}.\n";
+    let returning = " WHERE p.project = 'gamma' RETURNING p.code, p.product_description AS description, p.quantity AS units}.\n";
+    let update = header + "UPDATE products AS p SET quantity = p.quantity + 1" + returning;
+    let remove = header + "DELETE FROM products AS p" + returning;
+    let unknown = "unknown column `missing` on relation `public.products`";
+    [
+        Scenario(insert),
+        Scenario(update),
+        Scenario(remove),
+        Scenario(insert.replace("warehouse", "missing"), unknown),
+        Scenario(insert.replace("units: Int", "units: String"), "column `units` decodes as Int"),
+        Scenario(update.replace("SET quantity", "SET missing"), unknown),
+        Scenario(update.replace("p.quantity +", "p.missing +"), unknown),
+        Scenario(update.replace("description: Option[String]", "description: String"), "column `description` decodes as Option[Binary]"),
+        Scenario(remove.replace("p.project", "p.missing"), unknown),
+        Scenario(remove.replace("p.quantity", "p.missing"), unknown),
+        Scenario(remove.replace("AS units", "AS wrong_alias"), "column `wrong_alias`")
+    ].
+
+conflicts(): List[Scenario] ->
+    when {
+        Ok(source) <- File.read_text("Conflict.terl.txt")
+    } else { _ -> [] };
+    let unknown = "unknown column `missing` on relation `public.products`";
+    [
+        Scenario(source),
+        Scenario(source.replace("ON CONSTRAINT products_pkey", "(project, code)")),
+        Scenario(source.replace("ON CONSTRAINT products_pkey ", "")),
+        Scenario(source.replace("ON CONSTRAINT products_pkey", "(project, missing)"), unknown),
+        Scenario(source.replace("products_pkey", "missing_key"), "references unknown constraint `missing_key`"),
+        Scenario(source.replace("products_pkey", "products_quantity_check"), "cannot use constraint `products_quantity_check`"),
+        Scenario(source.replace("(code, project)", "(project)"), "no matching unique index for (project)"),
+        Scenario(source.replace("(code, project) DO UPDATE", "DO UPDATE"), "requires a conflict target for DO UPDATE"),
+        Scenario(source.replace("quantity = stored", "missing = stored"), unknown),
+        Scenario(source.replace("EXCLUDED.quantity", "EXCLUDED.missing"), unknown),
+        Scenario(source.replace("WHERE stored.revision", "WHERE stored.missing"), unknown),
+        Scenario(source.replace("stored.quantity +", "products.quantity +"), "unknown relation qualifier `products`"),
+        Scenario(source.replace("RETURNING stored.quantity", "RETURNING excluded.quantity"), "unknown relation qualifier `excluded`"),
+        Scenario(source.replace("units: Int, revision", "units: String, revision"), "column `units` decodes as Int")
+    ].
+
+bindings(): List[Scenario] ->
+    when {
+        Ok(merge) <- File.read_text("Conflict.terl.txt")
+    } else { _ -> [] };
+    let header = "module inventory.Reports.\nimport std.collections.List.\nimport std.core.{Error, Result}.\npub struct Stock { quantity: Int }.\npub write(project: String, units: Int): Result[List[Stock], Error] -> sql[Stock] {";
+    let project = "$" + "{project}";
+    let units = "$" + "{units}";
+    let update = header + "UPDATE products SET quantity = (" + units + ") WHERE project = " + project + " RETURNING quantity}.\n";
+    let batch = header + "INSERT INTO products(warehouse, quantity, project, code) VALUES ('main', " + units + ", " + project + ", 'first'), ('main', " + units + ", " + project + ", 'second') RETURNING quantity}.\n";
+    let conflict = merge.replace("stored.quantity + EXCLUDED.quantity", project);
+    [
+        Scenario(update),
+        Scenario(batch),
+        Scenario(update.replace("units: Int", "units: String").replace(units, units + "::bigint")),
+        Scenario(update.replace("units: Int", "units: Bool"), "has type Bool for column `quantity`"),
+        Scenario(merge.replace("units: Int, expected", "units: String, expected"), "has type Binary for column `quantity`"),
+        Scenario(conflict, "has type Binary for column `quantity`"),
+        Scenario(batch.replace(project + ", 'second'", units + ", 'second'"), "has type Int for column `project`"),
+        Scenario(batch.replace(", 'second'", ""), "row 2 has width 3 for 4 target columns")
+    ].
+
+predicates(): List[Scenario] ->
+    when {
+        Ok(source) <- File.read_text("Conflict.terl.txt")
+    } else { _ -> [] };
+    let project = "$" + "{project}";
+    let low = "$" + "{low}";
+    let high = "$" + "{high}";
+    let project_error = "has type Int for column `project`";
+    let revision_error = "has type Binary for column `revision`";
+    [
+        Scenario(source.replace("high: Int", "high: String").replace(high, high + "::bigint")),
+        Scenario(source.replace("BETWEEN", "NOT BETWEEN").replace("p.code IN", "p.code NOT IN")),
+        Scenario(source.replace("DISTINCT FROM " + project, "DISTINCT FROM " + low), project_error),
+        Scenario(source.replace("second_code: String", "second_code: Bool"), "has type Bool for column `code`"),
+        Scenario(source.replace("high: Int", "high: String"), "has type Binary for column `quantity`"),
+        Scenario(source.replace("version: Int", "version: String"), revision_error),
+        Scenario(source.replace("expected: Int", "expected: String"), revision_error),
+        Scenario(source.replace("adjust_stock(project: String", "adjust_stock(project: Int"), project_error),
+        Scenario(source.replace("clear_stock(project: String", "clear_stock(project: Int"), project_error)
+    ].
+
+cte_writes(): List[Scenario] ->
+    when {
+        Ok(source) <- File.read_text("CteWrites.terl.txt")
+    } else { _ -> [] };
+    let unknown = "unknown column `missing` on relation `public.products`";
+    [
+        Scenario(source),
+        Scenario(source.replace("warehouse, quantity", "warehouse, missing"), unknown),
+        Scenario(source.replace("SET quantity", "SET missing"), unknown),
+        Scenario(source.replace("DELETE FROM products AS p\n        WHERE p.project", "DELETE FROM products AS p WHERE p.missing"), unknown),
+        Scenario(source.replace("units: Int", "units: String"), "column `units` decodes as Int")
+    ].
+
+/** Check mixed argument types and the effect of a nullable second warehouse. */
+prefixes(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("StockPrefixes.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.StockPrefixes", "module inventory.Reports");
+    [
+        Scenario(source),
+        Scenario(source.replace("width: Int", "width: String"), "integer function argument (int4), expected Int"),
+        Scenario(source.replace("needle: String", "needle: Int"), "text function argument, expected Binary"),
+        Scenario(source.replace("prefix: String", "prefix: Int"), "column `prefix` decodes as Binary"),
+        Scenario(source.replace("pos: Int", "pos: String"), "column `pos` decodes as Int"),
+        Scenario(source.replace("initial: Int", "initial: String"), "column `initial` decodes as Int"),
+        Scenario(source.replace("matched: Option[Bool]", "matched: Bool"), "column `matched` decodes as Option[Bool]")
+    ].
+
+/** Check positions and lengths separately, plus NULL propagation from the replacement. */
+slices(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("StockSlices.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.StockSlices", "module inventory.Reports");
+    [
+        Scenario(source),
+        Scenario(source.replace("offset_by: Int", "offset_by: String"), "integer function argument (int4), expected Int"),
+        Scenario(source.replace("width: Int", "width: String"), "integer function argument (int4), expected Int"),
+        Scenario(source.replace("needle: String", "needle: Int"), "text function argument, expected Binary"),
+        Scenario(source.replace("token: String", "token: Int"), "text function argument, expected Binary"),
+        Scenario(source.replace("portion: String", "portion: Int"), "column `portion` decodes as Binary"),
+        Scenario(source.replace("changed: String", "changed: Int"), "column `changed` decodes as Binary"),
+        Scenario(source.replace("fallback: Option[String]", "fallback: String"), "column `fallback` decodes as Option[Binary]")
+    ].
+
+/** Check mixed variadic inputs, the separator's type and each result decoder. */
+packing(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("StockPacking.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.StockPacking", "module inventory.Reports");
+    [
+        Scenario(source),
+        Scenario(source.replace("separator: String", "separator: Int"), "text function argument, expected Binary"),
+        Scenario(source.replace("label: String", "label: Int"), "column `label` decodes as Binary"),
+        Scenario(source.replace("route: String", "route: Bool"), "column `route` decodes as Binary"),
+        Scenario(source.replace("alternate: Option[String]", "alternate: String"), "column `alternate` decodes as Option[Binary]"),
+        Scenario(source.replace("populated: Int", "populated: String"), "column `populated` decodes as Int"),
+        Scenario(source.replace("absent: Int", "absent: Bool"), "column `absent` decodes as Int"),
+        Scenario(source.replace("NULL, false) AS absent", "NULL, missing) AS absent"), "unknown column `missing`")
+    ].
+
+/** A required JSON document can still have an absent member. */
+documents(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("ProfileDocuments.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.ProfileDocuments", "module inventory.Reports");
+    [
+        Scenario(source),
+        Scenario(source.replace("key: String", "key: Int"), "JSON key"),
+        Scenario(source.replace("::integer", ""), "JSON key"),
+        Scenario(source.replace("present: Bool", "present: String"), "column `present` decodes as Bool"),
+        Scenario(source.replace("size: Option[Int]", "size: Int"), "column `size` decodes as Option[Int]"),
+        Scenario(source.replace("entry: Option[Json]", "entry: Json"), "column `entry` decodes as Option["),
+        Scenario(source.replace("label: Option[String]", "label: String"), "column `label` decodes as Option[Binary]"),
+        Scenario(source.replace("note: Option[String]", "note: String"), "column `note` decodes as Option[Binary]"),
+        Scenario(source.replace("notes ->>", "missing ->>"), "unknown column `missing`")
+    ].
+
+/** Keep each warehouse alias distinct and preserve nullability from the outer join. */
+locations(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("StockLocations.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.StockLocations", "module inventory.Reports");
+    [
+        Scenario(source),
+        Scenario(source.replace("backup: Option[String]", "backup: String"), "column `backup` decodes as Option[Binary]"),
+        Scenario(source.replace("version: Option[Int]", "version: Int"), "column `version` decodes as Option[Int]"),
+        Scenario(source.replace("effective: String", "effective: Int"), "column `effective` decodes as Binary"),
+        Scenario(source.replace("minimum: Int", "minimum: String"), "column `revision` (bigint), expected Int"),
+        Scenario(source.replace("project: String", "project: Int"), "column `project` (text), expected Binary"),
+        Scenario(source.replace("SELECT p.code", "SELECT code"), "column reference `code` is ambiguous"),
+        Scenario(source.replace("b.code = p.backup", "b.missing = p.backup"), "unknown column `missing` on relation `public.warehouses`"),
+        Scenario(source.replace("w.code = p.warehouse", "b.code = p.warehouse"), "unknown relation qualifier `b`"),
+        Scenario(source.replace("ORDER BY p.code", "ORDER BY p.missing"), "unknown column `missing` on relation `public.products`"),
+        Scenario(source.replace("LEFT JOIN warehouses b", "LEFT JOIN warehouses w"), "qualifier `w` occurs more than once"),
+        Scenario(source.replace("LEFT JOIN warehouses b", "LEFT JOIN missing b"), "unknown relation `public.missing`")
+    ].
+
+/** Distinguish the required merged key from optional values on both sides. */
+catalog(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("CatalogCoverage.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.CatalogCoverage", "module inventory.Reports");
+    let explicit = source.replace("NATURAL JOIN catalog_aliases", "JOIN catalog_aliases USING (project, code, revision)");
+    [
+        Scenario(source),
+        Scenario(explicit),
+        Scenario(source.replace("Coverage { code: String", "Coverage { code: Int"), "column `code` decodes as Binary"),
+        Scenario(source.replace("units: Option[Int]", "units: Int"), "column `units` decodes as Option[Int]"),
+        Scenario(source.replace("label: Option[String]", "label: String"), "column `label` decodes as Option[Binary]"),
+        Scenario(source.replace("CurrentLabel { code: String", "CurrentLabel { code: Int"), "column `code` decodes as Binary"),
+        Scenario(source.replace("SELECT code, p.quantity", "SELECT p.code, p.quantity"), "column `code` decodes as Option[Binary]"),
+        Scenario(source.replace("USING (project, code)", "USING (project)"), "column reference `code` is ambiguous"),
+        Scenario(source.replace("USING (project, code)", "USING (project, code, label)"), "column `label` is missing from the left input"),
+        Scenario(source.replace("USING (project, code)", "USING (project, code, quantity)"), "column `quantity` is missing from the right input"),
+        Scenario(source.replace("USING (project, code)", "USING (project, code, code)"), "column `code` occurs more than once"),
+        Scenario(source.replace("project: String", "project: Int"), "column `project` (text), expected Binary")
+    ].
+
+rollups(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("StockRollup.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.StockRollup", "module inventory.Reports");
+    [
+        Scenario(source),
+        Scenario(source.replace("lines: Option[Int]", "lines: Int"), "column `lines` decodes as Option[Int]"),
+        Scenario(source.replace("ranked.lines", "ranked.missing"), "unknown column `missing`"),
+        Scenario(source.replace("SELECT warehouse FROM products", "SELECT missing FROM products"), "unknown column `missing` on relation `public.products`"),
+        Scenario(source.replace("SELECT depot, lines", "SELECT depot, missing"), "unknown column `missing`"),
+        Scenario(source.replace("minimum: Int", "minimum: String"), "expected Int"),
+        Scenario(source.replace("threshold: Int", "threshold: Bool"), "expected Int"),
+        Scenario(source.replace("totals(depot, lines)", "totals(depot, lines, extra)"), "2 columns but 3 aliases")
+    ].
+
+gaps(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("CatalogGaps.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.CatalogGaps", "module inventory.Reports");
+    [
+        Scenario(source),
+        Scenario(source.replace("UNION", "UNION ALL").replace("ORDER BY code", "ORDER BY 1")),
+        Scenario(source.replace("code: String", "code: Int"), "column `code` decodes as Binary"),
+        Scenario(source.replace("code AS external_code", "code, code AS external_code"), "UNION requires equal column counts (left 1, right 2)"),
+        Scenario(source.replace("code AS external_code", "length(code) AS external_code"), "UNION column 1 has incompatible types"),
+        Scenario(source.replace("INTERSECT SELECT code", "INTERSECT SELECT missing"), "unknown column `missing`"),
+        Scenario(source.replace("ORDER BY code", "ORDER BY external_code"), "unknown output `external_code`"),
+        Scenario(source.replace("ORDER BY code", "ORDER BY 2"), "position 2 is outside the result")
+    ].
+
+leaders(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("StockLeaders.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.StockLeaders", "module inventory.Reports");
+    let inner = source.replace("LEFT JOIN", "JOIN").replace("Option[String]", "String").replace("Option[Int]", "Int");
+    [
+        Scenario(source),
+        Scenario(inner),
+        Scenario(source.replace("product: Option[String]", "product: String"), "column `product` decodes as Option[Binary]"),
+        Scenario(source.replace("units: Option[Int]", "units: Int"), "column `units` decodes as Option[Int]"),
+        Scenario(source.replace("JOIN LATERAL", "JOIN"), "unknown relation qualifier `w`"),
+        Scenario(source.replace("LEFT JOIN", "RIGHT JOIN"), "unknown relation qualifier `w`"),
+        Scenario(source.replace("p.warehouse = w.code", "p.warehouse = w.missing"), "unknown column `missing`"),
+        Scenario(source.replace("p.quantity DESC", "p.missing DESC"), "unknown column `missing`"),
+        Scenario(source.replace("best.quantity AS units", "p.quantity AS units"), "unknown relation qualifier `p`"),
+        Scenario(source.replace("minimum: Int", "minimum: String"), "expected Int")
+    ].
+
+network(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("BackupNetwork.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.BackupNetwork", "module inventory.Reports");
+    let second = "backup.project, backup.code";
+    let one_hop = source.replace("UNION", "UNION ALL").replace("p.backup", "p.backup WHERE n.depot = 'main' AND backup.code <> 'main'");
+    [
+        Scenario(source),
+        Scenario(one_hop),
+        Scenario(source.replace("code: String", "code: Int"), "column `code` decodes as Binary"),
+        Scenario(source.replace("home.code FROM", "home.missing FROM"), "unknown column `missing`"),
+        Scenario(source.replace("n.tenant", "n.missing"), "unknown column `missing`"),
+        Scenario(source.replace(second, "backup.project"), "UNION requires equal column counts"),
+        Scenario(source.replace(second, "backup.project, backup.revision"), "UNION column 2 has incompatible types"),
+        Scenario(source.replace("origin: String", "origin: Int"), "expected Binary"),
+        Scenario(source.replace("FROM network n", "FROM network n JOIN network extra ON true"), "references itself more than once"),
+        Scenario(source.replace("JOIN products p", "RIGHT JOIN products p"), "nullable side of an outer join"),
+        Scenario(source.replace("SELECT depot AS code", "SELECT missing AS code"), "unknown column `missing`"),
+        Scenario(source.replace("network(tenant, depot)", "network(tenant, depot, extra)"), "2 columns but 3 aliases")
+    ].
+
+scoped_network(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("BackupNetwork.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.BackupNetwork", "module inventory.Reports");
+    let nested = source.replace("warehouses home", "(WITH network AS (SELECT project, code FROM warehouses) SELECT project, code FROM network) home");
+    let local = source.replace("SELECT home.project", "WITH starting AS (SELECT project, code FROM warehouses) SELECT home.project").replace("warehouses home", "starting home");
+    let result = "SELECT depot AS code FROM network ORDER BY depot";
+    let mixed = source.replace(result, "SELECT revision AS code FROM measurements UNION SELECT amount FROM measurements");
+    let merged = source.replace(result, "SELECT code FROM (SELECT weight AS code FROM measurements) x JOIN (SELECT reading AS code FROM measurements) y USING (code)");
+    [
+        Scenario(nested),
+        Scenario(local),
+        Scenario(nested.replace("code: String", "code: Int"), "column `code` decodes as Binary"),
+        Scenario(nested.replace("code FROM warehouses)", "missing FROM warehouses)"), "unknown column `missing`"),
+        Scenario(nested.replace("code FROM network)", "missing FROM network)"), "unknown column `missing`"),
+        Scenario(local.replace("n.depot", "n.missing"), "unknown column `missing`"),
+        Scenario(mixed, "unsupported PostgreSQL type `pg_catalog.numeric`"),
+        Scenario(merged, "unsupported PostgreSQL type `pg_catalog.float8`")
+    ].
+
+placements(): List[Scenario] ->
+    when {
+        Ok(report) <- File.read_text("CatalogCoverage.terl.txt")
+    } else { _ -> [] };
+    let source = report.replace("module inventory.CatalogCoverage", "module inventory.Reports");
+    let correlated = source.replace("warehouses w, catalog_aliases c", "warehouses w, LATERAL (SELECT code, project FROM catalog_aliases WHERE project = w.project) c");
+    let inner = source.replace("LEFT JOIN products p", "JOIN products p").replace("assigned: Option[Bool]", "assigned: Bool");
+    [
+        Scenario(source),
+        Scenario(correlated),
+        Scenario(inner),
+        Scenario(source.replace("assigned: Option[Bool]", "assigned: Bool"), "column `assigned` decodes as Option[Bool]"),
+        Scenario(source.replace("p.project = c.project", "p.project = w.project"), "unknown relation qualifier `w`"),
+        Scenario(source.replace("w.code AS depot", "code AS depot"), "column reference `code` is ambiguous"),
+        Scenario(source.replace("warehouses w, catalog_aliases c", "warehouses w, catalog_aliases w"), "qualifier `w` occurs more than once"),
+        Scenario(source.replace("c.project = w.project", "c.project = w.missing"), "unknown column `missing`"),
+        Scenario(correlated.replace("LATERAL (SELECT", "(SELECT"), "unknown relation qualifier `w`"),
+        Scenario(correlated.replace("project = w.project) c", "project = p.project) c"), "unknown relation qualifier `p`")
+    ].
+
+/** Count only completed compiler invocations. A missing fixture fails its suite. */
+run(app: String, suites: List[Suite], valid: Int, invalid: Int): Bool ->
+    when { [suite | rest] <- suites }
+    else { _ ->
+        _ <- println(valid.to_string() + " valid reports compiled and " + invalid.to_string() + " invalid reports were rejected at SQL templates");
+        valid == 48 and invalid == 175
+    };
+    when { [first | pending] <- suite.cases }
+    else { _ -> _ <- eprintln("No cases for " + suite.name); false };
+    when { true <- check(app, first.source, first.expected) }
+    else { _ -> _ <- eprintln("Failed " + suite.name + " with source:\n" + first.source); false };
+    let next = case pending {
+        [] -> _ <- println(suite.name + " passed"); rest;
+        _ -> [Suite(suite.name, pending) | rest]
+    };
+    if {
+        first.expected == "" -> run(app, next, valid + 1, invalid);
+        _ -> run(app, next, valid, invalid + 1)
+    }.
+
+verify(): Bool ->
+    when { Some(app) <- Arguments.get(0) } else { _ -> false };
+    run(app, [
+        Suite("placements", placements()),
+        Suite("scoped_network", scoped_network()),
+        Suite("network", network()),
+        Suite("leaders", leaders()),
+        Suite("gaps", gaps()),
+        Suite("rollups", rollups()),
+        Suite("catalog", catalog()),
+        Suite("locations", locations()),
+        Suite("documents", documents()),
+        Suite("packing", packing()),
+        Suite("slices", slices()),
+        Suite("reports", reports()),
+        Suite("prefixes", prefixes()),
+        Suite("labels", labels()),
+        Suite("branches", branches()),
+        Suite("bound_branches", bound_branches()),
+        Suite("arithmetic", arithmetic()),
+        Suite("flags", flags()),
+        Suite("writes", writes()),
+        Suite("conflicts", conflicts()),
+        Suite("bindings", bindings()),
+        Suite("predicates", predicates()),
+        Suite("cte_writes", cte_writes())
+    ], 0, 0).
+
+/** Guard against accepting an unrelated explanation or a nearby source position. */
+verify_matching(): Bool ->
+    let source = "module inventory.Reports.\n    sql[Row] { SELECT missing FROM products }.";
+    let anchor = "error[type_error]: diagnostic\n  --> ./src/inventory/Reports.terl:2:5\n";
+    let reason = "   = unknown column `missing`\n";
+    let separate = anchor + "   = unrelated error\nerror[type_error]: diagnostic\n  --> ./src/inventory/Other.terl:2:5\n" + reason;
+    matches((anchor + reason).split("error["), source, "unknown column")
+        and matches(separate.split("error["), source, "unknown column") == false
+        and matches((anchor.replace(":2:5", ":2:6") + reason).split("error["), source, "unknown column") == false
+        and matches((anchor.replace(":2:5", ":1:5") + reason).split("error["), source, "unknown column") == false.
+
+assert(verify_matching());
+assert(verify()).

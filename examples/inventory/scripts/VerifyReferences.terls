@@ -1,0 +1,104 @@
+#!/usr/bin/env -S terlc run
+/** Verify model identity across eager loads, scoped batches and projected reads. */
+import inventory.{Delivery, Product, Warehouse}.
+import inventory.Delivery.NewDelivery.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.http.Request.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.{Records, Timestamps}.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Count database reads without storing parameters. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    /** Append one line for each completed query. */
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(listener.path, event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** Check that no eager links were fetched by the batch. */
+reads(path: String, expected: Int): Bool ->
+    when { Ok(sql) <- File.read_text(path) } else { _ -> false };
+    sql.split("\n").length() == expected + 1.
+
+/** Reusing a selection cannot access an identically keyed target outside the project. */
+scoped(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "beta").observing(QueryEvents().listen(Capture(path = path)));
+    let matching = [Warehouse.by_label("South").or_where(Warehouse.by_tenant("beta"))];
+    let links = [Product.warehouse_link(matching)];
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(alpha) <- Product.bind(pool, "alpha").query().include(links).fetch(page);
+        Ok(beta) <- Product.bind(pool, "beta").query().include(links).fetch(page);
+        [north] <- alpha.body().data;
+        [south] <- beta.body().data;
+        None <- north.warehouse;
+        Some(allowed) <- south.warehouse
+    } else { _ -> false };
+    let keys = Records.keys([north.record, south.record, south.record]);
+    let local = south.record.key;
+    when {
+        true <- keys == [north.record.key, local, local] and north.record.key.code == local.code;
+        Ok(serialized) <- Json.encode(keys).at(1);
+        true <- serialized.to_string() == Json.encode({project: "beta", code: "Sam's bolt"}).to_string();
+        Ok([None, Some(first), Some(second)]) <- Records.related_many(keys, products);
+        true <- first == south.record and second == first and reads(path, 1);
+        Ok([only]) <- products.find_many([local.code, "missing", local.code]);
+        true <- only == south.record and reads(path, 2)
+    } else { _ -> false };
+    allowed.key.tenant == "beta" and allowed.value.label == "South".
+
+/** A generated integer identity survives extraction and restoration. */
+delivery(pool: Pool): Bool ->
+    let deliveries = Delivery.bind(pool, "reference");
+    when {
+        Some(sent) <- Timestamps.parse("2024-02-29T22:30:45.123456Z");
+        Ok(single) <- deliveries.create(NewDelivery(sent));
+        Ok([only]) <- deliveries.find_many([single.key.id, single.key.id]);
+        Ok([Some(restored)]) <- Records.related_many(Records.keys([only]), deliveries)
+    } else { _ -> false };
+    only.key == {tenant: "reference", id: single.key.id} and restored == single.
+
+/** Terminal projections retain the grouped conditions and ordering of their source. */
+projections(pool: Pool): Bool ->
+    let all = Product.bind(pool, "gamma").query();
+    let projection = Product.column_code().and_select(Product.column_quantity());
+    let selected = all.filter(Product.by_quantity(5)).order_by_warehouse();
+    let either = all.filter(Product.by_quantity(5).or_where(Product.by_quantity(6)));
+    let keyed = either.filter(Product.by_code("d"));
+    when {
+        Ok(items) <- selected.select(projection);
+        Ok(Some(item)) <- keyed.first(projection);
+        true <- item == {"d", 6};
+        Ok(None) <- either.filter(Product.by_code("missing")).first(projection);
+        Ok(None) <- selected.filter(Product.by_code("d")).first(projection);
+        Ok(["main", "main", "west"]) <- selected.select(Product.column_warehouse());
+        Ok(again) <- selected.select(projection);
+        true <- again == items
+    } else { _ -> false };
+    items == [{"b", 5}, {"c", 5}, {"a", 5}].
+
+/** Run each check against the migrated inventory fixture. */
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-references")
+    } else { _ -> false };
+    assert(scoped(pool, root + "/reads"));
+    assert(delivery(pool));
+    assert(projections(pool));
+    Directory.remove_all(root) == Ok(Unit).
+
+assert(run());
+println("Scoped key extraction, slot and set lookups, generated IDs and keyed projections passed").

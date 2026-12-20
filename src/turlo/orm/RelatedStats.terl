@@ -1,0 +1,148 @@
+/** Scoped relationship aggregates for parent pages and existing records. */
+module turlo.orm.RelatedStats.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Float.from_string.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, Row}.
+import turlo.orm.Aggregates.
+import turlo.orm.Aggregates.{IntegerSummary, InvalidAggregateResult}.
+import turlo.orm.QueryEvents.QueryEvents.
+import turlo.orm.Subqueries.{Deferred, Statement}.
+
+/** Count matching children, including null inputs. Empty and all-null groups have no measures. */
+pub type NumberStats = {count: Int, exists: Bool, minimum: Option[Int], maximum: Option[Int],
+    sum: Option[Int], average: Option[Float]}.
+
+/** Count every matching child and summarize only non-null integers.
+ * A parent with no children or only null inputs has no summary. */
+pub type ExactStats = {count: Int, exists: Bool, summary: Option[IntegerSummary]}.
+
+/** Text extrema preserve empty strings. The count includes matching rows with SQL NULL. */
+pub type TextStats = {count: Int, exists: Bool, minimum: Option[String], maximum: Option[String]}.
+
+/** A parent record paired with aggregates, without loading its children. */
+pub type Measured[Parent, Values] = {record: Parent, stats: Values}.
+
+/** Select text extrema for each parent. */
+type TextMeasures.
+/** Select an Int sum and a floating-point average alongside extrema. */
+type NumberMeasures.
+/** Select the complete integer summary without narrowing the sum. */
+type ExactMeasures.
+/** Choose the SQL output expected by the report's decoder. */
+type Measures = TextMeasures | NumberMeasures | ExactMeasures.
+
+/** A generated child selection tied to its parent record type. */
+pub struct Report[Parent, Values] {
+    #parents: List[Parent], #source: Deferred, #measures: Measures, #read: (Row) -> Result[Values, Error],
+}.
+
+/** Preserve the child count even when every input is SQL NULL. */
+read_exact(row: Row): Result[ExactStats, Error] ->
+    when { Ok(count) <- row.int("__children"); Ok(summary) <- Aggregates.integer_summary(row) }
+    else { Err(reason) -> Err(reason) };
+    Ok({count: count, exists: count > 0, summary: summary}).
+
+/** Decode one numeric summary. PostgreSQL rejects sums beyond the integer range. */
+read_numbers(row: Row): Result[NumberStats, Error] ->
+    when { Ok(count) <- row.int("__children"); Ok(empty) <- row.bool("__no_inputs") }
+    else { Err(reason) -> Err(reason) };
+    when { false <- empty } else {
+        _ -> Ok({count: count, exists: count > 0, minimum: None, maximum: None, sum: None, average: None})
+    };
+    when {
+        Ok(low) <- row.int("__minimum");
+        Ok(high) <- row.int("__maximum");
+        Ok(total) <- row.int("__sum");
+        Ok(text) <- row.string("__average");
+        Some(mean) <- from_string(text)
+    } else {
+        Err(reason) -> Err(reason);
+        _ -> Err(Error(InvalidAggregateResult, "Invalid relationship average"))
+    };
+    Ok({count: count, exists: count > 0, minimum: Some(low), maximum: Some(high), sum: Some(total), average: Some(mean)}).
+
+/** Decode one text summary without coercing SQL NULL to the empty string. */
+read_text(row: Row): Result[TextStats, Error] ->
+    when { Ok(count) <- row.int("__children"); Ok(empty) <- row.bool("__no_inputs") }
+    else { Err(reason) -> Err(reason) };
+    when { false <- empty } else {
+        _ -> Ok({count: count, exists: count > 0, minimum: None, maximum: None})
+    };
+    when { Ok(low) <- row.string("__minimum"); Ok(high) <- row.string("__maximum") }
+    else { Err(reason) -> Err(reason) };
+    Ok({count: count, exists: count > 0, minimum: Some(low), maximum: Some(high)}).
+
+/** Bind a generated integer relationship selection to its decoder. */
+pub numbers[P](source: Deferred): Report[P, NumberStats] ->
+    Report { #parents: List[P](), #source: source, #measures: NumberMeasures, #read: read_numbers }.
+
+/** Preserve full integer totals and signed fractional means. Reuse the same
+ * filters, parent type and scope for both with_stats and load_stats. */
+pub (report: Report[P, NumberStats]) exact(): Report[P, ExactStats] ->
+    Report { #parents: report.#parents, #source: report.#source, #measures: ExactMeasures, #read: read_exact }.
+
+/** Bind a generated text relationship selection to its decoder. */
+pub text[P](source: Deferred): Report[P, TextStats] ->
+    Report { #parents: List[P](), #source: source, #measures: TextMeasures, #read: read_text }.
+
+/** Restrict aggregation to requested keys. Duplicate inputs never multiply the child count. */
+combine[P, V](report: Report[P, V], parents: Statement, key: String, batch: Bool): Statement ->
+    let source = report.#source.statement(parents.params);
+    let extrema = "min(__metric) AS __minimum, max(__metric) AS __maximum";
+    let columns = case report.#measures {
+        NumberMeasures -> extrema + ", sum(__metric)::bigint AS __sum, avg(__metric)::text AS __average";
+        TextMeasures -> extrema;
+        ExactMeasures -> Aggregates.integer_summary_sql("__metric") + " AS __value"
+    };
+    let marker = case report.#measures {
+        ExactMeasures -> "t.__value IS NULL AS __empty";
+        _ -> "t.__minimum IS NULL AS __no_inputs"
+    };
+    let owner = if { batch -> "s.__owner::text"; _ -> "s.__owner" };
+    let order = if { batch -> " ORDER BY p.__slot"; _ -> "" };
+    let sql = "WITH requested AS (" + parents.sql + "), totals AS (SELECT " + owner + " AS __owner_key,"
+        + " count(*) AS __child_count, " + columns
+        + " FROM (" + source.sql + ") s WHERE " + owner + " IN (SELECT " + key + " FROM requested)"
+        + " GROUP BY " + owner + ") SELECT p.*, t.*, coalesce(t.__child_count, 0) AS __children,"
+        + " " + marker + " FROM requested p LEFT JOIN totals t ON p." + key + " = t.__owner_key" + order;
+    {sql: sql, params: source.params}.
+
+/** Extend a generated parent selection with the relationship summary before pagination. */
+pub (report: Report[P, V]) selection(parents: Statement, key: String): Statement ->
+    combine(report, parents, key, false).
+
+/** Decode one row from a generated parent query. */
+pub (report: Report[P, V]) attach(parent: P, row: Row): Result[Measured[P, V], Error] ->
+    let read = report.#read;
+    when { Ok(stats) <- read(row) } else { Err(reason) -> Err(reason) };
+    Ok({record: parent, stats: stats}).
+
+/** Match the exact input positions. Reject an incomplete or shifted result. */
+collect[P, V](report: Report[P, V], parents: List[P], rows: List[Row], index: Int): Result[List[Measured[P, V]], Error] ->
+    when { [parent | remaining] <- parents; [row | rest] <- rows; Ok(slot) <- row.int("__slot"); true <- slot == index }
+    else {
+        Err(reason) -> Err(reason);
+        _ -> if {
+            parents.is_empty() and rows.is_empty() -> Ok([]);
+            _ -> Err(Error(InvalidAggregateResult, "Invalid relationship summary position"))
+        }
+    };
+    when {
+        Ok(item) <- report.attach(parent, row);
+        Ok(tail) <- collect(report, remaining, rest, index + 1)
+    } else { Err(reason) -> Err(reason) };
+    Ok([item | tail]).
+
+/** Load a batch on the parent mapper's connection, with null keys for foreign scopes. */
+pub (report: Report[P, V]) load(target: Pool | Connection, events: QueryEvents, scope: Json,
+    parents: List[P], keys: List[Json]): Result[List[Measured[P, V]], Error] ->
+    when { false <- parents.is_empty() } else { _ -> Ok([]) };
+    let sql = "SELECT slot AS __slot, item AS __id FROM jsonb_array_elements_text($2::jsonb) WITH ORDINALITY AS k(item, slot)";
+    let plan = combine(report, {sql: sql, params: [scope, Json.string(Json.encode(keys).to_string())]}, "__id", true);
+    when { Ok(rows) <- events.rows(target, plan.sql, plan.params) } else { Err(reason) -> Err(reason) };
+    collect(report, parents, rows, 1).

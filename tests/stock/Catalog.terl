@@ -1,0 +1,81 @@
+/** Two backends for one presentation type. */
+module tickets.Catalog.
+
+import std.collections.List.
+import std.core.Option.
+import std.core.Option.{None, Some}.
+import std.http.Request.
+import std.io.File.
+import std.data.Json.
+import std.core.Result.Ok.
+import turlo.orm.Pagination.Pagination.
+import tickets.StockGrant.
+import tickets.StockItem.
+import tickets.Stock.
+import std.system.Environment.
+import tickets.Database.
+import turlo.live.Live.Source.
+
+/** The projection excludes code, membership and access flags. */
+pub struct Product { sku: String, title: String, quantity: Int }.
+
+/** Both selections inherit the authenticated member scope. An absent grant
+ * denies access even when the requested page has no matching products. */
+postgres(request: Request, project: String, search: String): Option[{Int, List[Product]}] ->
+    when {
+        Some("Bearer fixture-member") <- request.header("authorization");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- Database.connect_default(url);
+        Ok(page) <- Pagination(default_size = 2).page();
+        grant <- StockGrant.field_revision().values([StockGrant.by_project(project), StockGrant.by_permitted(true)]);
+        available <- StockItem.bind(pool, "member").query()
+            .filter(Stock.available())
+            .filter(StockItem.contains_title(search, insensitive = true))
+            .order_by_quantity(descending = true);
+        Ok(Some({revision, rows})) <- available.fetch_versioned(page, grant.maximum())
+    } else { _ -> None };
+    Some({revision, [Product(sku = row.value.code, title = row.value.title, quantity = row.value.quantity) | row <- rows]}).
+
+/** Normalize the remote catalog's ordered projection before exposing it to the view. */
+decode(rows: Json, index: Int, count: Int): Option[List[Product]] ->
+    when { true <- index < count } else { _ -> Some([]) };
+    when {
+        Ok(row) <- rows.at(index);
+        Ok(id) <- row.get("id");
+        Ok(sku) <- id.as_string();
+        Ok(label) <- row.get("label");
+        Ok(title) <- label.as_string();
+        Ok(stock_value) <- row.get("available");
+        Ok(quantity) <- stock_value.as_int();
+        Some(rest) <- decode(rows, index + 1, count)
+    } else { _ -> None };
+    Some([Product(sku = sku, title = title, quantity = quantity) | rest]).
+
+/** Read the latest atomic catalog snapshot and check access on every refresh. */
+remote(request: Request, search: String): Option[{Int, List[Product]}] ->
+    when {
+        Some("Bearer fixture-member") <- request.header("authorization");
+        Some(root) <- Environment.get("TURLO_DB_CATALOG_ROOT");
+        Ok(text) <- File.read_text(root + "/catalog.json");
+        Ok(body) <- Json.parse(text);
+        Ok(version) <- body.get("version");
+        Ok(revision) <- version.as_int();
+        Ok(rows) <- body.get("rows");
+        Ok(count) <- rows.length();
+        true <- count <= 100;
+        Some(items) <- decode(rows, 0, count)
+    } else { _ -> None };
+    let matches = [item | item <- items, item.quantity > 0 and item.title.lowercase().contains(search.lowercase())];
+    Some({revision, case matches { [first | [second | _]] -> [first, second]; _ -> matches }}).
+
+/** Resolve the requested catalog under the current grant. */
+read_stock(request: Request, project: String, search: String): Option[{Int, List[Product]}] ->
+    case project {
+        "remote" -> remote(request, search);
+        _ -> postgres(request, project, search)
+    }.
+
+/** Supply authorized rows and stable identity for either catalog backend. */
+pub stock(search: String): Source[Product] ->
+    Source(read = (request: Request, project: String) -> read_stock(request, project, search),
+        identify = (item: Product) -> item.sku).

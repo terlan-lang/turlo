@@ -1,0 +1,72 @@
+/** Transaction-scoped PostgreSQL row and advisory locks. */
+module turlo.orm.Locks.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Row}.
+import turlo.database.PostgresSessions.
+import turlo.orm.Retrieval.
+import turlo.orm.QueryEvents.QueryEvents.
+import turlo.orm.Subqueries.Statement.
+
+/** Attempt a nonblocking, exclusive PostgreSQL advisory lock. Use a stable
+ * namespace and ordered key parts. PostgreSQL hashes the encoded list into
+ * one 64-bit key. A collision can delay unrelated work. The lock lasts until
+ * this transaction ends. False means another transaction owns the key. */
+pub try_advisory(connection: Connection, namespace: String, parts: List[String]): Result[Bool, Error] ->
+    let key = Json.encode([namespace | parts]).to_string();
+    let sql = "SELECT 1 AS acquired WHERE pg_try_advisory_xact_lock(hashtextextended($1::text, 0))";
+    case PostgresSessions.one(connection, sql, [Json.string(key)]) {
+        Ok(Some(_)) -> Ok(true);
+        Ok(None) -> Ok(false);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Reserve selected rows for an update or deletion. */
+pub type ForUpdate.
+/** Allow other shared locks while preventing conflicting changes. */
+pub type ForShare.
+/** Strength of the lock held until the transaction ends. */
+pub type Strength = ForUpdate | ForShare.
+/** Wait for conflicting locks subject to the transaction's timeout. */
+pub type Wait.
+/** Omit conflicting rows and continue in query order until the limit. */
+pub type SkipLocked.
+/** Fail the statement immediately on a conflicting row lock. */
+pub type NoWait.
+/** Behavior when a requested row is already locked incompatibly. */
+pub type Contention = Wait | SkipLocked | NoWait.
+/** A locking read requires a positive bound. */
+pub type InvalidLockLimit.
+
+/** A borrowed transaction and its immutable lock and observation settings. */
+pub struct RowLock {
+    #connection: Connection, #strength: Strength, #policy: Contention, #events: QueryEvents
+}.
+
+/** Create the transaction context for a generated lock selection. */
+pub constructor RowLock {
+    /** Acquire no locks until the generated query executes. */
+    (connection: Connection, strength: Strength, policy: Contention = Wait): RowLock ->
+        RowLock { #connection: connection, #strength: strength, #policy: policy, #events: QueryEvents() }
+}.
+
+/** Notify the supplied observers once for each successful locking read. */
+pub (lock: RowLock) with_events(events: QueryEvents): RowLock ->
+    RowLock { #connection: lock.#connection, #strength: lock.#strength, #policy: lock.#policy, #events: events }.
+
+/** Execute a trusted generated scoped SELECT with a bound limit and no
+ * lookahead. Propagate database errors to the transaction owner. */
+pub (lock: RowLock) read_locked[T](selection: Statement, limit: Int, read: (Row) -> Result[T, Error]): Result[List[T], Error] ->
+    when { true <- limit > 0 } else { _ -> Err(Error(InvalidLockLimit, "Expected a positive row lock limit")) };
+    let strength = case lock.#strength { ForUpdate -> " FOR UPDATE"; ForShare -> " FOR SHARE" };
+    let policy = case lock.#policy { Wait -> ""; SkipLocked -> " SKIP LOCKED"; NoWait -> " NOWAIT" };
+    let sql = selection.sql + " LIMIT $" + (selection.params.length() + 1).to_string() + strength + policy;
+    when {
+        Ok(_) <- PostgresSessions.limit(lock.#connection);
+        Ok(rows) <- lock.#events.rows(lock.#connection, sql, selection.params.concat([Json.int(limit)]))
+    } else { Err(reason) -> Err(reason) };
+    Retrieval.collect[T](rows, read).

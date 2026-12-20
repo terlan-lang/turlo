@@ -1,0 +1,66 @@
+#!/usr/bin/env -S terlc run
+/** Check read order and stop behavior using the generated product mapper. */
+import inventory.Product.
+import inventory.Product.ProductRecord.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Result, String, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.ChunkConsumer.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+type Refused.
+
+/** Record each query and each delivered batch on a single timeline. */
+struct Audit { path: String, more: Bool, fail: Bool }.
+
+impl QueryListener for Audit {
+    (audit: Audit) executed(event: ExecutedQuery): Unit ->
+        assert(not event.sql.contains("count(*)") and event.sql.contains(" LIMIT $"));
+        let output = File.append_text(audit.path, "Q");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+impl ChunkConsumer[ProductRecord] for Audit {
+    (audit: Audit) consume(items: List[ProductRecord]): Result[Bool, Error] ->
+        let codes = String.concat([item.key.code | item <- items]);
+        let output = File.append_text(audit.path, "[" + codes + "]");
+        assert(output == Ok(Unit));
+        if { audit.fail -> Err(Error(Refused, "consumer refused")); _ -> Ok(audit.more) }.
+}.
+
+verify(path: String): Bool ->
+    let consume = Audit(path = path, more = true, fail = false);
+    let stop = Audit(path = path, more = false, fail = false);
+    let refuse = Audit(path = path, more = true, fail = true);
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url)
+    } else { _ -> false };
+    let events = QueryEvents().listen(consume);
+    let all = Product.bind(pool, "gamma").observing(events).query().order_by_warehouse();
+    when {
+        Ok(4) <- all.chunk(2, consume);
+        Ok("Q[bc]Q[ad]") <- File.read_text(path);
+        Ok(3) <- all.filter(Product.by_quantity(5)).chunk(2, consume);
+        Ok(1) <- all.chunk(1, stop);
+        Err(reason) <- all.chunk(1, refuse);
+        Ok(0) <- all.filter(Product.by_project("beta")).chunk(2, consume);
+        Err(_) <- all.chunk(0, consume);
+        Ok(trace) <- File.read_text(path)
+    } else { _ -> false };
+    reason.message == "consumer refused" and trace == "Q[bc]Q[ad]Q[bc]Q[a]Q[b]Q[b]Q".
+
+run(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-chunks") } else { _ -> false };
+    let passed = verify(root + "/trace");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Ordered and filtered chunks, aligned final batch, no count, immediate stop and consumer errors passed").

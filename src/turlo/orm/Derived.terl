@@ -1,0 +1,82 @@
+/** Decode projected and grouped join targets without losing unmatched rows or nullable keys. */
+module turlo.orm.Derived.
+
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.Float.from_string.
+import std.data.Json.
+import std.db.Postgres.Row.
+import turlo.orm.Aggregates.{GroupCount, Summary, InvalidAggregateResult}.
+import turlo.orm.Joins.
+import turlo.orm.Joins.{Target, RowTotal, GroupValue, GroupNumber}.
+import turlo.orm.Projections.Projection.
+import turlo.orm.Subqueries.Deferred.
+
+/** Read a mapped integer key, sum or extremum. */
+pub integer(value: Json): Option[Int] ->
+    case value.as_int() { Ok(item) -> Some(item); _ -> None }.
+
+/** Read text, including mapped enum labels and UTC timestamps. */
+pub text(value: Json): Option[String] ->
+    case value.as_string() { Ok(item) -> Some(item); _ -> None }.
+
+/** Decode the numeric text emitted for an average. */
+pub average(value: Json): Option[Float] ->
+    case value.as_string() { Ok(item) -> from_string(item); _ -> None }.
+
+/** Read a grouped boolean key. */
+pub boolean(value: Json): Option[Bool] ->
+    case value.as_bool() { Ok(item) -> Some(item); _ -> None }.
+
+/** Preserve JSON null as a present key. SQL NULL has a separate flag. */
+pub document(value: Json): Option[Json] -> Some(value).
+
+/** Match the numbered columns used by both single and composed joins. */
+snapshot(row: Row, suffix: String): Result[Option[Json], Error] ->
+    when { Ok(matched) <- row.bool("__matched" + suffix) } else { Err(reason) -> Err(reason) };
+    when { true <- matched } else { _ -> Ok(None) };
+    when { Ok(data) <- row.json("__related" + suffix) } else { Err(reason) -> Err(reason) };
+    Ok(Some(data)).
+
+/** Decode a projected match, preserving SQL NULL inside a present row. */
+pub projected[Scope, K, Field, T](plan: Deferred, projection: Projection[Field, T]): Target[Scope, K, T] ->
+    Joins.target[Scope, K, T](plan, (row: Row, suffix: String) ->
+        when { Ok(Some(data)) <- snapshot(row, suffix) } else { Err(reason) -> Err(reason); _ -> Ok(None) };
+        let selected = data.remove("__join_value").remove("__tie");
+        when { Ok(value) <- projection.read_snapshot(selected) } else { Err(reason) -> Err(reason) };
+        Ok(Some(value))).
+
+/** Read one typed field, distinguishing SQL NULL from decoding failure. */
+optional[T](data: Json, marker: String, name: String, decode: (Json) -> Option[T]): Result[Option[T], Error] ->
+    when { Ok(flag) <- data.get(marker); Ok(empty) <- flag.as_bool() }
+    else { _ -> Err(Error(InvalidAggregateResult, "Missing grouped null indicator")) };
+    when { false <- empty } else { _ -> Ok(None) };
+    when { Ok(raw) <- data.get(name); Some(value) <- decode(raw) }
+    else { _ -> Err(Error(InvalidAggregateResult, "Invalid grouped value")) };
+    Ok(Some(value)).
+
+/** Read a grouped key and the number of input rows, including null values. */
+group[K](data: Json, key: (Json) -> Option[K]): Result[GroupCount[Option[K]], Error] ->
+    when { Ok(label) <- optional[K](data, "__key_null", "__join_value", key) }
+    else { Err(reason) -> Err(reason) };
+    when { Ok(raw) <- data.get("__total"); Ok(total) <- raw.as_int() }
+    else { _ -> Err(Error(InvalidAggregateResult, "Missing grouped count")) };
+    Ok({key: label, count: total}).
+
+/** Build a deferred target with one count for each distinct key. */
+pub counts[Scope, K](plan: Deferred, key: (Json) -> Option[K]): Target[Scope, K, GroupCount[Option[K]]] ->
+    Joins.target[Scope, K, GroupCount[Option[K]]](plan, (row: Row, suffix: String) ->
+        when { Ok(Some(data)) <- snapshot(row, suffix) } else { Err(reason) -> Err(reason); _ -> Ok(None) };
+        when { Ok(item) <- group[K](data, key) } else { Err(reason) -> Err(reason) };
+        Ok(Some(item)), Some(RowTotal)).
+
+/** Build a deferred target carrying a nullable measure alongside each key and count. */
+pub summaries[Scope, K, V](plan: Deferred, key: (Json) -> Option[K], read: (Json) -> Option[V], numeric: Bool = false): Target[Scope, K, Summary[Option[K], Option[V]]] ->
+    Joins.target[Scope, K, Summary[Option[K], Option[V]]](plan, (row: Row, suffix: String) ->
+        when { Ok(Some(data)) <- snapshot(row, suffix) } else { Err(reason) -> Err(reason); _ -> Ok(None) };
+        when {
+            Ok(item) <- group[K](data, key);
+            Ok(value) <- optional[V](data, "__empty", "__value", read)
+        } else { Err(reason) -> Err(reason) };
+        Ok(Some({key: item.key, count: item.count, value: value})), Some(if { numeric -> GroupNumber; _ -> GroupValue })).

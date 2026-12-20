@@ -1,0 +1,35 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.data.Json.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Process}.
+
+check(base: String, path: String, expected_status: String, expected: Json): Bool ->
+    let command = Process.command("curl").with_arguments([
+        "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "10",
+        "--write-out", "\nHTTP %{http_code}", base + path,
+    ]).with_timeout_ms(12_000);
+    case command.run() {
+        Err(error) -> let _printed = eprintln(error.message); false;
+        Ok(output) ->
+            let valid = when {
+                Some({body, status}) <- output.stdout.split_once("\nHTTP ");
+                Ok(value) <- Json.parse(body)
+            } else { _ -> false };
+                output.status == 0 and status == expected_status and value.to_string() == expected.to_string();
+            if { valid -> true; _ -> let _printed = eprintln(output.stdout + output.stderr); false }
+    }.
+
+assert(case {Arguments.get(0), Arguments.get(1)} {
+    {Some(base), Some(mode)} ->
+        let configured = if {
+            mode == "invalid" -> check(base, "/greet/Ada", "503", Json.encode({error: "configuration_unavailable"}));
+            _ -> let name = if { mode == "default" -> "middleware"; _ -> "startup-example" };
+                check(base, "/greet/Ada", "200", Json.encode({application: name, message: "Hello, Ada"}))
+        };
+        configured and check(base, "/public", "200", Json.encode({accepted: true}));
+    _ -> false
+});
+println("Startup configuration and composed greeting service passed").

@@ -1,0 +1,104 @@
+#!/usr/bin/env -S terlc run
+/** Two test actors meet inside their transactions and verify independent services. */
+import turlo_mail.Testing.Inbox.
+import turlo.orm.Factories.Factory.
+import orders.Database.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, execute, query_one}.
+import std.io.File.
+import std.io.Console.println.
+import std.system.{Arguments, Environment}.
+import std.time.Clock.
+import std.vm.Bytes.
+import turlo.testing.DatabaseTesting.
+import turlo.testing.EventTesting.
+import turlo.orm.Factories.
+import turlo.http.HttpClient.
+import turlo.runtime.Work.
+import turlo.events.Events.Dispatcher.
+import turlo.orm.Factories.Fake.
+import turlo.http.HttpClient.{ExpectedRequest, Reply}.
+import turlo.runtime.Operations.Operation.
+import turlo_mail.Mail.Letter.
+import turlo_mail.Testing.
+import turlo_storage.Files.
+
+type Failed.
+
+wait_for(path: String, remaining: Int): Bool ->
+    if {
+        File.exists(path) -> true;
+        remaining <= 0 -> false;
+        _ -> let _wait = Clock.sleep_ms(20); wait_for(path, remaining - 1)
+    }.
+
+fakes(label: String): Bool ->
+    let expected = ExpectedRequest(method = "GET", url = "https://example.test/current", body = "",
+        reply = Reply(status = 200, body = label));
+    when {
+        Ok(budget) <- Work.within_ms(5000);
+        Ok(client) <- HttpClient.client("https://example.test", Operation("test"));
+        Ok(reply) <- client.get("/current").using(budget, expected);
+        true <- reply.body == label;
+        Ok(_) <- Letter(recipient = "test@example.test", subject = label, body = "Test").send(Inbox());
+        true <- Testing.next_letter().subject == label;
+        Ok(disk) <- Files.isolated("private", 32, 4);
+        Ok(_) <- disk.volume.put("same", Bytes.from_utf8(label));
+        Ok(info) <- disk.volume.metadata("same");
+        true <- info.size == label.byte_size();
+        Ok(_) <- disk.close();
+        Ok(log) <- EventTesting.record[String]((value: String) -> Json.encode(value));
+        true <- log.heard([]);
+        Ok(_) <- Dispatcher[String]().listen(log).queued(log).dispatch(label);
+        Ok(_) <- Dispatcher[String]().listen(log).dispatch("extra");
+        true <- log.heard([label, "extra"]);
+        true <- log.queued([label]);
+        false <- log.queued([label, "extra"]);
+        Ok(_) <- log.close()
+    } else { _ -> false };
+    true.
+
+suite(connection: Connection, root: String, label: String, peer: String): Result[Unit, Error] ->
+    let factory = Factory[String]((fake: Fake) -> fake.numbered(label));
+    when {
+        Ok([name]) <- factory.drafts();
+        Ok(1) <- execute(connection, "INSERT INTO features VALUES ($1)", [Json.encode(name)]);
+        Ok(_) <- File.write_text(root + "/" + label, name);
+        true <- wait_for(root + "/" + peer, 750);
+        Ok(Some(row)) <- query_one(connection, "SELECT count(*) AS n, min(label) AS name FROM features", []);
+        Ok(1) <- row.int("n");
+        Ok(found) <- row.string("name");
+        true <- found == name;
+        true <- fakes(label)
+    } else { _ -> Err(Error(Failed, "Isolation failed")) };
+    Ok(Unit).
+
+fail_case(connection: Connection): Result[Unit, Error] ->
+    when { Ok(1) <- execute(connection, "INSERT INTO features VALUES ('failed')", []) } else { _ -> Err(Error(Failed, "insert")) };
+    Err(Error(Failed, "expected")).
+
+check(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Some(root) <- Environment.get("TURLO_FEATURE_ROOT");
+        Ok(pool) <- Database.connect_default(url);
+        Some(label) <- Arguments.get(0)
+    } else { _ -> false };
+    case label {
+        "setup" -> execute(pool, "CREATE TABLE features(label text NOT NULL)", []) == Ok(0);
+        "verify" ->
+            when {
+                Err(Error {code: Failed, message: "expected"}) <- DatabaseTesting.isolated(pool, fail_case);
+                Ok(None) <- query_one(pool, "SELECT label FROM features LIMIT 1", [])
+            } else { _ -> false };
+            true;
+        _ -> let peer = if { label == "first" -> "second"; _ -> "first" };
+            DatabaseTesting.isolated(pool, (connection) -> suite(connection, root, label, peer)) == Ok(Unit)
+    }.
+
+assert(check());
+println("Feature isolation stage passed").

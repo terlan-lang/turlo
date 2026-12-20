@@ -1,0 +1,13 @@
+[package]
+name = "inventory"
+version = "0.1.0"
+namespace = "inventory"
+
+[build]
+source_roots = ["src"]
+artifact = "terlan-vm"
+sql_verifier = "terlan-postgres"
+
+[dependencies]
+turlo = { path = "../.." }
+terlan-postgres = { git = "https://github.com/terlan-lang/terlan-postgres.git", rev = "e6a75e70e00081cc62e5f3e9e4deffbcabeda48d" }

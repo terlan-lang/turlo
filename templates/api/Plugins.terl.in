@@ -1,0 +1,7 @@
+/** Register application extensions once for HTTP, commands and discovery. */
+module __APP__.Plugins.
+
+import turlo.foundation.Extensions.Packages.
+
+/** Add providers in dependency order. Keep registration free of I/O. */
+pub packages(): Packages -> Packages().

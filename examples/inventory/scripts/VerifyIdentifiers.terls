@@ -1,0 +1,52 @@
+#!/usr/bin/env -S terlc run
+/** Verify actual fixture formats with PostgreSQL casts and scoped profile reads. */
+import inventory.Profile.
+import inventory.Profile.NewProfile.
+import postgres.Driver.connect.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.db.Postgres.{Pool, query_one}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.PooledSession.
+import turlo.orm.Factories.Fake.
+import turlo.orm.Identifiers.Identifiers.
+import turlo.orm.Temporal.ReferenceTime.
+
+type Addresses = {v4: String, v6: String}.
+type Keys = {id: String, event: String}.
+
+verify(pool: Pool): Bool ->
+    let clock = ReferenceTime(1700000000123999999);
+    let keys = Identifiers(7).uuid().combine(Identifiers(8).ulid(clock),
+        (fake: Fake, id: String, event: String) -> {id: id, event: event});
+    let addresses = Identifiers(9).ipv4().combine(Identifiers(10).ipv6(),
+        (fake: Fake, v4: String, v6: String) -> {v4: v4, v6: v6});
+    let profiles = keys.combine(addresses, (fake: Fake, key: Keys, address: Addresses) ->
+        NewProfile(key.id, Json.encode({event: key.event, v4: address.v4, v6: address.v6})));
+    let storage = PooledSession(pool);
+    let scope = "identifiers";
+    when {
+        Ok([_, _]) <- Profile.seed_in(storage, scope, profiles, 2);
+        Ok(2) <- Profile.insert_many_in(storage, scope, profiles, 2, 3);
+        Ok([key]) <- keys.drafts(1, 4);
+        Ok(Some(last)) <- Profile.bind(pool, scope).find(key.id);
+        Ok(event) <- last.value.settings.get("event");
+        true <- event.as_string() == Ok(key.event);
+        Ok(Some(row)) <- query_one(pool,
+            "SELECT count(*) AS n FROM profiles WHERE project = $1 AND code::uuid::text = code "
+            + "AND family((settings->>'v4')::inet) = 4 AND family((settings->>'v6')::inet) = 6 "
+            + "AND (settings->>'v6')::inet <<= inet '2001:db8::/32' "
+            + "AND (settings->>'event') LIKE '01HF7YAT3V%'", [Json.string(scope)]);
+        Ok(4) <- row.int("n")
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    verify(pool).
+
+assert(run());
+println("Seeded UUID keys, ULID timestamps and PostgreSQL inet casts passed").

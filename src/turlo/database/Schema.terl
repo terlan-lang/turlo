@@ -1,0 +1,229 @@
+/** Typed PostgreSQL table definitions for forward migrations. Building a
+ * definition never opens a database or modifies migration history. */
+module turlo.database.Schema.
+
+import std.collections.List.
+import std.core.String.
+import std.core.{Error, Int, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.{println, eprintln}.
+
+/** An invalid name, empty definition, duplicate field or inconsistent key. */
+pub type InvalidSchema.
+
+/** An immutable create or alter plan. Identifiers are checked before rendering. */
+pub struct Table {
+    #name: String, #creating: Bool, #fields: List[String], #entries: List[String],
+    #statements: List[String], #valid: Bool, #has_primary: Bool,
+}.
+
+/** Accept portable lower-case identifiers within PostgreSQL's byte limit. */
+identifier(name: String, position: Int): Bool ->
+    if {
+        name.byte_size() == 0 or name.byte_size() > 63 -> false;
+        position == name.byte_size() -> true;
+        _ -> let byte = name.utf8_byte_at(position);
+            let letter = byte >= 97 and byte <= 122;
+            let suffix = position > 0 and (byte == 95 or (byte >= 48 and byte <= 57));
+            (letter or suffix) and identifier(name, position + 1)
+    }.
+
+/** Quote every identifier, including names that coincide with SQL keywords. */
+quoted(name: String): String -> "\"" + name.replace("\"", "\"\"") + "\"".
+
+/** Validate a configured table name and quote it in the public schema.
+ * Reject qualified names, punctuation and names PostgreSQL would truncate.
+ */
+pub public_table(name: String): Result[String, Error] ->
+    if {
+        identifier(name, 0) -> Ok("public." + quoted(name));
+        _ -> Err(Error(InvalidSchema, "Invalid public table name"))
+    }.
+
+/** Qualify a trusted PostgreSQL function without consulting the search path.
+ * Both identifiers must start with a lower-case letter and contain only
+ * lower-case letters, digits and underscores, up to 63 bytes each.
+ * InvalidSchema rejects SQL fragments and names PostgreSQL would truncate. */
+pub function_name(schema: String, name: String): Result[String, Error] ->
+    if {
+        identifier(schema, 0) and identifier(name, 0) -> Ok(quoted(schema) + "." + quoted(name));
+        _ -> Err(Error(InvalidSchema, "Invalid PostgreSQL function name"))
+    }.
+
+/** Qualify a trusted PostgreSQL operator symbol. InvalidSchema rejects
+ * identifiers, comments, whitespace and symbols the lexer would split.
+ * The application chooses the operator and schema. Bind operand values separately. */
+pub operator_name(schema: String, symbol: String): Result[String, Error] ->
+    if {
+        identifier(schema, 0) and valid_operator(symbol) -> Ok("OPERATOR(" + quoted(schema) + "." + symbol + ")");
+        _ -> Err(Error(InvalidSchema, "Invalid PostgreSQL operator name"))
+    }.
+
+/** PostgreSQL restricts trailing signs on multi-character operator names. */
+valid_operator(symbol: String): Bool ->
+    if {
+        symbol.is_empty() or symbol.byte_size() > 63 or symbol.contains("--") or symbol.contains("/*") -> false;
+        _ ->
+            let chars = symbol.characters();
+            let invalid = [c | c <- chars, not "+-*/<>=~!@#%^&|`?".contains(c)];
+            let special = [c | c <- chars, "~!@#%^&|`?".contains(c)];
+            invalid.is_empty() and (symbol.byte_size() == 1 or not special.is_empty()
+                or not (symbol.ends_with("+") or symbol.ends_with("-")))
+    }.
+
+/** Require nonempty, distinct names for each key. */
+names_valid(names: List[String]): Bool ->
+    when { [first | rest] <- names } else { _ -> false };
+    let repeated = [name | name <- rest, name == first];
+    identifier(first, 0) and repeated.is_empty() and (rest.is_empty() or names_valid(rest)).
+
+/** Parenthesize a list of column names in declaration order. */
+names_sql(names: List[String]): String ->
+    "(" + String.join([quoted(name) | name <- names], ", ") + ")".
+
+/** Create a new public table. */
+pub type CreateTable.
+/** Apply ordered changes to an existing table. */
+pub type AlterTable.
+
+/** Start a checked definition in the public schema. */
+pub constructor Table {
+    /** Create by default. Select AlterTable for an existing relation. */
+    (name: String, mode: CreateTable | AlterTable = CreateTable): Table ->
+        Table { #name: name, #creating: mode == CreateTable, #fields: [], #entries: [], #statements: [],
+            #valid: identifier(name, 0), #has_primary: false }
+}.
+
+/** Append a checked operation. Keep the first invalid state through later calls. */
+append_step(plan: Table, fields: List[String], entries: List[String], statements: List[String], valid: Bool): Table ->
+    Table { #name: plan.#name, #creating: plan.#creating, #fields: plan.#fields.concat(fields),
+        #entries: plan.#entries.concat(entries), #statements: plan.#statements.concat(statements),
+        #valid: plan.#valid and valid, #has_primary: plan.#has_primary }.
+
+/** Reserve the only primary key slot for either an identity or an explicit key. */
+primary_key(plan: Table): Table ->
+    Table { #name: plan.#name, #creating: plan.#creating, #fields: plan.#fields,
+        #entries: plan.#entries, #statements: plan.#statements,
+        #valid: plan.#valid and not plan.#has_primary, #has_primary: true }.
+
+/** Fully qualify the table independently of the connection search path. */
+relation(plan: Table): String -> "public." + quoted(plan.#name).
+
+/** Render columns and constraints inline on create or as individual alterations. */
+definition(plan: Table, fields: List[String], sql: String, valid: Bool): Table ->
+    if {
+        plan.#creating -> append_step(plan, fields, [sql], [], valid);
+        _ -> append_step(plan, fields, [], ["ALTER TABLE " + relation(plan) + " ADD " + sql], valid)
+    }.
+
+/** Keep SQL types and default clauses internal to the typed methods. */
+column(plan: Table, name: String, kind: String, nullable: Bool, suffix: String): Table ->
+    let duplicates = [field | field <- plan.#fields, field == name];
+    let required = if { nullable -> ""; _ -> " NOT NULL" };
+    definition(plan, [name], quoted(name) + " " + kind + required + suffix, identifier(name, 0) and duplicates.is_empty()).
+
+/** Add a text column. Columns are required unless nullable is true. */
+pub (plan: Table) text(name: String, nullable: Bool = false): Table ->
+    column(plan, name, "text", nullable, "").
+
+/** Add a signed 64-bit integer, optionally with a default for existing rows. */
+pub (plan: Table) integer(name: String, nullable: Bool = false, initial: Option[Int] = None): Table ->
+    let suffix = case initial { None -> ""; Some(value) -> " DEFAULT " + value.to_string() };
+    column(plan, name, "bigint", nullable, suffix).
+
+/** Add a boolean with an explicit initial value for new and existing rows. */
+pub (plan: Table) flag(name: String, initial: Bool = false): Table ->
+    column(plan, name, "boolean", false, if { initial -> " DEFAULT true"; _ -> " DEFAULT false" }).
+
+/** Add a JSON document stored as jsonb. */
+pub (plan: Table) document(name: String, nullable: Bool = false): Table ->
+    column(plan, name, "jsonb", nullable, "").
+
+/** Add a timestamp with time zone, optionally initialized by PostgreSQL. */
+pub (plan: Table) timestamp(name: String, nullable: Bool = false, now: Bool = false): Table ->
+    column(plan, name, "timestamptz", nullable, if { now -> " DEFAULT CURRENT_TIMESTAMP"; _ -> "" }).
+
+/** Add a database-generated bigint primary key. */
+pub (plan: Table) identity(name: String = "id"): Table ->
+    column(primary_key(plan), name, "bigint", false, " GENERATED ALWAYS AS IDENTITY PRIMARY KEY").
+
+/** Add Turlo's positive revision counter, initialized to one. */
+pub (plan: Table) revision(): Table ->
+    column(plan, "revision", "bigint", false, " DEFAULT 1 CHECK (revision > 0)").
+
+/** Declare a primary key in storage order. A second key, including one
+ * already supplied by identity, makes the plan invalid. */
+pub (plan: Table) primary(fields: List[String]): Table ->
+    definition(primary_key(plan), [], "PRIMARY KEY " + names_sql(fields), names_valid(fields)).
+
+/** Enforce uniqueness of a column or combination of columns. */
+pub (plan: Table) unique(fields: List[String]): Table ->
+    definition(plan, [], "UNIQUE " + names_sql(fields), names_valid(fields)).
+
+/** Create a foreign key with positional correspondence between both lists. */
+pub (plan: Table) references(fields: List[String], target: String, keys: List[String]): Table ->
+    let valid = names_valid(fields) and identifier(target, 0) and names_valid(keys) and fields.length() == keys.length();
+    definition(plan, [], "FOREIGN KEY " + names_sql(fields) + " REFERENCES public." + quoted(target) + " " + names_sql(keys), valid).
+
+/** Require exactly one of the supplied nullable target columns to be set. */
+pub (plan: Table) exclusive(fields: List[String]): Table ->
+    definition(plan, [], "CHECK (num_nonnulls" + names_sql(fields) + " = 1)", fields.length() > 1 and names_valid(fields)).
+
+/** Start a scoped model with text scope and key, revision and composite primary key. */
+pub (plan: Table) model(scope: String = "project", key: String = "code"): Table ->
+    plan.text(scope).text(key).revision().primary([scope, key]).
+
+/** Add a named B-tree index after table creation or at the current alteration step. */
+pub (plan: Table) index(name: String, fields: List[String]): Table ->
+    let statement = "CREATE INDEX " + quoted(name) + " ON " + relation(plan) + " " + names_sql(fields);
+    append_step(plan, [], [], [statement], identifier(name, 0) and names_valid(fields)).
+
+/** Change an existing table only. */
+alter_step(plan: Table, sql: String, valid: Bool): Table ->
+    append_step(plan, [], [], ["ALTER TABLE " + relation(plan) + " " + sql], valid and not plan.#creating).
+
+/** Rename a column on an existing table without changing its data. */
+pub (plan: Table) rename_column(previous: String, next: String): Table ->
+    alter_step(plan, "RENAME COLUMN " + quoted(previous) + " TO " + quoted(next), names_valid([previous, next])).
+
+/** Drop a column and its data. PostgreSQL rejects dependent objects requiring CASCADE. */
+pub (plan: Table) drop_column(name: String): Table ->
+    alter_step(plan, "DROP COLUMN " + quoted(name), identifier(name, 0)).
+
+/** Clear every project in an existing table and restart its owned sequences.
+ * Render a forward migration only. PostgreSQL refuses to cascade to referencing
+ * tables. Use a scoped model deletion to remove records from one project. */
+pub (plan: Table) truncate(): Table ->
+    append_step(plan, [], [], ["TRUNCATE TABLE " + relation(plan) + " RESTART IDENTITY RESTRICT"], not plan.#creating).
+
+/** Require or allow NULL in a column of an existing table. */
+pub (plan: Table) nullable(name: String, allowed: Bool): Table ->
+    let change = if { allowed -> " DROP NOT NULL"; _ -> " SET NOT NULL" };
+    alter_step(plan, "ALTER COLUMN " + quoted(name) + change, identifier(name, 0)).
+
+/** Collect forward operations only after validating every definition. */
+statements(plans: List[Table], output: List[String]): Result[String, Error] ->
+    when { [plan | rest] <- plans } else {
+        _ -> if {
+            output.is_empty() -> Err(Error(InvalidSchema, "Expected at least one table operation"));
+            _ -> Ok("-- +terlan Up\n" + String.join(output, ";\n") + ";\n")
+        }
+    };
+    let empty = if { plan.#creating -> plan.#fields.is_empty(); _ -> plan.#statements.is_empty() };
+    when { true <- plan.#valid and not empty }
+    else { _ -> Err(Error(InvalidSchema, "Invalid table definition for " + plan.#name)) };
+    let prefix = if {
+        plan.#creating -> ["CREATE TABLE " + relation(plan) + " (\n    " + String.join(plan.#entries, ",\n    ") + "\n)"];
+        _ -> []
+    };
+    statements(rest, output.concat(prefix).concat(plan.#statements)).
+
+/** Render one forward SQL migration without executing it. PostgreSQL verifies
+ * referenced objects and existing data when the migration is applied. */
+pub render(plans: List[Table]): Result[String, Error] -> statements(plans, []).
+
+/** Print one complete forward migration for turlo migrate generate. Invalid
+ * plans produce a diagnostic on stderr and no migration on stdout. */
+pub emit(plans: List[Table]): Unit ->
+    case render(plans) { Ok(sql) -> println(sql); Err(error) -> eprintln(error.message) }.

@@ -1,0 +1,183 @@
+/** Database ordering and exclusive boundaries for computed ranks. */
+module turlo.orm.Rankings.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.Row.
+import std.random.Random.
+import turlo.orm.Subqueries.{Statement, Deferred, ScalarField, ScalarOperand, ScalarQuery, ScalarInput, ValueSet, fixed_reader}.
+
+/** Compare integer and decimal ranks without rounding. */
+pub type RankInt.
+/** Compare single-precision PostgreSQL relevance scores. */
+pub type RankReal.
+/** Compare double-precision PostgreSQL vector distances. */
+pub type RankDouble.
+/** Compare text, enum labels and normalized UTC instants. */
+pub type RankString.
+/** Compare PostgreSQL booleans. */
+pub type RankBool.
+/** Compare JSON values using PostgreSQL jsonb ordering. */
+pub type RankJson.
+/** Storage comparison used when binding a cursor value. */
+pub type RankKind = RankInt | RankReal | RankDouble | RankString | RankBool | RankJson.
+
+/** Generated scalar expression with the direction and comparison type of its result. */
+pub struct Ranking { plan: Statement, descending: Bool, kind: RankKind }.
+
+/** Reserve the scope and any rank operands before projections and union branches. */
+pub parameters(scope: Json, priority: Option[Ranking]): List[Json] ->
+    case priority { None -> [scope]; Some(rank) -> rank.plan.params }.
+
+/** Include a computed ordering value in the outer selection, after key deduplication. */
+pub ranked_fields(fields: String, priority: Option[Ranking]): String ->
+    case priority { None -> fields; Some(rank) -> fields + ", " + rank.plan.sql + " AS __priority" }.
+
+/** A calculated sort key belonging to the enclosing query's model. */
+pub trait CalculatedRank[Source, Model] {
+    /** Render a trusted scalar plan with the mapper's scope bound at slot one. */
+    (source: Source) calculated_rank(scope: Json, descending: Bool): Ranking.
+}.
+
+/** Keep a scalar subquery parenthesized and bind its operands after the outer scope. */
+scalar_order(source: Deferred, scope: Json, descending: Bool, kind: RankKind): Ranking ->
+    let inner = source.statement([scope]);
+    let plan = {sql: "(" + inner.sql + ")", params: inner.params};
+    Ranking(plan = plan, descending = descending, kind = kind).
+
+/** Integer calculations retain numeric ordering at cursor boundaries. */
+pub impl CalculatedRank[M] for ScalarField[F, S, Int, M] {
+    /** Bind the scope before the expression's own parameters. */
+    (source: ScalarField[F, S, Int, M]) calculated_rank(scope: Json, descending: Bool): Ranking ->
+        scalar_order(source.scalar_operand(), scope, descending, RankInt).
+}.
+
+/** Text calculations use the database collation for sorting and paging. */
+pub impl CalculatedRank[M] for ScalarField[F, S, String, M] {
+    /** Compare cursor values as text, including numeric-looking strings. */
+    (source: ScalarField[F, S, String, M]) calculated_rank(scope: Json, descending: Bool): Ranking ->
+        scalar_order(source.scalar_operand(), scope, descending, RankString).
+}.
+
+/** Boolean calculations sort false before true in ascending order. */
+pub impl CalculatedRank[M] for ScalarField[F, S, Bool, M] {
+    /** Restore the cursor value as a PostgreSQL Boolean when resuming. */
+    (source: ScalarField[F, S, Bool, M]) calculated_rank(scope: Json, descending: Bool): Ranking ->
+        scalar_order(source.scalar_operand(), scope, descending, RankBool).
+}.
+
+/** JSON calculations use PostgreSQL jsonb ordering, including at cursor boundaries. */
+pub impl CalculatedRank[M] for ScalarField[F, S, Json, M] {
+    /** Normalize json inputs to jsonb before ordering and capturing cursor values. */
+    (source: ScalarField[F, S, Json, M]) calculated_rank(scope: Json, descending: Bool): Ranking ->
+        let value = source.scalar_operand().statement([scope]);
+        let plan = {sql: "(" + value.sql + ")::jsonb", params: value.params};
+        Ranking(plan = plan, descending = descending, kind = RankJson).
+}.
+
+/** Draw once per shuffled selection so every window uses the same permutation. */
+pub shuffle_seed(): Int ->
+    case Random.int(Random.entropy()) { {_, seed} -> seed }.
+
+/** Rank a trusted mapped key using a bound seed without changing connection state. */
+pub shuffled(key: String, scope: Json, seed: Int): Ranking ->
+    let plan = {sql: "hashtextextended(" + key + "::text, $2::bigint)", params: [scope, Json.int(seed)]};
+    Ranking(plan = plan, descending = false, kind = RankInt).
+
+/** Slice one-based row numbers independently within each partition. Subtract
+ * the offset before comparing the limit so large offsets cannot overflow.
+ * The generated reverse order compensates for the prepend-based decoder.
+ */
+pub partitioned(source: Statement, limit: Int, offset: Int, reverse: String): Statement ->
+    let skip = "$" + (source.params.length() + 1).to_string() + "::bigint";
+    let take = "$" + (source.params.length() + 2).to_string() + "::bigint";
+    let sql = "SELECT numbered.*, true AS __present FROM (" + source.sql + ") numbered WHERE __position > "
+        + skip + " AND __position - " + skip + " <= " + take + " ORDER BY " + reverse;
+    {sql: sql, params: source.params.concat([Json.int(offset), Json.int(limit)])}.
+
+/** A deferred selection of the first matching row per key. */
+pub struct FirstPer[Scope, Key, Value] {
+    #source: Deferred,
+    #read: (Row, String) -> Result[Value, Error],
+    #descending: Bool,
+    #kind: RankKind,
+    #types: List[{Scope, Key, Value}],
+}.
+
+/** Generated adapter for candidates with a match key, value, sort field and unique tie. */
+pub constructor FirstPer[Scope, Key, Value] {
+    /** Keep the selection unbound until the outer model supplies its authorized scope. */
+    (input: ScalarInput[Value], descending: Bool, kind: RankKind): FirstPer[Scope, Key, Value] ->
+        FirstPer { #source: input.plan, #read: input.read, #descending: descending, #kind: kind, #types: List[{Scope, Key, Value}]() };
+    /** Accept generated candidates that read the original fixed scalar column. */
+    (source: Deferred, descending: Bool, kind: RankKind, read: (Row) -> Result[Value, Error]): FirstPer[Scope, Key, Value] ->
+        FirstPer { #source: source, #read: fixed_reader[Value](read), #descending: descending, #kind: kind, #types: List[{Scope, Key, Value}]() }
+}.
+
+/** Render the candidate query with a trusted mapped outer column. Limit after matching
+ * so a missing row yields NULL and an explicitly NULL value stays selected.
+ */
+pub (source: FirstPer[Scope, Key, Value]) related_rank(field: String, params: List[Json], descending: Bool): Ranking ->
+    let rows = source.#source.statement(params);
+    let direction = if { source.#descending -> " DESC"; _ -> " ASC" };
+    let sql = "(SELECT candidate.__picked FROM (" + rows.sql + ") candidate WHERE candidate.__match = "
+        + field + " ORDER BY candidate.__sort" + direction + ", candidate.__tie ASC LIMIT 1)";
+    let plan = {sql: sql, params: rows.params};
+    Ranking(plan = plan, descending = descending, kind = source.#kind).
+
+/** Build a scalar for a trusted outer field using the same ordering as related_rank.
+ * Generated mappers bind the result to the model that owns the field. */
+pub (source: FirstPer[Scope, Key, Value]) related_scalar(field: String): ScalarQuery[Scope, Value] ->
+    let rows = Deferred((params: List[Json]) -> source.related_rank(field, params, false).plan);
+    ValueSet[Scope, Value]({plan: rows, read: source.#read}).scalar().
+
+/** Convert captured text back to the original comparison domain. */
+cast_for(kind: RankKind): String ->
+    case kind {
+        RankInt -> "::text::numeric";
+        RankReal -> "::text::real";
+        RankDouble -> "::text::double precision";
+        RankString -> "::text";
+        RankBool -> "::text::boolean";
+        RankJson -> "::text::jsonb"
+    }.
+
+/** Order the scalar before the mapped tie-breakers. Reverse NULL placement with direction. */
+pub ordering(priority: Option[Ranking], prefix: String, reverse: Bool): String ->
+    case priority {
+        None -> "";
+        Some(rank) -> prefix + "__priority" + (if { rank.descending != reverse -> " DESC, "; _ -> " ASC, " })
+    }.
+
+/** Compare the bound values by content when a caller rebuilds the same ranking. */
+pub identity(priority: Option[Ranking]): List[String] ->
+    case priority {
+        None -> [];
+        Some(rank) -> [rank.plan.sql, rank.descending.to_string(), cast_for(rank.kind)].concat([value.to_string() | value <- rank.plan.params])
+    }.
+
+/** Capture PostgreSQL's exact representation, preserving NULL separately from empty text. */
+pub read(row: Row): Result[Option[String], Error] ->
+    when { Ok(empty) <- row.bool("__rank_null") } else { Err(reason) -> Err(reason) };
+    when { false <- empty } else { _ -> Ok(None) };
+    when { Ok(value) <- row.string("__rank_text") } else { Err(reason) -> Err(reason) };
+    Ok(Some(value)).
+
+/** Apply the rank boundary before the mapped ties. PostgreSQL orders NULL last
+ * ascending and first descending. Numeric ranks never pass through a float.
+ */
+pub boundary(priority: Option[Ranking], value: Option[String], backward: Bool, ties: Statement): Statement ->
+    when { Some(rank) <- priority } else { _ -> {sql: " WHERE " + ties.sql, params: ties.params} };
+    let decreasing = rank.descending != backward;
+    when { Some(text) <- value } else { _ ->
+        let other = if { decreasing -> "__priority IS NOT NULL OR "; _ -> "" };
+        {sql: " WHERE (" + other + "(__priority IS NULL AND " + ties.sql + "))", params: ties.params}
+    };
+    let cast = cast_for(rank.kind);
+    let slot = "$" + (ties.params.length() + 1).to_string() + cast;
+    let later = if { decreasing -> "__priority < " + slot; _ -> "__priority > " + slot + " OR __priority IS NULL" };
+    let sql = " WHERE (" + later + " OR (__priority = " + slot + " AND " + ties.sql + "))";
+    {sql: sql, params: ties.params.concat([Json.encode(text)])}.

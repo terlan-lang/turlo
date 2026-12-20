@@ -1,0 +1,41 @@
+module middleware.BrowserRoutes.
+
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.http.{Request, Response, Router}.
+import turlo.auth.Auth.
+import turlo.auth.Browser.
+
+login(request: Request, digest: String): Response ->
+    when { Ok(verified) <- Browser.verify(request) }
+    else { Err(response) -> response };
+    when { Ok(credential) <- Auth.credential(digest) }
+    else { _ -> Response().with_status(503).json({error: "auth_unavailable"}) };
+    if {
+        credential.verifies(request.header("authorization")) -> verified.login("editor");
+        _ -> Auth.unauthenticated()
+    }.
+
+me(request: Request): Response ->
+    case Browser.identity(request) {
+        Some(id) -> Response().json({id: id}).with_header("Cache-Control", "no-store");
+        None -> Response().with_status(401).json({error: "unauthenticated"})
+    }.
+
+logout(request: Request): Response ->
+    case Browser.verify(request) {
+        Ok(verified) -> verified.logout();
+        Err(response) -> response
+    }.
+
+challenge(request: Request, digest: String): Response ->
+    case Auth.credential(digest) {
+        Err(_) -> Response().with_status(503).json({error: "auth_unavailable"});
+        Ok(_) -> Browser.challenge(request)
+    }.
+
+pub routes(router: Router, digest: String): Router ->
+    router.get("/browser/session", (request) -> challenge(request, digest))
+        .post("/browser/login", (request) -> login(request, digest))
+        .get("/browser/me", me)
+        .post("/browser/logout", logout).

@@ -1,0 +1,61 @@
+/** Typed, session-bound event delivery from the PostgreSQL broadcast journal. */
+module turlo.live.LiveEvents.
+
+import std.core.{Error, Int, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool}.
+import std.http.{Request, Response, Router, Sse}.
+import turlo.events.Broadcast.Topic.
+import turlo.live.EndpointFunctions.
+import turlo.events.Events.Dispatcher.
+import turlo.events.PostgresBroadcast.Feed.
+
+/** Partition history by generated view property and authorized record key. */
+topic(name: String, key: String): Topic ->
+    Topic(name = Hash.sha256_framed([name, key]), capacity = 2, pending = 1, max_bytes = 8192).
+
+/** Enqueue only the generated public projection in the caller's transaction. */
+pub publish[T](connection: Connection, name: String, key: String, event: T, project: (T) -> Json): Result[Unit, Error] ->
+    when { Ok(feed) <- Feed(topic(name, key), 128) } else { Err(reason) -> Err(reason) };
+    Dispatcher[T]().queued(feed.events[T](connection, project)).dispatch(event).
+
+/** Start at the committed head so a fresh view receives no historical notices. */
+pub head(pool: Pool, name: String, key: String): Option[Int] ->
+    when {
+        true <- key.byte_size() <= 512;
+        Ok(feed) <- Feed(topic(name, key), 128);
+        Ok(value) <- feed.head(pool)
+    } else { _ -> None };
+    Some(value).
+
+/** A new EventSource can resume from the last locally delivered revision. */
+cursor(request: Request, floor: Int): Option[Int] ->
+    let raw = case request.header("last-event-id") {
+        Some(id) -> id;
+        None -> case request.query("since") { Some(value) -> value; None -> floor.to_string() }
+    };
+    when { Some(n) <- Int.from_string(raw); true <- n >= floor } else { _ -> None };
+    Some(n).
+
+/** Send one finite SSE response. EventSource reconnects with the last accepted ID.
+ * A retention gap advances the cursor silently instead of replaying stale confirmations. */
+receive(request: Request, name: String, authorize: (Request, String) -> Option[Pool]): Response ->
+    when {
+        Some({key, floor}) <- EndpointFunctions.channel_key(request, name);
+        Some(position) <- cursor(request, floor);
+        Some(pool) <- authorize(request, key);
+        Ok(feed) <- Feed(topic(name, key), 128)
+    } else { _ -> Response.text("Unavailable", 403) };
+    case feed.next_after(pool, position) {
+        Err(_) -> Response.text("Unavailable", 503);
+        Ok(None) -> Sse.response([Sse.data("{}").with_name("idle").with_id(position.to_string()).with_retry_ms(750)]);
+        Ok(Some(item)) -> Sse.response([Sse.data(item.frame).with_id(item.revision.to_string()).with_retry_ms(100)])
+    }.
+
+/** Mount a generated channel with application authorization on every delivery. */
+pub mount(router: Router, name: String, authorize: (Request, String) -> Option[Pool]): Router ->
+    router.get("/_turlo/channel/" + name + "/:binding", (request: Request) ->
+        receive(request, name, authorize).with_header("Cache-Control", "private, no-store")).

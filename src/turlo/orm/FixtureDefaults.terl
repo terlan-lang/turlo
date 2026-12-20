@@ -1,0 +1,27 @@
+/** Application-local clock and password encoding for test and seed data. */
+module turlo.orm.FixtureDefaults.
+
+import std.crypto.Password.
+import turlo.orm.Temporal.ReferenceTime.
+
+/** One sampled clock and an encoder. Keep the plaintext out of this value. */
+pub struct FixtureDefaults { clock: ReferenceTime, #encode: (String) -> String }.
+
+/** Resolve defaults when starting a fixture sequence. */
+pub constructor FixtureDefaults {
+    /** Sample the system clock and use the standard password encoder. */
+    (): FixtureDefaults ->
+        FixtureDefaults { clock: ReferenceTime(), #encode: (plain: String) -> Password.hash(plain) };
+    /** Use a fixed test instant with the standard password encoder. */
+    (clock: ReferenceTime): FixtureDefaults ->
+        FixtureDefaults { clock: clock, #encode: (plain: String) -> Password.hash(plain) };
+    /** Use the application's clock sample and password encoder. */
+    (clock: ReferenceTime, encode: (String) -> String): FixtureDefaults ->
+        FixtureDefaults { clock: clock, #encode: encode }
+}.
+
+/** Encode a caller-supplied test credential. Call once before making a
+ * batch to reuse its hash. A sequence seed never supplies password salts. */
+pub (defaults: FixtureDefaults) password(plain: String): String ->
+    let encode = defaults.#encode;
+    encode(plain).

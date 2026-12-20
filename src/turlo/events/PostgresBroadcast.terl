@@ -1,0 +1,276 @@
+/** Ordered, bounded PostgreSQL replay and independent live delivery to each server. */
+module turlo.events.PostgresBroadcast.
+
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.core.Int.
+import std.http.{Request, Response, Router, Sse, WebSocket}.
+import std.system.Process.
+import turlo.routing.Middleware.RequestFilter.
+import turlo.routing.RouterFilters.RouterFilters.
+import std.data.Json.JsonEncodable.
+import std.db.Postgres.{Connection, Pool, Row, transaction}.
+import turlo.events.Broadcast.Topic.
+import std.http.Router.Handler.
+import turlo.events.Events.EventQueue.
+import turlo.database.PostgresSessions.
+import turlo.orm.Locks.{RowLock, ForUpdate, SkipLocked}.
+import turlo.orm.ReadModels.{Relation, SkipDuplicate, ScopedUpdates, Upsert}.
+import turlo.orm.Subqueries.Statement.
+import turlo.queue.Queue.{Idle, Outcome, Processed, WorkerExpired, WorkSource}.
+import turlo.runtime.Work.Budget.
+
+/** Invalid topic, limits, cursor or instance identity. */
+pub type InvalidFeed.
+/** A public payload exceeds the transport budget including JSON and SSE framing. */
+pub type OversizedPublication.
+/** A publication or checkpoint failed to persist. */
+pub type BroadcastStorageError.
+/** One server-controlled channel with a fixed retained history depth. */
+pub struct Feed { #topic: Topic, #retain: Int }.
+/** Revision numbers are scoped to a topic. A reset requires an authoritative snapshot. */
+pub struct Publication { revision: Int, frame: String, reset: Bool }.
+
+/** Construct a bounded feed used by publishers, readers and relays. */
+pub constructor Feed {
+    /** Require a nonempty topic, space for SSE framing and a relay connection, and positive retention. */
+    (topic: Topic, retain: Int): Result[Feed, Error] ->
+        if {
+            topic.name.trim() == "" or topic.name.trim() != topic.name or topic.name.byte_size() > 256
+                or topic.max_bytes < 128 or topic.capacity < 2 or topic.pending < 1 or retain < 1 ->
+                Err(Error(InvalidFeed, "Invalid broadcast topic or history limit"));
+            _ -> Ok(Feed { #topic: topic, #retain: retain })
+        }
+}.
+
+/** Allocate a revision under the topic row lock. Concurrent writers cannot publish a
+ * later revision before this transaction commits. Rollback returns the number.
+ */
+next_revision(connection: Connection, name: String): Result[Int, Error] ->
+    let topics = Relation[Publication]("turlo_topics");
+    let revision = topics.integer("revision");
+    let advance = Upsert(topics, [topics.text("topic").set(name)], [revision.set(1)], [revision.increment_by(1)]);
+    case advance.returning_in(connection, topics.fields(["revision"]), (row: Row) -> row.int("revision")) {
+        Err(reason) -> Err(reason);
+        Ok(Some(number)) -> Ok(number);
+        Ok(None) -> Err(Error(BroadcastStorageError, "Missing topic revision"))
+    }.
+
+/** Write a public projection in the same transaction as the application change.
+ * Propagate errors to the caller's transaction. The decimal string preserves all
+ * 64 bits in browser clients. Each retained frame contains exactly one JSON line.
+ */
+pub (source: Feed) publish_in(connection: Connection, payload: JsonEncodable): Result[Int, Error] ->
+    let topic = source.#topic;
+    when { Ok(revision) <- next_revision(connection, topic.name) } else { Err(reason) -> Err(reason) };
+    let frame = Json.encode({revision: revision.to_string(), data: Json.encode(payload)}).to_string();
+    when { true <- frame.byte_size() + 8 <= topic.max_bytes }
+    else { _ -> Err(Error(OversizedPublication, "Broadcast frame too large")) };
+    let frames = Relation[Publication]("turlo_frames");
+    let channel = frames.text("topic");
+    let number = frames.integer("revision");
+    let obsolete = frames.scoped(channel.equal_to(topic.name)).filter(number.at_most(revision - source.#retain));
+    let edits = [channel.set(topic.name), number.set(revision), frames.text("frame").set(frame)];
+    case frames.insert_pruning_in(connection, edits, obsolete) {
+        Ok(1) -> Ok(revision);
+        Ok(_) -> Err(Error(BroadcastStorageError, "Missing broadcast frame"));
+        Err(reason) -> Err(reason)
+    }.
+
+/** A projection bound to the caller's transaction. Dispatch it before returning from that transaction. */
+pub struct BroadcastEvent[T] { #source: Feed, #connection: Connection, #project: (T) -> Json }.
+
+/** Select fields exposed to subscribers. Pass this adapter to Dispatcher.queued. */
+pub (source: Feed) events[T](connection: Connection, project: (T) -> Json): BroadcastEvent[T] ->
+    BroadcastEvent { #source: source, #connection: connection, #project: project }.
+
+/** Append the projected event to the current transaction. */
+pub impl EventQueue[T] for BroadcastEvent[T] {
+    /** A rollback removes the event, its allocated revision and any retention changes. */
+    (target: BroadcastEvent[T]) enqueue(event: T): Result[Unit, Error] ->
+        let project = target.#project;
+        let source = target.#source;
+        case source.publish_in(target.#connection, project(event)) {
+            Ok(_) -> Ok(Unit);
+            Err(reason) -> Err(reason)
+        }.
+}.
+
+/** A missing topic starts at zero. A missing successor requires a snapshot. */
+resume(cursor: Int, head: Int, frame: String): Option[Publication] ->
+    if {
+        cursor == head -> None;
+        cursor > head or frame == "" -> let reset = Json.encode({revision: head.to_string(), reset: true}).to_string();
+            Some(Publication(revision = head, frame = reset, reset = true));
+        _ -> Some(Publication(revision = cursor + 1, frame = frame, reset = false))
+    }.
+
+/** Read the head and exact successor together. Never skip over a pruned frame.
+ * The largest cursor can only be current or ahead, so avoid incrementing it. */
+read_next(topic: String, cursor: Int, read: (Statement) -> Result[Option[Row], Error]): Result[Option[Publication], Error] ->
+    let topics = Relation[Publication]("turlo_topics");
+    let frames = Relation[Publication]("turlo_frames");
+    let channel = topics.text("topic");
+    let successor = case cursor.checked_add(1) { Some(next) -> next; None -> cursor };
+    let matching = frames.scoped(frames.text("topic").same_as(channel)).filter(frames.integer("revision").equal_to(successor));
+    let fields = topics.fields(["revision"]).with_first_or("frame", matching, frames.text("frame"), "");
+    let plan = fields.statement(topics.scoped(channel.equal_to(topic)));
+    when {
+        Ok(Some(row)) <- read(plan);
+        Ok(head) <- row.int("revision");
+        Ok(frame) <- row.string("frame")
+    } else { Err(reason) -> Err(reason); Ok(None) -> Ok(resume(cursor, 0, "")) };
+    Ok(resume(cursor, head, frame)).
+
+/** Read the latest committed revision. An unpublished topic starts at zero.
+ * Storage failures remain distinguishable from an empty topic. */
+pub (source: Feed) head(pool: Pool): Result[Int, Error] ->
+    let topics = Relation[Publication]("turlo_topics");
+    let query = topics.scoped(topics.text("topic").equal_to(source.#topic.name));
+    case topics.fields(["revision"]).first(pool, query, (row) -> row.int("revision")) {
+        Ok(Some(revision)) -> Ok(revision);
+        Ok(None) -> Ok(0);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Resume an authorized reader at an exclusive cursor. Start at zero.
+ * A reset frame tells the reader to reload a snapshot and its corresponding cursor.
+ */
+pub (source: Feed) next_after(pool: Pool, cursor: Int): Result[Option[Publication], Error] ->
+    if {
+        cursor < 0 -> Err(Error(InvalidFeed, "Negative broadcast revision"));
+        _ -> read_next(source.#topic.name, cursor, (plan) -> PostgresSessions.query_one(pool, plan.sql, plan.params))
+    }.
+
+/** A transport or test double representing one instance's local fan-out. */
+pub trait FrameSink[Target] {
+    /** Acknowledge only after the server accepts the complete frame. */
+    (target: Target) deliver(item: Publication, budget: Budget): Result[Unit, Error].
+}.
+
+/** Serialize deliveries per server and topic. An unavailable transport leaves the cursor unchanged. */
+forward(connection: Connection, topic: String, instance: String, sink: FrameSink, budget: Budget): Result[Bool, Error] ->
+    let relays = Relation[Publication]("turlo_relays");
+    let channel = relays.text("topic");
+    let server = relays.text("instance");
+    let query = relays.scoped(channel.equal_to(topic)).filter(server.equal_to(instance));
+    when {
+        Ok(_) <- PostgresSessions.limit_work(connection, budget);
+        Ok(_) <- relays.insert_in(connection, [channel.set(topic), server.set(instance)], conflict = SkipDuplicate);
+        Ok(found) <- relays.fields(["revision"]).first_locked(RowLock(connection, ForUpdate, SkipLocked), query, (row) -> row.int("revision"))
+    } else { Err(reason) -> Err(reason) };
+    when { Some(cursor) <- found } else { None -> Ok(false) };
+    when { Ok(next) <- read_next(topic, cursor, (plan) -> PostgresSessions.one(connection, plan.sql, plan.params)) }
+    else { Err(reason) -> Err(reason) };
+    when { Some(item) <- next } else { None -> Ok(false) };
+    when {
+        Ok(_) <- sink.deliver(item, budget);
+        Ok(_) <- PostgresSessions.limit_work(connection, budget)
+    } else { Err(reason) -> Err(reason) };
+    case query.update_in(connection, [relays.integer("revision").set(item.revision)]) {
+        Ok(1) -> Ok(true);
+        Ok(_) -> Err(Error(BroadcastStorageError, "Lost relay cursor"));
+        Err(reason) -> Err(reason)
+    }.
+
+/** Deliver at most one committed frame for this stable instance name. False means
+ * caught up or locked. A crash after acceptance can repeat the same revision.
+ */
+pub (source: Feed) relay(pool: Pool, instance: String, sink: FrameSink, budget: Budget): Result[Bool, Error] ->
+    if {
+        instance.trim() == "" or instance.trim() != instance -> Err(Error(InvalidFeed, "Invalid relay instance"));
+        _ -> transaction[Bool](pool, (connection) -> forward(connection, source.#topic.name, instance, sink, budget))
+    }.
+
+/** Serve one missed revision after rechecking the reader filter. A reset requires a
+ * snapshot. A 204 means caught up at the time of the read. Never cache private frames.
+ */
+pub (source: Feed) catch_up(request: Request, database: Result[Pool, Error]): Response ->
+    let base = Response().with_header("Cache-Control", "private, no-store");
+    when { Some(raw) <- request.query("since"); Some(cursor) <- Int.from_string(raw); true <- cursor >= 0 }
+    else { _ -> base.with_status(422).json({error: "invalid_cursor"}) };
+    when { Ok(pool) <- database; Ok(next) <- source.next_after(pool, cursor) }
+    else { _ -> base.with_status(503).json({error: "unavailable"}) };
+    case next {
+        None -> base.with_status(204);
+        Some(item) -> case Json.parse(item.frame) {
+            Ok(document) -> base.json(document);
+            Err(_) -> base.with_status(503).json({error: "invalid_frame"})
+        }
+    }.
+
+
+/** The live transport could not confirm publication. Retry the same revision. */
+pub type RelayUnavailable.
+/** Node 24 WebSocket transport. Supply a trusted fixed /publish URL and service token.
+ * The bundled adapter runs in the application root with a ten-second process timeout.
+ */
+pub struct SocketSink { url: String, token: String }.
+
+/** Send a single publication through the local server's guarded publisher socket. */
+pub impl FrameSink for SocketSink {
+    /** Keep credentials and payload off the command line. Require an exact echo before acknowledging. */
+    (sink: SocketSink) deliver(item: Publication, budget: Budget): Result[Unit, Error] ->
+        let input = Json.encode({url: sink.url, token: sink.token, frame: item.frame}).to_string();
+        let remaining = budget.remaining_ms();
+        when { true <- remaining > 0 } else { _ -> Err(Error(WorkerExpired, "Relay deadline exceeded")) };
+        let timeout = if { remaining < 10000 -> remaining; _ -> 10000 };
+        let command = Process.command("node").with_arguments(["vendor/turlo/scripts/Publish.mjs"])
+            .with_stdin(input).without_environment(["TERLAN_DATABASE_URL", "TURLO_RELAY_TOKEN"])
+            .with_timeout_ms(timeout).with_output_limit_bytes(4096);
+        when { Ok(output) <- command.run(); 0 <- output.status; true <- output.stdout.trim() == "accepted" }
+        else { _ -> Err(Error(RelayUnavailable, "Broadcast relay did not confirm publication")) };
+        Ok(Unit).
+}.
+
+/** A deterministic test double that acknowledges only an expected journal publication. */
+pub struct ExpectedFrame { frame: String }.
+
+/** Verify the exact serialized output without opening a network connection. */
+pub impl FrameSink for ExpectedFrame {
+    /** Mismatches behave like delivery failures and leave the instance cursor unchanged. */
+    (sink: ExpectedFrame) deliver(item: Publication, _budget: Budget): Result[Unit, Error] ->
+        if { item.frame == sink.frame -> Ok(Unit); _ -> Err(Error(RelayUnavailable, "Unexpected broadcast frame")) }.
+}.
+
+/** Bind a stable server identity to a local WebSocket publisher for Queue.Worker. */
+pub struct Relay { source: Feed, pool: Pool, instance: String, sink: SocketSink }.
+
+/** Reuse the queue worker's delay, retry, stop and deadline policies for live fan-out. */
+pub impl WorkSource for Relay {
+    /** Acknowledge one accepted frame or report an idle instance. */
+    (relay: Relay) poll(budget: Budget, _attempt: Int): Result[Outcome, Error] ->
+        let source = relay.source;
+        case source.relay(relay.pool, relay.instance, relay.sink, budget) {
+            Ok(true) -> Ok(Processed);
+            Ok(false) -> Ok(Idle);
+            Err(reason) -> Err(reason)
+        }.
+}.
+
+/** A private feed with separate application policies for subscribers and relay workers. */
+pub struct PrivateFeed { #source: Feed, #readers: Router, #publishers: Router }.
+
+/** Apply both policies before mounting any endpoint. Scope the credentials to this topic. */
+pub (source: Feed) authorize(readers: RequestFilter, publishers: RequestFilter): PrivateFeed ->
+    PrivateFeed { #source: source, #readers: Router().filter(readers), #publishers: Router().filter(publishers) }.
+
+/** Register read-only /socket and /events, authorized /changes?since=N, and a separate
+ * /publish socket for a trusted worker. Open the pool only for authorized catch-up reads.
+ */
+pub (channel: PrivateFeed) mount(router: Router, prefix: String, changes: Handler): Router ->
+    let source = channel.#source;
+    let topic = source.#topic;
+    let feed = Sse.endpoint(topic.pending, topic.max_bytes).subscribe(topic.name, topic.capacity);
+    let socket = WebSocket.endpoint(topic.pending, topic.max_bytes).broadcast(
+        topic.name, topic.capacity, (_frame: String) -> "");
+    let publisher = WebSocket.endpoint(topic.pending, topic.max_bytes).broadcast(
+        topic.name, topic.capacity, (frame: String) -> frame);
+    let read = channel.#readers;
+    let write = channel.#publishers;
+    let subscriptions = read.sse("/events", feed).websocket("/socket", socket)
+        .get("/changes", changes);
+    let publications = write.websocket("/publish", publisher);
+    router.group(prefix, (_routes) -> subscriptions).group(prefix, (_routes) -> publications).

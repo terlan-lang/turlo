@@ -1,0 +1,172 @@
+#!/usr/bin/env -S terlc run
+/** Compare scoped expressions to the full report on PostgreSQL and a borrowed transaction. */
+import inventory.Product.
+import inventory.Availability.display.
+import inventory.StockMargin.margins.
+import inventory.StockFlags.flags.
+import inventory.StockLabels.labels.
+import inventory.Reports.{scoped_stock, stock}.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Pool, Connection, execute, transaction}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{QueryEvents, ExecutedQuery, QueryListener}.
+
+type Undo.
+type Unexpected.
+struct Trace { path: String }.
+
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** Input values must stay in bindings and the trusted scope must enclose the OR. */
+checked(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Trace(path = path));
+    let products = Product.bind(pool, "report-order").observing(events);
+    when {
+        Ok([first, last]) <- stock("report-order", 1, "Sam's bolt", 0);
+        Ok([a, b]) <- scoped_stock(products, 1, "Sam's bolt", 0);
+        Some(large) <- a.value;
+        Some(small) <- b.value;
+        true <- a.key == first.warehouse and a.count == first.lines and large.text() == first.units;
+        true <- b.key == last.warehouse and b.count == last.lines and small.text() == last.units;
+        true <- large.text() == "10000000000000000000" and small.text() == "9";
+        Ok(sql) <- File.read_text(path);
+        true <- sql.starts_with("4 SELECT ") and sql.split("\n").length() == 2;
+        true <- not sql.contains("Sam's bolt") and not sql.contains("report-order");
+        true <- sql.contains("HAVING sum((quantity)::numeric) >= $4::bigint");
+        true <- sql.contains("ORDER BY sum((quantity)::numeric) ASC NULLS FIRST, warehouse DESC")
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Sort by a different aggregate, retain prior ordering through HAVING and break ties by key. */
+composed(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma");
+    let quantity = Product.field_quantity();
+    let distinct = Product.field_description().distinct_count();
+    let tied = Product.field_warehouse().distinct_count();
+    let groups = products.query().group_by(Product.column_warehouse());
+    let ordered = groups.order_by(distinct).having_count_at_least(2).having(quantity.sum().at_least(10));
+    when {
+        Ok([low, high]) <- ordered.select(quantity.mean());
+        true <- low.key == "main" and low.value == Some(5.0) and high.key == "west" and high.value == Some(5.5);
+        Ok([a, b]) <- groups.order_by(quantity.total(), descending = true).select(distinct);
+        true <- a.value == 1 and b.value == 0;
+        Ok([first, last]) <- groups.order_by(tied).count();
+        true <- first.key == "main" and last.key == "west";
+        Ok([larger, smaller]) <- groups.order_by(tied).order_by(quantity.mean(), descending = true).count();
+        true <- larger.key == "west" and smaller.key == "main";
+        Ok([original, _]) <- groups.count();
+        true <- original.key == "main";
+        Ok([only]) <- scoped_stock(products, 5, "missing", 11);
+        true <- only.key == "west";
+        Ok([_, exception]) <- scoped_stock(products, 6, "b", 0);
+        true <- exception.key == "main";
+        Ok([]) <- scoped_stock(products, 20, "Sam's bolt", 0);
+        Ok([north]) <- scoped_stock(Product.bind(pool, "alpha"), 20, "Sam's bolt", 0);
+        Ok([south]) <- scoped_stock(Product.bind(pool, "beta"), 20, "Sam's bolt", 0);
+        Some(zero) <- north.value;
+        Some(nine) <- south.value
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    zero.text() == "0" and nine.text() == "9".
+
+/** Only the borrowed transaction sees the temporary change in rank. */
+borrowed(connection: Connection, pool: Pool): Result[Unit, Error] ->
+    when {
+        Ok(1) <- execute(connection, "UPDATE products SET quantity = 20 WHERE project = 'gamma' AND code = 'b'", []);
+        Ok([inside, _]) <- scoped_stock(Product.bind(connection, "gamma"), 0, "missing", 0);
+        Ok([outside, _]) <- scoped_stock(Product.bind(pool, "gamma"), 0, "missing", 0);
+        true <- inside.key == "main" and outside.key == "west"
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Transaction scope")) };
+    Err(Error(Undo, "rollback")).
+
+/** Verify independent parameter positions and the difference between empty and missing text. */
+conditional(): Bool ->
+    when {
+        Ok([a, b, _, d]) <- display("gamma", "owner's default", true, 0);
+        true <- a.label == "" and a.units == 5 and b.label == "owner's default" and d.units == 6;
+        Ok([first, _, _, last]) <- display("gamma", "unlisted", false, -1);
+        true <- first.units == -1 and last.units == -1 and last.label == "unlisted";
+        Ok([]) <- display("missing", "unknown", true, 0)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Exercise repeated parameters, a computed threshold and checked bigint overflow. */
+calculated(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    let margin = Product.field_quantity().minus(4);
+    when {
+        Ok([a, b, c, d]) <- margins("gamma", 4, 12, 1);
+        true <- a.code == "a" and a.units == 12 and b.units == 12 and c.units == 12 and d.units == 24;
+        Ok([only]) <- margins("gamma", 4, 12, 2);
+        Ok([{code, Some(units)}]) <- rows.filter(margin.at_least(2)).select(Product.column_code(), margin.times(12));
+        true <- only.code == code and only.units == units;
+        Ok([]) <- margins("absent", 4, 12, 1);
+        Err(_) <- margins("gamma", 0, 5000000000000000000, 0)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Match the ORM's treatment of unknown predicates without dropping outer rows. */
+flags_match(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    when {
+        Ok([a, b, c, d]) <- flags("gamma", 6, "%", true);
+        true <- a.code == "a" and not a.missing and a.matches and not a.stocked;
+        true <- b.missing and not b.matches and d.stocked and d.missing;
+        Ok(matches) <- rows.select_match(Product.column_code(), Product.field_description().like("%"));
+        true <- matches == [{a.code, a.matches}, {b.code, b.matches}, {c.code, c.matches}, {d.code, d.matches}];
+        Ok([disabled, _, _, _]) <- flags("gamma", 5, "%", false);
+        true <- disabled.stocked and not disabled.matches;
+        Ok([]) <- flags("missing", 0, "%", true)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Compare bound label normalization and character counts with the scoped mapper. */
+labels_match(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    let fallback = "  Café's  ";
+    let label = Product.field_description().coalesce(fallback).trim().lowercase();
+    when {
+        Ok([empty, b, c, d]) <- labels("gamma", fallback, 0);
+        true <- empty.code == "a" and empty.label == "" and empty.letters == 0;
+        true <- b.label == "café's" and b.letters == 6;
+        Ok(filtered) <- labels("gamma", fallback, 6);
+        true <- filtered == [b, c, d];
+        Ok(mapped) <- rows.filter(label.length().at_least(6))
+            .select(Product.column_code(), label.and_select(label.length()));
+        true <- mapped == [{item.code, {Some(item.label), Some(item.letters)}} | item <- filtered];
+        false <- mapped == [{item.code, {Some(item.label), Some(item.letters)}} | item <- [b, c, empty]];
+        Ok([]) <- labels("gamma", fallback, 7);
+        Ok([]) <- labels("missing", fallback, 0)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+run(pool: Pool, path: String): Bool ->
+    assert(checked(pool, path));
+    assert(conditional());
+    assert(calculated(pool));
+    assert(flags_match(pool));
+    assert(labels_match(pool));
+    assert(composed(pool));
+    when { Err(reason) <- transaction[Unit](pool, (connection) -> borrowed(connection, pool)) }
+    else { _ -> false };
+    reason.code == Undo and composed(pool).
+
+verify(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-scoped-report")
+    } else { _ -> false };
+    let passed = run(pool, root + "/query");
+    Directory.remove_all(root) == Ok(Unit) and passed.
+
+assert(verify());
+println("Scoped report totals, numeric ordering, bindings, listeners and transaction visibility passed").

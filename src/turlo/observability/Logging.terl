@@ -1,0 +1,81 @@
+/** Application-local structured logging for public operations and redacted incidents. */
+module turlo.observability.Logging.
+
+import std.collections.List.
+import std.core.{Option, Unit}.
+import std.core.Option.{None, Some}.
+import std.service.Context.
+import turlo.http.Failures.{Incident, Reporter}.
+
+/** A normal application checkpoint. */
+pub type Info.
+/** A nonfatal application warning. */
+pub type Warning.
+/** A server failure reported by a failure policy. */
+pub type ServerFailure.
+/** Closed log levels available to a handler. */
+pub type Level = Info | Warning | ServerFailure.
+
+/** A public operation label, host request identity and optional sanitized HTTP failure. */
+pub struct Entry { level: Level, operation: String, request_id: String, incident: Option[Incident] }.
+
+/** A synchronous filter or destination for an application log. */
+pub trait LogHandler[Handler] {
+    /** Call next once to forward the record. Omit the call to filter it.
+     * Keep delivery bounded and avoid recursive logging. */
+    (handler: Handler) handle(entry: Entry, next: (Entry) -> Unit): Unit.
+}.
+
+/** A chain of registered handlers with the outermost first. */
+pub struct Logger { #handlers: List[(Entry, (Entry) -> Unit) -> Unit] }.
+
+/** Begin a logger without any implicit destination. */
+pub constructor Logger {
+    /** An empty logger discards records. */
+    (): Logger -> Logger { #handlers: [] }
+}.
+
+/** Wrap existing handlers. The most recently installed handler runs first. */
+pub (logger: Logger) wrap(handler: LogHandler): Logger ->
+    let forward = ((entry: Entry, next: (Entry) -> Unit) -> handler.handle(entry, next));
+    Logger { #handlers: [forward].concat(logger.#handlers) }.
+
+/** Place the next package's handlers outside the previous ones. */
+pub (logger: Logger) then(next: Logger): Logger ->
+    Logger { #handlers: next.#handlers.concat(logger.#handlers) }.
+
+/** A bound continuation waiting for a record. */
+type Forward = (Entry) -> Unit.
+
+/** End a chain that has no further destinations. */
+discard(_entry: Entry): Unit -> Unit.
+
+/** Bind each continuation before delivery. The handler controls forwarding. */
+chain(handlers: List[(Entry, (Entry) -> Unit) -> Unit]): Forward ->
+    when { [handle | rest] <- handlers } else { _ -> discard };
+    let next = chain(rest);
+    (entry: Entry) -> handle(entry, next).
+
+/** Deliver through the application's own wrappers. */
+send(handlers: List[(Entry, (Entry) -> Unit) -> Unit], entry: Entry): Unit ->
+    let emit = chain(handlers);
+    emit(entry).
+
+/** Capture the host request identity when available, including unsampled requests. */
+checkpoint(logger: Logger, level: Level, operation: String): Unit ->
+    let id = case Context.current() { Some(current) -> current.request_id; None -> "" };
+    send(logger.#handlers, Entry(level = level, operation = operation, request_id = id, incident = None)).
+
+/** Record a fixed operation name. Never pass raw user input. */
+pub (logger: Logger) info(operation: String): Unit -> checkpoint(logger, Info, operation).
+
+/** Record a recoverable condition using a fixed public label. */
+pub (logger: Logger) warning(operation: String): Unit -> checkpoint(logger, Warning, operation).
+
+/** Preserve the original request identity supplied by the reporting policy. */
+pub impl Reporter for Logger {
+    /** Forward a server incident without exposing the raw error or request. */
+    (logger: Logger) report(event: Incident): Unit ->
+        send(logger.#handlers, Entry(level = ServerFailure, operation = event.operation,
+            request_id = event.request_id, incident = Some(event))).
+}.

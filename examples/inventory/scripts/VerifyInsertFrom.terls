@@ -1,0 +1,182 @@
+#!/usr/bin/env -S terlc run
+/** Insert from typed, deferred source columns on the destination connection. */
+import inventory.{Delivery, Product, Specification, Stock, Warehouse}.
+import inventory.Delivery.DeliveryFrom.
+import inventory.Product.{NewProduct, ProductFrom}.
+import inventory.Stock.StockFrom.
+import inventory.Specification.SpecificationFrom.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+struct Trace { path: String }.
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+type Undo.
+
+report(text: String): Bool ->
+    _ <- println(text);
+    false.
+
+/** A borrowed transaction can select rows invisible to a second connection. */
+rollback(connection: Connection): Result[Unit, Error] ->
+    let products = Product.bind(connection, "copy");
+    let specs = Specification.bind(connection, "copy");
+    let mapping = SpecificationFrom(Product.source_code(), Product.source_code(), Product.source_warehouse());
+    when {
+        Ok(_) <- products.create(NewProduct("pending", "north"));
+        Ok(1) <- specs.insert_from(Product.rows([Product.by_code("pending")]), mapping);
+        Ok(Some(saved)) <- specs.find("pending");
+        true <- saved.value.product == "pending" and saved.value.note == "north"
+    } else { _ -> Err(Error(Undo, "unexpected transaction state")) };
+    Err(Error(Undo, "rollback")).
+
+/** Preserve native instants when selecting from a model with formatted reads. */
+timestamps(pool: Pool): Bool ->
+    let deliveries = Delivery.bind(pool, "copy");
+    let columns = DeliveryFrom(Warehouse.source_created_at()).with_received_at(Warehouse.source_updated_at().as_optional());
+    let projection = Delivery.column_sent_at().and_select(Delivery.column_received_at());
+    when {
+        Ok(Some(place)) <- Warehouse.bind(pool, "copy").find("north");
+        Ok(1) <- deliveries.insert_from(Warehouse.rows([Warehouse.by_depot("north")]), columns);
+        Ok([{sent, Some(received)}]) <- deliveries.query().select(projection)
+    } else { _ -> false };
+    sent == place.value.created_at and received == place.value.updated_at.
+
+/** Reuse the same source twice and preserve SQL NULL separately from defaults. */
+optional(pool: Pool): Bool ->
+    let items = Product.bind(pool, "copy");
+    let mapping = ProductFrom(Product.source_warehouse(), Product.source_warehouse())
+        .with_description(Product.source_description()).with_quantity(Product.source_revision())
+        .with_quantity(Product.source_quantity());
+    when {
+        Ok(1) <- items.insert_from(Product.rows([Product.by_code("mug")]), mapping);
+        Ok(Some(copied)) <- items.find("north");
+        true <- copied.value.description == Some("blue") and copied.value.quantity == 5;
+        Ok(1) <- items.insert_from(Product.rows([Product.by_code("cup")]), mapping);
+        Ok(Some(empty)) <- items.find("south");
+        true <- empty.value.description == None and empty.value.quantity == 0;
+        Err(reason) <- transaction[Unit](pool, rollback);
+        true <- reason.message == "rollback";
+        Ok(None) <- items.find("pending");
+        Ok(None) <- Specification.bind(pool, "copy").find("pending")
+    } else { Err(reason) -> report(reason.message); _ -> report("Unexpected optional column or transaction result") };
+    true.
+
+/** Verify bound predicates, one event, identity defaults and atomic conflicts. */
+copy(pool: Pool, path: String): Bool ->
+    let places = Warehouse.bind(pool, "copy");
+    let products = Product.bind(pool, "copy");
+    let stock = Stock.bind(pool, "copy");
+    let observed = stock.observing(QueryEvents().listen(Trace(path = path)));
+    let mapping = StockFrom(Product.source_code(), Product.source_warehouse());
+    let source = Product.rows([Product.field_quantity().greater_than(0), Product.by_warehouse("north")]);
+    when {
+        Ok(_) <- places.create(NewWarehouse("north", "North"));
+        Ok(_) <- places.create(NewWarehouse("south", "South"));
+        Ok(_) <- products.create(NewProduct("mug", "north").with_quantity(5).with_description(Some("blue")));
+        Ok(_) <- products.create(NewProduct("cup", "south").with_quantity(0).with_description(None));
+        Ok(_) <- products.create(NewProduct("plate", "north").with_quantity(3));
+        Ok(_) <- Warehouse.bind(pool, "elsewhere-copy").create(NewWarehouse("north", "Other"));
+        Ok(_) <- Product.bind(pool, "elsewhere-copy").create(NewProduct("other", "north").with_quantity(4));
+        Ok(2) <- observed.insert_from(source, mapping);
+        Ok(log) <- File.read_text(path);
+        [_, ""] <- log.split("\n");
+        true <- log.starts_with("3 INSERT INTO public.stock_locations (project, product_code, warehouse_code) SELECT $1, code, warehouse FROM public.products WHERE project = $1");
+        false <- log.contains("north") or log.contains("copy");
+        Ok(2) <- stock.query([Stock.by_warehouse("north"), Stock.by_revision(1)]).count();
+        Ok(0) <- stock.insert_from(Product.rows([Product.by_code("missing")]), mapping);
+        Err(_) <- stock.insert_from(Product.rows(), mapping);
+        Ok(0) <- stock.query([Stock.by_product("cup")]).count();
+        Ok(2) <- stock.query().count()
+    } else { Err(reason) -> report(reason.message); _ -> report("Unexpected scoped insert result") };
+    optional(pool) and timestamps(pool).
+
+/** Compose two filtered sources and roll back both destination statements. */
+composed(connection: Connection, path: String): Result[Unit, Error] ->
+    let events = QueryEvents().listen(Trace(path = path));
+    let products = Product.bind(connection, "summary").observing(events);
+    let specs = Specification.bind(connection, "summary").observing(events);
+    let positive = Product.rows([Product.field_quantity().greater_than(0)]);
+    let places = Warehouse.rows([Warehouse.by_label("North")]);
+    let pairs = positive.join(Product.source_warehouse(), places, Warehouse.source_depot());
+    let code = pairs.left(Product.source_code());
+    let mapping = SpecificationFrom(code, code, pairs.right(Warehouse.source_label()));
+    let totals = pairs.group_by(pairs.right(Warehouse.source_depot()));
+    let summary = ProductFrom(totals.key(), totals.key()).with_quantity(totals.sum(pairs.left(Product.source_quantity())));
+    when {
+        Ok(2) <- specs.insert_from(pairs, mapping);
+        Ok(Some(saved)) <- Specification.bind(connection, "summary").find("mug");
+        true <- saved.value.note == "North";
+        Ok(1) <- products.insert_from(totals, summary);
+        Ok(Some(total)) <- Product.bind(connection, "summary").find("north");
+        true <- total.value.quantity == 8
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Undo, "unexpected composed insert")) };
+    Err(Error(Undo, "rollback composed")).
+
+/** Probe duplicate destination keys, count aggregation, empty sources and listener SQL. */
+compositions(pool: Pool, path: String): Bool ->
+    let items = Product.bind(pool, "summary");
+    let specs = Specification.bind(pool, "summary");
+    let places = Warehouse.bind(pool, "summary");
+    let groups = Product.rows().group_by(Product.source_warehouse());
+    let counts = ProductFrom(groups.key(), groups.key()).with_quantity(groups.count());
+    let pairs = Product.rows().join(Product.source_warehouse(), Warehouse.rows(), Warehouse.source_depot());
+    let key = pairs.left(Product.source_code());
+    let mapping = SpecificationFrom(key, key, pairs.right(Warehouse.source_label()));
+    when {
+        Ok(_) <- places.create(NewWarehouse("north", "North"));
+        Ok(_) <- places.create(NewWarehouse("south", "South"));
+        Ok(_) <- items.create(NewProduct("mug", "north").with_quantity(5));
+        Ok(_) <- items.create(NewProduct("plate", "north").with_quantity(3));
+        Ok(_) <- items.create(NewProduct("cup", "south"));
+        Err(reason) <- transaction[Unit](pool, (connection: Connection) -> composed(connection, path));
+        true <- reason.message == "rollback composed";
+        Ok(log) <- File.read_text(path);
+        [_, _, ""] <- log.split("\n");
+        true <- log.contains("3 INSERT INTO public.specifications") and log.contains("3 INSERT INTO public.products")
+            and log.contains("INNER JOIN") and log.contains("GROUP BY") and log.contains("SUM(") and log.contains("$3");
+        false <- log.contains("North") or log.contains("summary");
+        Ok(None) <- items.find("north");
+        Ok(0) <- specs.query().count();
+        Ok(2) <- items.insert_from(groups, counts);
+        Ok(Some(north)) <- items.find("north");
+        Ok(Some(south)) <- items.find("south");
+        true <- north.value.quantity == 2 and south.value.quantity == 1;
+        Ok(_) <- places.create(NewWarehouse("east", "East"));
+        Ok(_) <- items.create(NewProduct("fork", "east"));
+        Err(_) <- items.insert_from(groups, counts);
+        Ok(None) <- items.find("east");
+        Ok(6) <- items.query().count();
+        Ok(0) <- items.insert_from(Product.rows([Product.by_code("absent")]).group_by(Product.source_warehouse()), counts);
+        Ok(6) <- specs.insert_from(pairs, mapping);
+        Ok(_) <- items.create(NewProduct("knife", "east"));
+        Err(_) <- specs.insert_from(pairs, mapping);
+        Ok(None) <- specs.find("knife");
+        Ok(6) <- specs.query().count()
+    } else { Err(reason) -> report(reason.message); _ -> report("Unexpected group or join result") };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-insert-from")
+    } else { _ -> false };
+    let passed = copy(pool, root + "/trace") and compositions(pool, root + "/joined");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Typed INSERT SELECT, filtered joins, grouped totals and counts, scope, mapped fields, defaults, atomic conflicts and rollback passed").

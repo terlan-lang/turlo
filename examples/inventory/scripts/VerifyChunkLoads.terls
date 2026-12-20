@@ -1,0 +1,101 @@
+#!/usr/bin/env -S terlc run
+/** Verify offset and keyset loaders over PostgreSQL, including exact callback order. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{ProductRecord, ProductRelations, ProductDescending}.
+import inventory.Warehouse.WarehouseRecord.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Result, String, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.InvalidPageResult.
+import turlo.orm.Records.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Mark each read before recording the visible items. */
+struct Trace { path: String }.
+
+impl QueryListener for Trace {
+    /** Exclude parameter values. */
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(trace.path, "Q");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** An application failure that must reach the caller unchanged. */
+type Refused.
+
+/** Trace all delivered keys and require each eager link to be present. */
+record(path: String, items: List[ProductRelations], more: Bool): Result[Bool, Error] ->
+    let codes = String.concat([item.record.key.code | item <- items, item.warehouse != None]);
+    when { true <- codes.length() == items.length(); Ok(_) <- File.append_text(path, "[" + codes + "]") }
+    else { _ -> Err(Error(Refused, "missing link")) };
+    Ok(more).
+
+/** Reuse the loader for offset and both keyset directions. */
+check(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma");
+    let loader = ((rows: List[ProductRecord]) -> products.load_links(rows, [Product.warehouse_link()]));
+    let visit = ((items: List[ProductRelations]) -> record(path, items, true));
+    let stop = ((items: List[ProductRelations]) -> record(path, items, false));
+    let query = products.observing(QueryEvents().listen(Trace(path = path))).query();
+    when {
+        Ok(4) <- query.chunk(3, loader, visit);
+        Ok(4) <- query.chunk_by_key(2, loader, visit);
+        Ok(4) <- query.order_by(ProductDescending).chunk_by_key(2, loader, visit);
+        Ok(2) <- query.chunk(2, loader, stop);
+        Ok(1) <- query.chunk_by_key(1, loader, stop);
+        Ok(0) <- query.filter(Product.by_code("missing")).chunk_by_key(2, loader, visit);
+        Ok("Q[abc]Q[d]Q[ab]Q[cd]Q[dc]Q[ba]Q[ab]Q[a]Q") <- File.read_text(path)
+    } else { _ -> false };
+    true.
+
+/** A failed loader never delivers a partial batch. */
+reject(rows: List[ProductRecord]): Result[List[String], Error] -> Err(Error(Refused, "loader failed")).
+
+/** Reject the first batch after a successful load. */
+refuse(items: List[String]): Result[Bool, Error] -> Err(Error(Refused, "visitor failed")).
+
+/** Failure at either stage must prevent another read. */
+failures(pool: Pool, path: String): Bool ->
+    let query = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path))).query();
+    when {
+        Err(failure) <- query.chunk(2, reject, refuse);
+        true <- failure == Error(Refused, "loader failed");
+        Err(problem) <- query.chunk_by_key(2, (rows: List[ProductRecord]) -> Ok([row.key.code | row <- rows]), refuse);
+        true <- problem == Error(Refused, "visitor failed");
+        Err(Error {code: InvalidPageResult, message: _}) <- query.chunk_by_key(2, (rows: List[ProductRecord]) -> Ok(["one"]), refuse);
+        Err(_) <- query.chunk(0, reject, refuse);
+        Ok("QQQ") <- File.read_text(path)
+    } else { _ -> false };
+    true.
+
+/** Continue from the warehouse key even when the loaded result is just a count. */
+counts(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma");
+    let sites = Warehouse.bind(pool, "gamma").query();
+    let count = ((rows: List[WarehouseRecord]) -> products.count_for_warehouse(Records.keys(rows), [Product.by_quantity(5)]));
+    let visit = ((items: List[Int]) -> Ok(items == [2]));
+    when { Ok(2) <- sites.chunk_by_key(1, count, visit); Ok(2) <- sites.chunk(1, count, visit) }
+    else { _ -> false };
+    true.
+
+/** Open the migrated fixture database. */
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-chunk-loads")
+    } else { _ -> false };
+    assert(check(pool, root + "/order"));
+    assert(failures(pool, root + "/errors"));
+    assert(counts(pool));
+    Directory.remove_all(root) == Ok(Unit).
+
+assert(run());
+println("Loaded offset and keyset chunks, query counts, cancellation and failure propagation passed").

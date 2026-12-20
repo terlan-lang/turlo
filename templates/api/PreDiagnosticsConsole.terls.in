@@ -1,0 +1,18 @@
+#!/usr/bin/env -S terlc run
+/** Register the deployment check and offline commands on the shared bootstrap. */
+import __APP__.Http.
+import __APP__.Http.Services.
+import __APP__.Database.
+import std.core.{Error, Int, Result}.
+import turlo.console.Commands.{Input, Signature}.
+import turlo.console.Deployment.
+import turlo.console.Discovery.
+
+/** Run the configured driver only when checking deployment readiness. */
+preflight(_services: Services, input: Input): Result[Int, Error] ->
+    Deployment.postgres(Database.connect_default, input).
+
+let signature = Signature("Check deployment settings").flag("database").flag("resources");
+let plan = Http.bootstrap().command("config:check", signature.handler(preflight));
+Discovery.run(plan, Http.routes, Http.document,
+    ["TURLO_APP_NAME", "TURLO_PROJECT", "TURLO_TOKEN_SHA256", "TERLAN_DATABASE_URL"]).

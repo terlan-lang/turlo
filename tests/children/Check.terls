@@ -1,0 +1,28 @@
+#!/usr/bin/env -S terlc run
+/** Verify the child inputs through the HTTP server, including its session handling. */
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.io.Console.println.
+import std.system.{Arguments, Process}.
+
+/** Collect the body and status without following redirects. */
+read(url: String): String ->
+    when {
+        Ok(result) <- Process.command("curl").with_arguments(["-qsS", "--noproxy", "*", "--max-time", "10", "-w", "%{http_code}", url])
+            .with_timeout_ms(15000).run();
+        0 <- result.status
+    } else { _ -> "" };
+    result.stdout.
+
+/** Keep the search as data in the HTML attribute and the rendered text. */
+check(): Bool ->
+    when { Some(base) <- Arguments.get(0) } else { _ -> false };
+    let html = read(base + "/shelf");
+    assert(html.ends_with("200") and not html.contains("<tea>"));
+    assert(html.contains("data-turlo-query=\"Café &lt;tea&gt; &amp; milk\""));
+    assert(html.replace("&#32;", " ").contains("Café &lt;tea&gt; &amp; milk</li>") and html.contains("tea</li>"));
+    assert(read(base + "/invalid").ends_with("403"));
+    read(base + "/denied").ends_with("403").
+
+assert(check());
+println("Required child fields, escaped searches, public query limits and server scope passed").

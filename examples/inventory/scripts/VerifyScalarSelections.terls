@@ -1,0 +1,70 @@
+#!/usr/bin/env -S terlc run
+/** Select computed values without fetching a mapped field solely for decoding. */
+import inventory.Product.
+import postgres.Driver.connect.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{QueryEvents, QueryListener, ExecutedQuery}.
+import turlo.orm.Subqueries.{SqlText, SqlBigInt, SqlBoolean, SqlJsonb, BinaryOperator}.
+
+struct Trace { path: String }.
+
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** Render a label with the bound prefix on the left and a mapped code on the right. */
+ranked(pool: Pool, path: String): Bool ->
+    when { Ok(join) <- BinaryOperator("||", SqlText(), SqlText(), SqlText()) } else { _ -> false };
+    let token = "buyer's $1 -- ";
+    let title = Product.scalar(SqlText(), token).apply_operator(join, Product.field_code());
+    let shortage = Product.scalar(SqlBigInt(), 7).minus(Product.field_quantity());
+    let rows = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path))).query();
+    when {
+        Ok([{Some(first), Some(1)}, {Some(second), Some(2)}]) <- rows.filter(Product.by_warehouse("west"))
+            .order_by(shortage).select_values(title.and_select(shortage));
+        true <- first == token + "d" and second == token + "a";
+        Ok(log) <- File.read_text(path)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    log.split("\n").length() == 2 and log.starts_with("5 SELECT __single.__value")
+        and log.contains("$5") and not log.contains(token) and not log.contains("gamma") and not log.contains("west").
+
+verify(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    let shortage = Product.scalar(SqlBigInt(), 7).minus(Product.field_quantity());
+    let label = Product.scalar(SqlText(), "shelf");
+    let pair = label.and_select(Product.scalar(SqlBoolean(), false));
+    let missing = Product.field_quantity().values([Product.by_code("missing")]).minimum();
+    when {
+        Ok([Some(2), Some(2), Some(2), Some(1)]) <- rows.select_values(shortage);
+        Ok([Some(1), Some(2), Some(2), Some(2)]) <- rows.order_by(shortage).select_values(shortage);
+        Ok([{Some("shelf"), Some(false)}]) <- rows.filter(shortage.less_than(2)).select_values(pair);
+        Ok([None]) <- rows.filter(Product.by_code("a")).select_values(Product.scalar(SqlBigInt(), missing));
+        Ok([Some(doc)]) <- rows.filter(Product.by_code("a")).select_values(Product.scalar(SqlJsonb(), Json.null()));
+        true <- doc.is_null();
+        Ok([{"d", Some(1)}]) <- rows.filter(Product.by_code("d")).select(Product.column_code(), shortage);
+        Ok([]) <- Product.bind(pool, "missing").query().select_values(pair)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-scalar-selections")
+    } else { _ -> false };
+    let passed = verify(pool) and ranked(pool, root + "/trace");
+    assert(Directory.remove_all(root) == Ok(Unit));
+    passed.
+
+assert(run());
+println("Standalone calculations, literal operands, ranked pairs, nullable subqueries and scope passed").

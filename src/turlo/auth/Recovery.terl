@@ -1,0 +1,94 @@
+/** Issue one-time email challenges and redeem them against an atomic account store. */
+module turlo.auth.Recovery.
+
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.{Entropy, Hash, Password}.
+import std.encoding.Base64.
+
+/** Prove control of the current address of an authenticated account. */
+pub type EmailVerification.
+/** Authorize replacement of an existing account's password. */
+pub type PasswordReset.
+/** The purpose determines both the digest domain and the permitted account change. */
+pub type Purpose = EmailVerification | PasswordReset.
+
+/** Use the account's canonical email and a positive lifetime in seconds. Use the same
+ * address when redeeming the challenge. The store controls the actual deadline.
+ */
+pub struct Recovery { email: String, seconds: Int }.
+
+/** A trusted delivery adapter. Keep raw tokens out of logs, API results and URL analytics. */
+pub trait Mailer[Transport] {
+    /** Deliver the URL-safe secret only to the supplied address over a trusted channel.
+     * Return Err on delivery failure. Construct links from a configured public origin.
+     */
+    (mail: Transport) deliver(email: String, purpose: Purpose, token: String): Result[Unit, Error].
+}.
+
+/** Persist only digests. Invalidate challenges on address changes and account deletion.
+ * Use one shared clock for issuance and redemption. Propagate storage failures as Err.
+ */
+pub trait AccountStore[Store] {
+    /** Replace the digest and expiry for this address and purpose atomically. Return
+     * false for an unknown or ineligible account to suppress delivery.
+     */
+    (store: Store) issue_token(email: String, purpose: Purpose, digest: String, seconds: Int): Result[Bool, Error].
+    /** Clear only the matching digest after delivery fails. Preserve any newer challenge. */
+    (store: Store) discard_token(email: String, purpose: Purpose, digest: String): Result[Unit, Error].
+    /** Atomically consume a matching, unexpired verification digest and mark the address
+     * verified. Return false for expired, superseded or previously used challenges.
+     */
+    (store: Store) verify_address(email: String, digest: String): Result[Bool, Error].
+    /** Atomically consume a matching, unexpired reset digest, store the complete password
+     * hash and revoke existing sessions. Return false without changes on mismatch.
+     */
+    (store: Store) replace_password(email: String, digest: String, encoded: String): Result[Bool, Error].
+}.
+
+/** Issuance requires a nonblank canonical address and positive lifetime. */
+pub type InvalidChallenge.
+
+/** Bind the exact token bytes to both the account address and the requested action. */
+fingerprint(email: String, purpose: Purpose, token: String): String ->
+    let domain = case purpose { EmailVerification -> "turlo.verify.v1"; PasswordReset -> "turlo.reset.v1" };
+    Hash.sha256_domain_framed(domain, [email, token]).
+
+/** Issue a fresh challenge. Verify identity before requesting email verification.
+ * Return Ok(Unit) for both successful delivery and an ineligible account. On delivery
+ * failure attempt conditional cleanup and report any cleanup failure first. Keep
+ * errors internal, rate limit requests and use a uniform public response.
+ */
+pub (request: Recovery) send(purpose: Purpose, store: AccountStore, mail: Mailer): Result[Unit, Error] ->
+    if {
+        request.email.trim() == "" or request.seconds <= 0 -> Err(Error(InvalidChallenge, "Invalid challenge configuration"));
+        _ -> let token = Base64.encode_url_unpadded_bytes(Entropy.bytes(32));
+        let digest = fingerprint(request.email, purpose, token);
+        case store.issue_token(request.email, purpose, digest, request.seconds) {
+            Err(reason) -> Err(reason);
+            Ok(false) -> Ok(Unit);
+            Ok(true) -> case mail.deliver(request.email, purpose, token) {
+                Ok(_) -> Ok(Unit);
+                Err(reason) -> case store.discard_token(request.email, purpose, digest) {
+                    Err(cleanup) -> Err(cleanup);
+                    Ok(_) -> Err(reason)
+                }
+            }
+        }
+    }.
+
+/** Redeem a verification token once. Return false on mismatch or expiry and propagate
+ * storage failures. The stored deadline applies regardless of the supplied lifetime.
+ */
+pub (request: Recovery) verify(token: String, store: AccountStore): Result[Bool, Error] ->
+    store.verify_address(request.email, fingerprint(request.email, EmailVerification, token)).
+
+/** Apply application password policy and rate limits before calling. Hash the password
+ * on a worker and ask the store to commit the change once. A rejected token returns
+ * false. Storage errors propagate and the caller must require fresh authentication.
+ */
+pub (request: Recovery) reset(token: String, password: String, store: AccountStore): Result[Bool, Error] ->
+    if {
+        password.is_empty() or token.length() != 43 -> Ok(false);
+        _ -> store.replace_password(request.email, fingerprint(request.email, PasswordReset, token), Password.hash(password))
+    }.

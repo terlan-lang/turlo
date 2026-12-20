@@ -1,0 +1,46 @@
+/** Authorized, bounded live topics shared by WebSocket and server-sent event subscribers. */
+module turlo.events.Broadcast.
+
+import std.core.Option.
+import std.core.Option.{None, Some}.
+import std.http.{Router, Sse, WebSocket}.
+import turlo.routing.Middleware.RequestFilter.
+import turlo.routing.RouterFilters.RouterFilters.
+
+/** A trusted server-selected topic. Use a distinct name per tenant and protocol version,
+ * at most 256 UTF-8 bytes. Capacity counts both transports together. Pending limits
+ * queued messages per member. The byte limit applies to WebSocket frames and framed
+ * SSE events, so allow room for SSE metadata. All three limits must be positive.
+ */
+pub struct Topic { name: String, capacity: Int, pending: Int, max_bytes: Int }.
+
+/** Convert inbound frames to a typed application event and a canonical public payload.
+ * Never forward a client-supplied recipient list, topic or unverified actor identity.
+ */
+pub trait Protocol[Codec, Event] {
+    /** Reject malformed or disallowed publications with None. Keep work bounded per frame. */
+    (codec: Codec) decode(frame: String): Option[Event].
+    /** Return the nonempty text shared with all members, including the publishing socket.
+     * An empty result suppresses publication. Prefer compact single-line JSON.
+     */
+    (codec: Codec) encode(event: Event): String.
+}.
+
+/** Run the decoder before encoding. Rejected frames produce no outbound message. */
+pub publication[Codec, Event](codec: Protocol[Codec, Event], frame: String): String ->
+    case codec.decode(frame) {
+        Some(event) -> codec.encode(event);
+        None -> ""
+    }.
+
+/** Mount /events for read-only SSE and /socket for publishing WebSockets under prefix.
+ * Both routes pass through the supplied filter before transport handoff. Require write
+ * permission for /socket. Each accepted connection receives future publications on
+ * this server. A slow member loses its subscription on overflow. After disconnect or
+ * server restart, reconnect through the filter and refresh authoritative state.
+ */
+pub (topic: Topic) mount[Codec, Event](router: Router, prefix: String, guard: RequestFilter, codec: Protocol[Codec, Event]): Router ->
+    let feed = Sse.endpoint(topic.pending, topic.max_bytes).subscribe(topic.name, topic.capacity);
+    let socket = WebSocket.endpoint(topic.pending, topic.max_bytes).broadcast(
+        topic.name, topic.capacity, (frame: String) -> publication(codec, frame));
+    router.group(prefix, (routes) -> routes.filter(guard).sse("/events", feed).websocket("/socket", socket)).

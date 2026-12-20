@@ -1,0 +1,362 @@
+
+/** Serialize cooperating link writers on one authorized __LEFT__ at
+ * PostgreSQL READ COMMITTED. Each change locks the owner before reading links. */
+pub struct __MODEL__Set { #storage: Session, #owner: __LEFT__Key }.
+
+/** Bind a session and owner without opening a connection. */
+pub constructor __MODEL__Set {
+    /** The owner supplies the scope for both the lock and the set change. */
+    (storage: Session, owner: __LEFT__Key): __MODEL__Set ->
+        __MODEL__Set { #storage: storage, #owner: owner }
+}.
+
+/** Lock in a separate statement so the mutation sees a fresh snapshot after
+ * waiting. Borrowed transactions keep the lock until the caller finishes. */
+locked_change[T](links: __MODEL__Set, write: (__MODEL__Mapper) -> Result[T, Error]): Result[T, Error] ->
+    let storage = links.#storage;
+    let owner = links.#owner;
+    let scope = owner.__LEFT_SCOPE__;
+    storage.atomic[T](connect, (connection) ->
+        let selection = __LEFT__Locks(connection, scope, ForUpdate).observing(storage.events)
+            .filter(__LEFT__.by___LEFT_KEY__(owner.__LEFT_KEY__));
+        when { Ok([_]) <- selection.select(__LEFT__.column___LEFT_KEY__(), 1) } else {
+            Err(reason) -> Err(reason);
+            _ -> Err(Error(MissingRecord, "Relationship owner does not exist"))
+        };
+        write(session_mapper(storage, connection, scope))).
+
+/** Validate every key before acquiring the owner lock. */
+locked_keys(links: __MODEL__Set, keys: List[__SET_KEY__], operation: LinkOperation): Result[__MODEL__Changes, Error] ->
+    let scope = links.#owner.__LEFT_SCOPE__;
+    when { [] <- [key | key <- keys, __SET_SCOPE__ != scope] }
+    else { _ -> Err(Error(__MODEL__ScopeMismatch, "Relationship key belongs to a different scope")) };
+    when { true <- operation == ReplaceLinks or not keys.is_empty() } else { _ -> Ok(__EMPTY_CHANGES__) };
+    locked_change[__MODEL__Changes](links, (mapper) -> __SET_CHANGE__(mapper, links.#owner, keys, operation)).
+
+/** Add missing keys under the owner lock. Empty input skips storage. */
+pub (links: __MODEL__Set) attach(keys: List[__SET_KEY__]): Result[__MODEL__Changes, Error] ->
+    locked_keys(links, keys, AddLinks).
+
+/** Remove listed keys under the owner lock. Empty input skips storage. */
+pub (links: __MODEL__Set) detach(keys: List[__SET_KEY__]): Result[__MODEL__Changes, Error] ->
+    locked_keys(links, keys, RemoveLinks).
+
+/** Replace the owner's set after earlier cooperating writers finish. Empty input clears it. */
+pub (links: __MODEL__Set) sync(keys: List[__SET_KEY__]): Result[__MODEL__Changes, Error] ->
+    locked_keys(links, keys, ReplaceLinks).
+
+/** Flip distinct keys once against the locked owner's current set. */
+pub (links: __MODEL__Set) toggle(keys: List[__SET_KEY__]): Result[__MODEL__Changes, Error] ->
+    locked_keys(links, keys, ToggleLinks).
+__LOCKED_SET__
+
+/** Fetch __RIGHT__ records for each __LEFT__ key in join-row order. Preserve
+ * repeated or empty groups. Only matching targets are included. */
+pub (mapper: __MODEL__Mapper) __TO___for___FROM__(keys: List[__LEFT__Key], matching: List[__RIGHT__Filter] = []): Result[List[List[__RIGHT__Record]], Error] ->
+    when { Ok(groups) <- mapper.query().include([__TO___link(matching)]).load_for___FROM__(keys) }
+    else { Err(error) -> Err(error) };
+    Ok([[item | row <- group, Some(item) <- [row.__TO__]] | group <- groups]).
+
+/** Fetch __LEFT__ records for each __RIGHT__ key with at most two reads.
+ * Missing and foreign keys produce empty groups in their original slots. */
+pub (mapper: __MODEL__Mapper) __FROM___for___TO__(keys: List[__RIGHT__Key], matching: List[__LEFT__Filter] = []): Result[List[List[__LEFT__Record]], Error] ->
+    when { Ok(groups) <- mapper.query().include([__FROM___link(matching)]).load_for___TO__(keys) }
+    else { Err(error) -> Err(error) };
+    Ok([[item | row <- group, Some(item) <- [row.__FROM__]] | group <- groups]).
+
+/** Keys actually inserted, removed and edited, each ordered by the related key. */
+pub type __MODEL__Changes = {attached: List[__RIGHT__Key], detached: List[__RIGHT__Key], updated: List[__RIGHT__Key]}.
+
+/** Reject attempts to write join rows across scopes before executing SQL. */
+pub type __MODEL__ScopeMismatch.
+
+/** Attach existing scoped keys to each newly created owner. Duplicate keys
+ * are harmless. A missing or foreign key aborts the owner's transaction. */
+pub attach___TO__(keys: List[__RIGHT__Key]): (Session, __LEFT__Record) -> Result[Unit, Error] ->
+    (storage: Session, owner: __LEFT__Record) ->
+        attach_after_creation(storage, owner.key, (mapper: __MODEL__Mapper) -> mapper.attach(owner.key, keys)).
+
+/** Forward the borrowed transaction and observers to the existing link writer. */
+attach_after_creation(storage: Session, owner: __LEFT__Key,
+    write: (__MODEL__Mapper) -> Result[__MODEL__Changes, Error]): Result[Unit, Error] ->
+    case storage.run[__MODEL__Changes](connect, (connection) ->
+        write(session_mapper(storage, connection, owner.__LEFT_SCOPE__))) {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Add missing links without changing existing join rows. Duplicate keys
+ * count once. Return only keys added by this call. */
+pub (mapper: __MODEL__Mapper) attach(owner: __LEFT__Key, keys: List[__RIGHT__Key]): Result[__MODEL__Changes, Error] ->
+    change_links(mapper, owner, keys, AddLinks).
+
+/** Remove only the specified links. An empty list leaves all links intact. */
+pub (mapper: __MODEL__Mapper) detach(owner: __LEFT__Key, keys: List[__RIGHT__Key]): Result[__MODEL__Changes, Error] ->
+    change_links(mapper, owner, keys, RemoveLinks).
+
+/** Reconcile this owner's links in one PostgreSQL statement, preserving kept
+ * rows and their revisions. An empty list removes all links for this owner. */
+pub (mapper: __MODEL__Mapper) sync(owner: __LEFT__Key, keys: List[__RIGHT__Key]): Result[__MODEL__Changes, Error] ->
+    change_links(mapper, owner, keys, ReplaceLinks).
+
+/** Flip each distinct key once, leaving unlisted links untouched. New links
+ * use database defaults. A constraint failure rolls back the whole change. */
+pub (mapper: __MODEL__Mapper) toggle(owner: __LEFT__Key, keys: List[__RIGHT__Key]): Result[__MODEL__Changes, Error] ->
+    change_links(mapper, owner, keys, ToggleLinks).
+
+/** Insert and delete disjoint sets. Foreign key failures roll back both sets. */
+change_links(mapper: __MODEL__Mapper, owner: __LEFT__Key, keys: List[__RIGHT__Key], operation: LinkOperation): Result[__MODEL__Changes, Error] ->
+    let outside = [key | key <- keys, key.__RIGHT_SCOPE__ != mapper.#scope];
+    when { true <- owner.__LEFT_SCOPE__ == mapper.#scope and outside.is_empty() }
+    else { _ -> Err(Error(__MODEL__ScopeMismatch, "Relationship key belongs to a different scope")) };
+    when { true <- operation == ReplaceLinks or not keys.is_empty() } else { _ -> Ok({attached: [], detached: [], updated: []}) };
+    let values = [key.__RIGHT_KEY__ | key <- keys];
+    let statement = "WITH wanted AS (SELECT DISTINCT value::__CAST__ AS k FROM jsonb_array_elements_text($3::jsonb)), "
+        + "removed AS (DELETE FROM public.__TABLE__ WHERE __SCOPE_COLUMN__ = $1 AND __OWNER_COLUMN__ = $2 AND $5::boolean "
+        + "AND ((__TARGET_COLUMN__ IN (SELECT k FROM wanted)) <> $6::boolean) RETURNING __TARGET_COLUMN__ AS k), "
+        + "added AS (INSERT INTO public.__TABLE__ (__SCOPE_COLUMN__, __OWNER_COLUMN__, __TARGET_COLUMN__) "
+        + "SELECT $1, $2, k FROM wanted WHERE $4::boolean AND k NOT IN (SELECT k FROM removed) ORDER BY k "
+        + "ON CONFLICT (__SCOPE_COLUMN__, __OWNER_COLUMN__, __TARGET_COLUMN__) DO NOTHING RETURNING __TARGET_COLUMN__ AS k) "
+        + "SELECT k, true AS inserted, false AS edited FROM added UNION ALL SELECT k, false AS inserted, false AS edited FROM removed ORDER BY k DESC";
+    let params = link_parameters(operation, Json.encode(mapper.#scope), Json.encode(owner.__LEFT_KEY__), Json.encode(values));
+    when { Ok(rows) <- mapper.#events.rows(mapper.#target, statement, params) } else { Err(error) -> Err(error) };
+    decode_changes(rows, mapper.#scope, [], [], []).
+
+/** Rebuild scoped keys from the actual RETURNING rows. */
+decode_changes(rows: List[Row], scope: __SCOPE_TYPE__, added: List[__RIGHT__Key], removed: List[__RIGHT__Key], updated: List[__RIGHT__Key]): Result[__MODEL__Changes, Error] ->
+    when { [row | rest] <- rows } else { _ -> Ok({attached: added, detached: removed, updated: updated}) };
+    when { Ok(value) <- row.__ACCESSOR__("k"); Ok(inserted) <- row.bool("inserted"); Ok(edited) <- row.bool("edited") } else { Err(error) -> Err(error) };
+    let key = {__RIGHT_SCOPE__: scope, __RIGHT_KEY__: value};
+    if {
+        inserted -> decode_changes(rest, scope, [key | added], removed, updated);
+        edited -> decode_changes(rest, scope, added, removed, [key | updated]);
+        _ -> decode_changes(rest, scope, added, [key | removed], updated)
+    }.
+__PIVOT_SECTION__
+/** Validate attributed keys before opening storage or waiting for the owner. */
+locked_items(links: __MODEL__Set, items: List[__MODEL__Pivot], replace: Bool): Result[__MODEL__Changes, Error] ->
+    when { [] <- [item | item <- items, item.key.__RIGHT_SCOPE__ != links.#owner.__LEFT_SCOPE__] }
+    else { _ -> Err(Error(__MODEL__ScopeMismatch, "Relationship key belongs to a different scope")) };
+    when { true <- replace or not items.is_empty() } else { _ -> Ok({attached: [], detached: [], updated: []}) };
+    locked_change[__MODEL__Changes](links, (mapper) -> if {
+        replace -> mapper.sync_with(links.#owner, items);
+        _ -> mapper.attach_with(links.#owner, items)
+    }).
+
+/** Add missing attributed links under the owner lock. */
+pub (links: __MODEL__Set) attach_with(items: List[__MODEL__Pivot]): Result[__MODEL__Changes, Error] ->
+    locked_items(links, items, false).
+
+/** Replace the set and edit supplied attributes under the owner lock. */
+pub (links: __MODEL__Set) sync_with(items: List[__MODEL__Pivot]): Result[__MODEL__Changes, Error] ->
+    locked_items(links, items, true).
+
+/** Edit one existing link under the owner lock. Return false for a missing link. */
+pub (links: __MODEL__Set) update_link(item: __MODEL__Pivot): Result[Bool, Error] ->
+    when { true <- item.key.__RIGHT_SCOPE__ == links.#owner.__LEFT_SCOPE__ }
+    else { _ -> Err(Error(__MODEL__ScopeMismatch, "Relationship key belongs to a different scope")) };
+    locked_change[Bool](links, (mapper) -> mapper.update_link(links.#owner, item)).
+
+/** One related key and just the attributes supplied for this link. */
+pub struct __MODEL__Pivot { key: __RIGHT__Key, #fields: List[Assignment] }.
+
+/** Start with database defaults on attach or no edits on update. */
+pub constructor __MODEL__Pivot {
+    /** Select a scoped __RIGHT__ without allowing edits to either endpoint. */
+    (key: __RIGHT__Key): __MODEL__Pivot -> __MODEL__Pivot { key: key, #fields: [] }
+}.
+__PIVOT_SETTERS__
+/** Attach typed pivot values to each newly created owner. Duplicate target
+ * keys use the first supplied values. Existing links retain their attributes. */
+pub attach___TO___with(items: List[__MODEL__Pivot]): (Session, __LEFT__Record) -> Result[Unit, Error] ->
+    (storage: Session, owner: __LEFT__Record) ->
+        attach_after_creation(storage, owner.key, (mapper: __MODEL__Mapper) -> mapper.attach_with(owner.key, items)).
+
+/** Optional link values for a factory target whose key is not yet known. */
+pub struct __MODEL__Attributes { #fields: List[Assignment] }.
+
+/** Build link values without exposing either endpoint for assignment. */
+pub constructor __MODEL__Attributes {
+    /** Omit every attribute so PostgreSQL supplies the defaults. */
+    (): __MODEL__Attributes -> __MODEL__Attributes { #fields: [] }
+}.
+__ATTRIBUTE_SETTERS__
+/** Bind both endpoints independently of attribute order and physical aliases. */
+pivot_fields(owner: __LEFT__Key, item: __MODEL__Pivot): List[Assignment] ->
+    assign(assign(item.#fields, "__FROM__", Json.encode(owner.__LEFT_KEY__)), "__TO__", Json.encode(item.key.__RIGHT_KEY__)).
+
+/** Insert missing links in one statement. The first occurrence of a key wins.
+ * Existing attributes and revisions stay intact. Return only inserted keys. */
+pub (mapper: __MODEL__Mapper) attach_with(owner: __LEFT__Key, items: List[__MODEL__Pivot]): Result[__MODEL__Changes, Error] ->
+    let outside = [item | item <- items, item.key.__RIGHT_SCOPE__ != mapper.#scope];
+    when { true <- owner.__LEFT_SCOPE__ == mapper.#scope and outside.is_empty() }
+    else { _ -> Err(Error(__MODEL__ScopeMismatch, "Relationship key belongs to a different scope")) };
+    when { false <- items.is_empty() } else { _ -> Ok({attached: [], detached: [], updated: []}) };
+    let values = InsertValues(Json.encode(mapper.#scope), [__PIVOT_NAMES__], [pivot_fields(owner, item) | item <- items]);
+    let statement = "WITH added AS (INSERT INTO public.__TABLE__ (__SCOPE_COLUMN__, __PIVOT_COLUMNS__) VALUES "
+        + values.sql + " ON CONFLICT (__SCOPE_COLUMN__, __OWNER_COLUMN__, __TARGET_COLUMN__) DO NOTHING RETURNING __TARGET_COLUMN__ AS k) "
+        + "SELECT k, true AS inserted, false AS edited FROM added ORDER BY k DESC";
+    when { Ok(rows) <- mapper.#events.rows(mapper.#target, statement, values.params) } else { Err(error) -> Err(error) };
+    decode_changes(rows, mapper.#scope, [], [], []).
+
+/** Update only supplied attributes and advance the revision once. Return
+ * false for an empty edit or missing link. Both keys must match the scope. */
+pub (mapper: __MODEL__Mapper) update_link(owner: __LEFT__Key, item: __MODEL__Pivot): Result[Bool, Error] ->
+    when { true <- owner.__LEFT_SCOPE__ == mapper.#scope and item.key.__RIGHT_SCOPE__ == mapper.#scope }
+    else { _ -> Err(Error(__MODEL__ScopeMismatch, "Relationship key belongs to a different scope")) };
+    when { false <- item.#fields.is_empty() } else { _ -> Ok(false) };
+    let plan = bindings(item.#fields, {names: "", slots: "", edits: "UPDATE public.__TABLE__ SET revision = revision + 1__TOUCH__",
+        params: [Json.encode(mapper.#scope), Json.encode(owner.__LEFT_KEY__), Json.encode(item.key.__RIGHT_KEY__)]});
+    let statement = plan.edits + " WHERE __SCOPE_COLUMN__ = $1 AND __OWNER_COLUMN__ = $2 AND __TARGET_COLUMN__ = $3";
+    when { Ok(count) <- mapper.#events.execute(mapper.#target, statement, plan.params) } else { Err(error) -> Err(error) };
+    Ok(count == 1).
+
+/** Keep the first draft per related key. SQL orders the returned keys. */
+unique_pivots(items: List[__MODEL__Pivot], seen: Map[String, Bool], kept: List[__MODEL__Pivot]): List[__MODEL__Pivot] ->
+    when { [item | rest] <- items } else { _ -> kept };
+    let token = Json.encode(item.key.__RIGHT_KEY__).to_string();
+    case seen.get(token) {
+        Some(_) -> unique_pivots(rest, seen, kept);
+        None -> let _saved = seen.put(token, true);
+            unique_pivots(rest, seen, [item | kept])
+    }.
+
+/** Replace the owner's set in one PostgreSQL 18 statement. The first draft
+ * for each key wins. Retained links advance once only when setters are
+ * supplied. Omitted values keep their stored values or use insert defaults.
+ * An empty list clears this owner's links. Serialize concurrent replacements. */
+pub (mapper: __MODEL__Mapper) sync_with(owner: __LEFT__Key, items: List[__MODEL__Pivot]): Result[__MODEL__Changes, Error] ->
+    let outside = [item | item <- items, item.key.__RIGHT_SCOPE__ != mapper.#scope];
+    when { true <- owner.__LEFT_SCOPE__ == mapper.#scope and outside.is_empty() }
+    else { _ -> Err(Error(__MODEL__ScopeMismatch, "Relationship key belongs to a different scope")) };
+    when { false <- items.is_empty() } else { _ -> mapper.sync(owner, []) };
+    let drafts = unique_pivots(items, Map[String, Bool](), []);
+    let values = InsertValues(Json.encode(mapper.#scope), [__PIVOT_NAMES__], [pivot_fields(owner, item) | item <- drafts]);
+    let masks = [{k: item.key.__RIGHT_KEY__, fields: [field.name | field <- item.#fields]} | item <- drafts];
+    let mask_slot = "$" + (values.params.length() + 1).to_string();
+    let owner_slot = "$" + (values.params.length() + 2).to_string();
+    let statement = "WITH wanted AS (SELECT (value->>'k')::__CAST__ AS k, value->'fields' AS fields FROM jsonb_array_elements("
+        + mask_slot + "::jsonb)), removed AS (DELETE FROM public.__TABLE__ WHERE __SCOPE_COLUMN__ = $1 AND __OWNER_COLUMN__ = "
+        + owner_slot + " AND __TARGET_COLUMN__ NOT IN (SELECT k FROM wanted) RETURNING __TARGET_COLUMN__ AS k), "
+        + "written AS (INSERT INTO public.__TABLE__ AS stored (__SCOPE_COLUMN__, __PIVOT_COLUMNS__) VALUES "
+        + values.sql + " ON CONFLICT (__SCOPE_COLUMN__, __OWNER_COLUMN__, __TARGET_COLUMN__) DO UPDATE SET "
+        + "revision = stored.revision + 1__TOUCH__, __PIVOT_EDITS__ "
+        + "WHERE EXISTS (SELECT 1 FROM wanted WHERE k = EXCLUDED.__TARGET_COLUMN__ AND jsonb_array_length(fields) > 0) "
+        + "RETURNING WITH (OLD AS prior, NEW AS current_link) current_link.__TARGET_COLUMN__ AS k, prior.__TARGET_COLUMN__ IS NULL AS inserted) "
+        + "SELECT k, inserted, NOT inserted AS edited FROM written UNION ALL SELECT k, false, false FROM removed ORDER BY k DESC";
+    let params = values.params.concat([Json.string(Json.encode(masks).to_string()), Json.encode(owner.__LEFT_KEY__)]);
+    when { Ok(rows) <- mapper.#events.rows(mapper.#target, statement, params) } else { Err(error) -> Err(error) };
+    decode_changes(rows, mapper.#scope, [], [], []).
+__CREATE_TARGET__
+/** Create __DEST__ records linked to one __ORIGIN__ in the same transaction. */
+pub struct __MODEL__To__DEST_LABEL__ { #storage: Session, #owner: __ORIGIN__Key }.
+
+/** Capture the authorized owner key and session without opening storage. */
+pub constructor __MODEL__To__DEST_LABEL__ {
+    /** Both the new records and their links inherit this owner's scope. */
+    (storage: Session, owner: __ORIGIN__Key): __MODEL__To__DEST_LABEL__ ->
+        __MODEL__To__DEST_LABEL__ { #storage: storage, #owner: owner }
+}.
+
+/** Create one __DEST__ and its link with database defaults. */
+pub (relation: __MODEL__To__DEST_LABEL__) create(draft: New__DEST__): Result[__DEST__Record, Error] ->
+    relation.create_with(draft, __DEST__NoEvent()).
+
+/** Run the creation listener on the target before inserting its link.
+ * An error in either operation rolls back all database changes in this call. */
+pub (relation: __MODEL__To__DEST_LABEL__) create_with[Listener](draft: New__DEST__,
+    listener: Created[Listener, __DEST__Record]): Result[__DEST__Record, Error] ->
+    when { Ok([record]) <- relation.create_many_with([draft], listener) }
+    else { Err(reason) -> Err(reason); _ -> Err(Error(MissingInsert, "Expected one related record")) };
+    Ok(record).
+
+/** Insert targets and links in two statements. Return targets in draft order.
+ * Empty input does not open a session. Link attributes use database defaults. */
+pub (relation: __MODEL__To__DEST_LABEL__) create_many(drafts: List[New__DEST__]): Result[List[__DEST__Record], Error] ->
+    relation.create_many_with(drafts, __DEST__NoEvent()).
+
+/** Notify in input order after target insertion. A failed callback, target
+ * or link rolls back the entire batch, including listener database writes
+ * made on the supplied connection. A borrowed transaction stays open. */
+pub (relation: __MODEL__To__DEST_LABEL__) create_many_with[Listener](drafts: List[New__DEST__],
+    listener: Created[Listener, __DEST__Record]): Result[List[__DEST__Record], Error] ->
+    relation.create_many_prepared(drafts, __DEST__Creation().listen(listener)).
+
+/** Prepare a related draft in the owner's scope. Link its returned key. */
+pub (relation: __MODEL__To__DEST_LABEL__) create_prepared(draft: New__DEST__,
+    hooks: __DEST__Creation): Result[__DEST__Record, Error] ->
+    when { Ok([record]) <- relation.create_many_prepared([draft], hooks) }
+    else { Err(reason) -> Err(reason); _ -> Err(Error(MissingInsert, "Expected one related record")) };
+    Ok(record).
+
+/** Prepare and insert the related records before linking them. A failed
+ * link rolls back both phases of callbacks and every inserted record. */
+pub (relation: __MODEL__To__DEST_LABEL__) create_many_prepared(drafts: List[New__DEST__],
+    hooks: __DEST__Creation): Result[List[__DEST__Record], Error] ->
+    relation.create_linked(drafts, hooks, (records: List[__DEST__Record]) ->
+        [new___DEST_FIELD___link(relation.#owner, record.key, []) | record <- records]).
+
+/** Insert each target before deriving its link from the actual stored key. */
+(relation: __MODEL__To__DEST_LABEL__) create_linked(drafts: List[New__DEST__],
+    hooks: __DEST__Creation, link: (List[__DEST__Record]) -> List[__MODEL__Insert]): Result[List[__DEST__Record], Error] ->
+    when { false <- drafts.is_empty() } else { _ -> Ok([]) };
+    let storage = relation.#storage;
+    let owner = relation.#owner;
+    let scope = __ORIGIN_SCOPE_VALUE__;
+    let rows = [{__DEST_SCOPE__: scope, input: draft} | draft <- drafts];
+    storage.atomic[List[__DEST__Record]](connect, (connection) ->
+        when {
+            Ok(records) <- hooks.create_many_in(storage.borrow(connection), rows);
+            Ok(_) <- PostgresSessions.limit(connection)
+        } else { Err(reason) -> Err(reason) };
+        let links = link(records);
+        when { true <- links.length() == records.length() }
+        else { _ -> Err(Error(MissingInsert, "Expected one link per inserted record")) };
+        when { Ok(_) <- batch_records(connection, links, storage.events) } else { Err(reason) -> Err(reason) };
+        Ok(records)).
+
+__CREATE_BINDING__/** Use only the keys returned by the insert, including generated identities. */
+new___DEST_FIELD___link(owner: __ORIGIN__Key, target: __DEST__Key, attributes: List[Assignment]): __MODEL__Insert ->
+    let fields = assign(attributes, "__ORIGIN_FIELD__", Json.encode(owner.__ORIGIN_KEY__));
+    let input = New__MODEL__ { #fields: assign(fields, "__DEST_FIELD__", Json.encode(target.__DEST_KEY__)) };
+    {__SCOPE__: owner.__ORIGIN_SCOPE__, input: input}.
+
+/** Create and link a batch for each stored owner using database pivot defaults.
+ * Invalid batches and storage failures abort the containing creation pipeline. */
+pub seed___DEST_FIELD__(children: (__ORIGIN__Record) -> Factory[New__DEST__],
+    count: Int = 1, start: Int = 1): (Session, __ORIGIN__Record) -> Result[Unit, Error] ->
+    (storage: Session, owner: __ORIGIN__Record) ->
+        seed___DEST_FIELD___batch(__MODEL__To__DEST_LABEL__(storage, owner.key), children(owner), count, start).
+
+/** Convert factory failures into typed callback errors before any target write. */
+seed___DEST_FIELD___batch(relation: __MODEL__To__DEST_LABEL__, factory: Factory[New__DEST__],
+    count: Int, start: Int): Result[Unit, Error] ->
+    when { Ok(drafts) <- factory.drafts(count, start) }
+    else { Err(reason) -> Err(Error(reason, "Invalid related factory batch")) };
+    case relation.create_many(drafts) {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(reason)
+    }.
+__PIVOT_TARGET__
+/** Create one target batch and one link batch for each stored owner. The
+ * factory supplies only drafts and optional attributes. Both keys are derived. */
+pub seed___DEST_FIELD___with(children: (__ORIGIN__Record) -> Factory[{draft: New__DEST__, pivot: __MODEL__Attributes}],
+    count: Int = 1, start: Int = 1): (Session, __ORIGIN__Record) -> Result[Unit, Error] ->
+    (storage: Session, owner: __ORIGIN__Record) ->
+        seed___DEST_FIELD___pivots(__MODEL__To__DEST_LABEL__(storage, owner.key), children(owner), count, start).
+
+/** Pair every generated attribute set with its stored target in draft order. */
+seed___DEST_FIELD___pivots(relation: __MODEL__To__DEST_LABEL__,
+    factory: Factory[{draft: New__DEST__, pivot: __MODEL__Attributes}], count: Int, start: Int): Result[Unit, Error] ->
+    when { Ok(rows) <- factory.drafts(count, start) }
+    else { Err(reason) -> Err(Error(reason, "Invalid related factory batch")) };
+    case relation.create_linked([row.draft | row <- rows], __DEST__Creation(),
+        (records: List[__DEST__Record]) -> pair___DEST_FIELD___links(relation.#owner, records, [row.pivot | row <- rows])) {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Use the generated link builder so attribute setters cannot replace keys. */
+pair___DEST_FIELD___links(owner: __ORIGIN__Key, records: List[__DEST__Record], values: List[__MODEL__Attributes]): List[__MODEL__Insert] ->
+    when { [record | rest] <- records; [item | tail] <- values } else { _ -> [] };
+    [new___DEST_FIELD___link(owner, record.key, item.#fields) | pair___DEST_FIELD___links(owner, rest, tail)].

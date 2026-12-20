@@ -1,0 +1,154 @@
+/** Typed relationship paths. Every populated step uses one batch. */
+module turlo.orm.Eager.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Pool}.
+import turlo.orm.Pagination.{Page, PageResult, InvalidPageResult}.
+import turlo.orm.QueryEvents.QueryEvents.
+import turlo.orm.Records.map_present.
+import turlo.orm.PostgresRelationships.{RelationshipBatch, regroup}.
+
+/** The originating mapper supplies the same scope, observer and database
+ * handle to every generated loader, including within a borrowed transaction.
+ */
+pub type Context[Scope] = {scope: Scope, target: Pool | Connection, events: QueryEvents}.
+
+/** A snapshot and its next step. A missing or filtered target yields None. */
+pub type Node[Root, Value] = {record: Root, related: Option[Value]}.
+
+/** An immutable, unbound path from one model's record to a related value. */
+pub struct RelationshipPath[Scope, Root, Value] {
+    #load: (Context[Scope], List[Root]) -> Result[List[Option[Value]], Error],
+}.
+
+/** Generated mapper adapter. Preserve all positions and apply the supplied
+ * scope and handle when resolving the next records.
+ */
+pub constructor RelationshipPath[Scope, Root, Value] {
+    /** Use one batch loader for each path step. */
+    (load: (Context[Scope], List[Root]) -> Result[List[Option[Value]], Error]): RelationshipPath[Scope, Root, Value] ->
+        RelationshipPath { #load: load }
+}.
+
+/** Resolve one path segment without querying for empty input. */
+resolve_path[Scope, Root, Value](path: RelationshipPath[Scope, Root, Value], context: Context[Scope], rows: List[Root]): Result[List[Option[Value]], Error] ->
+    when { false <- rows.is_empty() } else { _ -> Ok([]) };
+    let fetch_targets = path.#load;
+    fetch_targets(context, rows).
+
+/** Adapt a path to one branch of a tagged subject. The selector extracts
+ * the matching snapshot without SQL. Batch all matches once and preserve
+ * the other subjects with an absent result in their original positions.
+ */
+pub branch[Scope, Subject, Root, Value](next: RelationshipPath[Scope, Root, Value],
+    select: (Subject) -> Option[Root]): RelationshipPath[Scope, Subject, Value] ->
+    RelationshipPath[Scope, Subject, Value]((context: Context[Scope], rows: List[Subject]) ->
+        map_present[Root, Option[Value]]([select(row) | row <- rows],
+            (present: List[Root]) -> resolve_path[Scope, Root, Value](next, context, present), None)).
+
+/** Pair ordered results with their parents, rejecting any length mismatch. */
+pub pair_nodes[Root, Value](rows: List[Root], targets: List[Option[Value]]): Result[List[Node[Root, Value]], Error] ->
+    case {rows, targets} {
+        {[], []} -> Ok([]);
+        {[record | rest], [related | tail]} ->
+            when { Ok(items) <- pair_nodes[Root, Value](rest, tail) } else { Err(reason) -> Err(reason) };
+            Ok([{record: record, related: related} | items]);
+        _ -> Err(Error(InvalidPageResult, "Relationship path returned an inconsistent number of values"))
+    }.
+
+/** Load the path for existing records. Preserve duplicates, absent targets
+ * and input order. Any failure discards the partial result.
+ */
+pub (path: RelationshipPath[Scope, Root, Value]) load_nodes(context: Context[Scope], rows: List[Root]): Result[List[Node[Root, Value]], Error] ->
+    when { Ok(values) <- resolve_path[Scope, Root, Value](path, context, rows) } else { Err(reason) -> Err(reason) };
+    pair_nodes[Root, Value](rows, values).
+
+/** Wrap only present intermediate nodes for reinsertion into the parent slots. */
+next_batch[Scope, Via, Value](next: RelationshipPath[Scope, Via, Value], context: Context[Scope], rows: List[Via]): Result[List[Option[Node[Via, Value]]], Error] ->
+    when { Ok(items) <- next.load_nodes(context, rows) } else { Err(reason) -> Err(reason) };
+    Ok([Some(item) | item <- items]).
+
+/** Compact missing intermediates before loading the remaining path. */
+follow[Scope, Root, Via, Value](first: RelationshipPath[Scope, Root, Via], next: RelationshipPath[Scope, Via, Value], context: Context[Scope], rows: List[Root]): Result[List[Option[Node[Via, Value]]], Error] ->
+    when { Ok(values) <- resolve_path[Scope, Root, Via](first, context, rows) } else { Err(reason) -> Err(reason) };
+    continue_path[Scope, Via, Value](next, context, values).
+
+/** Resolve only populated slots, preserving gaps and duplicate positions. */
+continue_path[Scope, Via, Value](next: RelationshipPath[Scope, Via, Value], context: Context[Scope], values: List[Option[Via]]): Result[List[Option[Node[Via, Value]]], Error] ->
+    map_present[Via, Option[Node[Via, Value]]](values,
+        (present: List[Via]) -> next_batch[Scope, Via, Value](next, context, present), None).
+
+/** Continue from resolved targets without rereading the first link. Generated
+ * mappers supply scoped values in the same order as the root records.
+ */
+pub extend_nodes[Scope, Root, Via, Value](context: Context[Scope], rows: List[Root], values: List[Option[Via]],
+    next: RelationshipPath[Scope, Via, Value]): Result[List[Node[Root, Node[Via, Value]]], Error] ->
+    when { Ok(targets) <- continue_path[Scope, Via, Value](next, context, values) } else { Err(reason) -> Err(reason) };
+    pair_nodes[Root, Node[Via, Value]](rows, targets).
+
+/** Follow another path from the first target. Compose longer paths from
+ * the inside out. An absent intermediate stops only its own branch.
+ */
+pub (first: RelationshipPath[Scope, Root, Value]) through[U](next: RelationshipPath[Scope, Value, U]): RelationshipPath[Scope, Root, Node[Value, U]] ->
+    RelationshipPath[Scope, Root, Node[Value, U]]((context: Context[Scope], rows: List[Root]) ->
+        follow[Scope, Root, Value, U](first, next, context, rows)).
+
+/** Flatten all populated collections for one path load, then restore the
+ * original parent boundaries, including empty groups. */
+load_groups[S, C, V](next: RelationshipPath[S, C, V], context: Context[S],
+    groups: List[List[C]]): Result[List[Option[List[Node[C, V]]]], Error] ->
+    let batch = RelationshipBatch[C](groups);
+    when {
+        Ok(nodes) <- next.load_nodes(context, batch.items);
+        Ok(values) <- regroup[Node[C, V]](batch.sizes, nodes)
+    } else { Err(reason) -> Err(reason) };
+    Ok([Some(group) | group <- values]).
+
+/** Preserve missing groups separately from loaded empty collections. */
+follow_groups[S, R, C, V](first: RelationshipPath[S, R, List[C]], next: RelationshipPath[S, C, V],
+    context: Context[S], rows: List[R]): Result[List[Option[List[Node[C, V]]]], Error] ->
+    when { Ok(groups) <- resolve_path[S, R, List[C]](first, context, rows) } else { Err(reason) -> Err(reason) };
+    map_present[List[C], Option[List[Node[C, V]]]](groups,
+        (present: List[List[C]]) -> load_groups[S, C, V](next, context, present), None).
+
+/** Follow a typed path from every child, batching across all parents.
+ * Preserve parent and child order and skip the next query for empty groups. */
+pub (first: RelationshipPath[S, R, List[C]]) each[V](next: RelationshipPath[S, C, V]): RelationshipPath[S, R, List[Node[C, V]]] ->
+    RelationshipPath[S, R, List[Node[C, V]]]((context: Context[S], rows: List[R]) ->
+        follow_groups[S, R, C, V](first, next, context, rows)).
+
+/** Load the selected page without changing the root total or page order. */
+pub (path: RelationshipPath[Scope, Root, Value]) load_page(context: Context[Scope], page: Page, result: PageResult[Root]): Result[PageResult[Node[Root, Value]], Error] ->
+    let body = result.body();
+    when { Ok(items) <- path.load_nodes(context, body.data) } else { Err(reason) -> Err(reason) };
+    case page.result(items, body.total) {
+        Ok(loaded) -> Ok(loaded);
+        Err(_) -> Err(Error(InvalidPageResult, "Inconsistent relationship path page"))
+    }.
+
+/** A loaded slot can contain a record or a known absence. Only unresolved
+ * slots consume a value from the new batch. */
+pub type LinkSlot[V] = {loaded: Bool, value: Option[V]}.
+
+/** Merge a compact batch back into the original positions without
+ * replacing previously loaded values. Reject missing or excess results. */
+pub fill_missing[V](slots: List[LinkSlot[V]], fetched: List[Option[V]]): Result[List[Option[V]], Error] ->
+    case slots {
+        [] -> if {
+            fetched.is_empty() -> Ok([]);
+            _ -> Err(Error(InvalidPageResult, "Unexpected relationship result"))
+        };
+        [slot | rest] -> if {
+            slot.loaded ->
+                when { Ok(tail) <- fill_missing[V](rest, fetched) } else { Err(reason) -> Err(reason) };
+                Ok([slot.value | tail]);
+            _ ->
+                when { [value | remaining] <- fetched } else { _ -> Err(Error(InvalidPageResult, "Missing relationship result")) };
+                when { Ok(tail) <- fill_missing[V](rest, remaining) } else { Err(reason) -> Err(reason) };
+                Ok([value | tail])
+        }
+    }.
+

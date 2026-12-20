@@ -1,0 +1,155 @@
+#!/usr/bin/env -S terlc run
+/** Check transactional multi-key deletion and callback order against PostgreSQL. */
+import inventory.Warehouse.
+import inventory.Warehouse.{NewWarehouse, WarehouseChange, WarehouseRecord}.
+import inventory.Delivery.
+import inventory.Delivery.NewDelivery.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{Session, PooledSession, TransactionSession, Deleted}.
+import turlo.orm.Deletion.{Deletion, Deleting, IncompleteDeletion}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryListener}.
+import turlo.orm.Records.{Loaded, InvalidRevision, MissingRecord, RevisionConflict}.
+import turlo.orm.Timestamps.
+
+type Veto.
+type Unexpected.
+struct Watch { path: String, refuse: Bool, revise: Bool }.
+
+impl QueryListener for Watch {
+    (watch: Watch) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(watch.path, "Q") == Ok(Unit));
+        Unit.
+}.
+
+impl Deleting[WarehouseRecord] for Watch {
+    (watch: Watch) deleting(connection: Connection, record: WarehouseRecord): Result[Unit, Error] ->
+        let mapper = Warehouse.bind(connection, record.key.tenant);
+        when {
+            Ok(Some(found)) <- mapper.find(record.key.depot);
+            true <- found == record;
+            Ok(_) <- File.append_text(watch.path, "G" + record.key.depot)
+        } else { _ -> Err(Error(Unexpected, "Expected locked snapshot")) };
+        if {
+            watch.refuse and (record.key.depot == "b" or record.key.depot == "c") -> Err(Error(Veto, "Blocked by guard"));
+            watch.revise -> when { Ok(_) <- record.update(WarehouseChange().set_label("Touched"), mapper) }
+                else { _ -> Err(Error(Unexpected, "Could not revise record")) };
+                Ok(Unit);
+            _ -> Ok(Unit)
+        }.
+}.
+
+impl Deleted[WarehouseRecord] for Watch {
+    (watch: Watch) deleted(connection: Connection, record: WarehouseRecord): Result[Unit, Error] ->
+        when {
+            Ok(None) <- Warehouse.bind(connection, record.key.tenant).find(record.key.depot);
+            Ok(_) <- Warehouse.bind(connection, "destroy-audit").create(NewWarehouse(record.key.depot, record.value.label));
+            Ok(_) <- File.append_text(watch.path, "D" + record.key.depot)
+        } else { _ -> Err(Error(Unexpected, "Expected removed snapshot")) };
+        if {
+            watch.refuse and (record.key.depot == "b" or record.key.depot == "c") -> Err(Error(Veto, "Blocked by listener"));
+            _ -> Ok(Unit)
+        }.
+}.
+
+/** Handle a rejected post-delete callback while retaining an earlier write. */
+recover(connection: Connection, watch: Watch): Result[Bool, Error] ->
+    let storage = TransactionSession(connection);
+    let hooks = Deletion[WarehouseRecord]().listen(watch);
+    when {
+        Ok(_) <- Warehouse.create_in(storage, "retained", NewWarehouse("x", "Before"));
+        Err(reason) <- Warehouse.destroy_with(storage, "destroy", ["b", "a"], hooks);
+        true <- reason.code == Veto;
+        Ok(2) <- Warehouse.bind(connection, "destroy").query().count();
+        Ok(0) <- Warehouse.bind(connection, "destroy-audit").query().count()
+    } else { _ -> Ok(false) };
+    Ok(true).
+
+/** Single-row guards never run on stale input and leave no dependent writes on failure. */
+single(pool: Pool, path: String): Bool ->
+    let mapper = Warehouse.bind(pool, "one");
+    let storage = PooledSession(pool);
+    let watch = Watch(path = path, refuse = false, revise = false);
+    let veto = Watch(path = path, refuse = true, revise = false);
+    let revising = Watch(path = path, refuse = false, revise = true);
+    let hooks = Deletion[WarehouseRecord]().guard(watch).listen(watch);
+    when {
+        Ok(_) <- File.write_text(path, "");
+        Ok(original) <- mapper.create(NewWarehouse("c", "Single"));
+        Err(InvalidRevision) <- Warehouse.delete_guarded(storage, original.key, 0, hooks);
+        Err(RevisionConflict) <- Warehouse.delete_guarded(storage, original.key, 2, hooks);
+        Err(MissingRecord) <- Warehouse.delete_guarded(storage, {tenant: "other-one", depot: "c"}, 1, hooks);
+        true <- File.read_text(path) == Ok("");
+        Err(Error {code: Veto, message: _}) <- Warehouse.delete_guarded(storage, original.key, 1,
+            Deletion[WarehouseRecord]().guard(veto).listen(watch));
+        Err(RevisionConflict) <- Warehouse.delete_guarded(storage, original.key, 1,
+            Deletion[WarehouseRecord]().guard(revising).listen(watch));
+        Err(Error {code: Veto, message: _}) <- Warehouse.delete_guarded(storage, original.key, 1,
+            Deletion[WarehouseRecord]().guard(watch).listen(veto));
+        Ok(Some(unchanged)) <- mapper.find("c");
+        true <- unchanged == original;
+        Ok(None) <- Warehouse.bind(pool, "destroy-audit").find("c");
+        Ok(removed) <- Warehouse.delete_guarded(storage, original.key, 1, hooks);
+        true <- removed == original;
+        Err(MissingRecord) <- Warehouse.delete_guarded(storage, original.key, 1, hooks);
+        true <- File.read_text(path) == Ok("GcGcGcDcGcDc");
+        Ok(Some(_)) <- Warehouse.bind(pool, "destroy-audit").find("c")
+    } else { _ -> false };
+    true.
+
+/** Match the input set once, then delete just the locked rows at their original revisions. */
+verify(pool: Pool, path: String): Bool ->
+    let mapper = Warehouse.bind(pool, "destroy");
+    let other = Warehouse.bind(pool, "outside");
+    let watch = Watch(path = path, refuse = false, revise = false);
+    let veto = Watch(path = path, refuse = true, revise = false);
+    let revising = Watch(path = path, refuse = false, revise = true);
+    let base = PooledSession(pool);
+    let observed = base.listen(watch);
+    let hooks = Deletion[WarehouseRecord]().guard(watch).listen(watch);
+    let ids = ["b", "missing", "a", "b"];
+    when {
+        Ok(0) <- Warehouse.destroy_in(Session(None), "destroy", []);
+        Ok(a) <- mapper.create(NewWarehouse("a", "First"));
+        Ok(_) <- mapper.create(NewWarehouse("b", "Second"));
+        Ok(_) <- other.create(NewWarehouse("a", "Elsewhere"));
+        Ok(0) <- Warehouse.destroy_with(observed, "destroy", ["missing"], hooks);
+        true <- File.read_text(path) == Ok("Q");
+        Err(blocked) <- Warehouse.destroy_with(observed, "destroy", ids, Deletion[WarehouseRecord]().guard(veto).listen(watch));
+        true <- blocked.code == Veto and File.read_text(path) == Ok("QQGaGb");
+        Err(stale) <- Warehouse.destroy_with(base, "destroy", ["a"], Deletion[WarehouseRecord]().guard(revising));
+        true <- stale.code == IncompleteDeletion;
+        Ok(Some(unchanged)) <- mapper.find("a");
+        true <- unchanged == a;
+        Ok(true) <- transaction[Bool](pool, (connection) -> recover(connection, veto));
+        Ok(Some(_)) <- Warehouse.bind(pool, "retained").find("x");
+        Ok(_) <- File.write_text(path, "");
+        Ok(2) <- Warehouse.destroy_with(observed, "destroy", ids, hooks);
+        true <- File.read_text(path) == Ok("QGaGbQDaDb");
+        Ok(0) <- mapper.query().count();
+        Ok(2) <- Warehouse.bind(pool, "destroy-audit").query().count();
+        Ok(Some(_)) <- other.find("a");
+        Some(stamp) <- Timestamps.parse("2026-01-01T00:00:00Z");
+        Ok(row) <- Delivery.bind(pool, "destroy").create(NewDelivery(stamp));
+        Ok(1) <- Delivery.destroy_in(base, "destroy", [row.key.id, row.key.id])
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-destroy")
+    } else { _ -> false };
+    let passed = verify(pool, root + "/trace") and single(pool, root + "/trace");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Single and multi-key deletion, scoped string and integer IDs, ordered callbacks, veto, revision guard and savepoint rollback passed").

@@ -1,0 +1,102 @@
+/** Run trusted Terlan command descriptions within a shared operation budget. */
+module turlo.runtime.Processes.
+
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.system.Process.{Command, Output, ProcessError, TimedOut, InvalidRequest}.
+import std.time.Clock.
+import turlo.runtime.Operations.Operation.
+import turlo.runtime.Work.Budget.
+import turlo.runtime.Streams.{Transfer, Sink, Source}.
+
+/** A bounded command execution backend. */
+pub trait Executor[Driver] {
+    /** Execute exactly one attempt with its effective timeout. The attempt number starts at one. */
+    (driver: Driver) execute(command: Command, number: Int): Result[Output, ProcessError].
+}.
+
+/** The VM process capability. The child receives the command's argument vector directly. */
+pub type Native.
+
+/** Delegate startup, stdin, capture limits, timeout and process cleanup to Terlan. */
+pub impl Executor for Native {
+    /** Return standard output and error even for a nonzero exit. */
+    (driver: Native) execute(command: Command, number: Int): Result[Output, ProcessError] ->
+        command.run().
+}.
+
+/** A strict local fake. It never starts a child, even when the command does not match. */
+pub struct ExpectedCommand { command: Command, output: Output }.
+
+/** Match the complete command except for the deadline cap applied at dispatch. */
+pub impl Executor for ExpectedCommand {
+    /** Fail on an unexpected executable, input, environment, directory, capture limit or arguments. */
+    (fake: ExpectedCommand) execute(command: Command, number: Int): Result[Output, ProcessError] ->
+        if {
+            command.timeout_ms > 0 and command.timeout_ms <= fake.command.timeout_ms
+                and command == fake.command.with_timeout_ms(command.timeout_ms) -> Ok(fake.output);
+            _ -> Err(ProcessError(code = InvalidRequest, message = "Unexpected command", program = command.program))
+        }.
+}.
+
+/** Configure a command once, retaining the original timeout across attempts. */
+pub struct Runner { #operation: Operation, #command: Command }.
+
+/** Bind a trusted executable and arguments to operation metadata and retry policy. */
+pub constructor Runner {
+    /** Use an explicit operation to register observers or permit retries. */
+    (command: Command, operation: Operation): Runner -> Runner { #operation: operation, #command: command };
+    /** Use the default single attempt without a listener. */
+    (command: Command): Runner -> Runner { #operation: Operation("process"), #command: command }
+}.
+
+/** Preserve exit status in the trace without forwarding output, arguments or environment. */
+status(result: Result[Output, ProcessError]): Option[Int] ->
+    case result { Ok(output) -> Some(output.status); Err(_) -> None }.
+
+/** Retry only a timed out command or a temporary failure exit (EX_TEMPFAIL). */
+transient(result: Result[Output, ProcessError]): Bool ->
+    case result { Ok(output) -> output.status == 75; Err(reason) -> reason.code == TimedOut }.
+
+/** Report exhaustion without launching a command. */
+process_expired(command: Command): Result[Output, ProcessError] ->
+    Err(ProcessError(code = TimedOut, message = "Process budget exhausted", program = command.program)).
+
+/** Recompute the timeout after every wait. A late result cannot escape its enclosing budget. */
+attempt(runner: Runner, budget: Budget, driver: Executor, number: Int): Result[Output, ProcessError] ->
+    let command = runner.#command;
+    let op = runner.#operation;
+    let remaining = budget.remaining_ms();
+    when { true <- remaining > 0 } else { _ -> process_expired(command) };
+    let timeout = if { command.timeout_ms < remaining -> command.timeout_ms; _ -> remaining };
+    let start = Clock.monotonic_time_ns();
+    let result = driver.execute(command.with_timeout_ms(timeout), number);
+    _ <- op.completed(number, start, timeout, status(result), budget);
+    if {
+        not budget.active() -> process_expired(command);
+        transient(result) and op.retry_ready(number, budget) -> attempt(runner, budget, driver, number + 1);
+        _ -> result
+    }.
+
+/** Run with a supplied executor. Retry only replay-safe commands under an explicit retry policy. */
+pub (runner: Runner) using(budget: Budget, driver: Executor): Result[Output, ProcessError] ->
+    attempt(runner, budget, driver, 1).
+
+/** Run through std.system.Process with the earlier of the command timeout and the shared deadline. */
+pub (runner: Runner) run(budget: Budget): Result[Output, ProcessError] ->
+    attempt(runner, budget, Native, 1).
+
+/** Deliver stdout and stderr before exit. Return the exit status or the first failure.
+ * Streaming commands always run once, even with a retry policy.
+ */
+pub (runner: Runner) stream(budget: Budget, chunk_bytes: Int, sink: Sink): Result[Int, Error] ->
+    let flow = Transfer(operation = runner.#operation, budget = budget, maximum = runner.#command.output_limit_bytes,
+        chunk_bytes = chunk_bytes, http = false);
+    flow.run(runner.#command, sink).
+
+/** Consume a supplied output source instead of launching the configured command. */
+pub (runner: Runner) stream_from(budget: Budget, chunk_bytes: Int, source: Source, sink: Sink): Result[Int, Error] ->
+    let flow = Transfer(operation = runner.#operation, budget = budget, maximum = runner.#command.output_limit_bytes,
+        chunk_bytes = chunk_bytes, http = false);
+    flow.using(source, sink).

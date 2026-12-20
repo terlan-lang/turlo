@@ -1,0 +1,137 @@
+#!/usr/bin/env -S terlc run
+/** Exercise a shared service graph across HTTP and CLI entry points. */
+import turlo.foundation.Application.Bootstrap.
+import std.collections.{List, Map}.
+import std.core.{Error, Int, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.crypto.Password.
+import turlo.orm.FixtureDefaults.FixtureDefaults.
+import turlo.orm.Factories.{Factory, Fake}.
+import turlo.orm.Temporal.ReferenceTime.
+import std.http.{Request, Response}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import turlo.foundation.Application.
+import turlo.foundation.Application.{App, InvalidCommand, UnknownCommand}.
+import turlo.routing.Routes.{RouteSet, Route, Get}.
+import turlo.testing.TestClient.TestClient.
+
+type Failure.
+struct Dependencies { log: String, label: String }.
+
+record(path: String, value: String): Unit ->
+    assert(File.append_text(path, value) == Ok(Unit));
+    Unit.
+
+configure(environment: Map[String, String]): Result[String, Error] ->
+    when { Some(path) <- environment.get("LOG") } else { _ -> Err(Error(Failure, "missing LOG")) };
+    _ <- record(path, "C");
+    Ok(path).
+
+provide(path: String): Result[Dependencies, Error] ->
+    _ <- record(path, "P");
+    Ok(Dependencies(log = path, label = "live")).
+
+fake(path: String): Result[Dependencies, Error] ->
+    Ok(Dependencies(log = path, label = "fake")).
+
+description(): Json -> Json.object().
+
+routes(deps: Dependencies): RouteSet ->
+    RouteSet().add(Route(Get, "/", (_request: Request) -> Response.text(deps.label), description)).
+
+command(deps: Dependencies, args: List[String]): Result[Int, Error] ->
+    _ <- record(deps.log, deps.label);
+    Ok(args.length()).
+
+first(deps: Dependencies): Result[Unit, Error] ->
+    _ <- record(deps.log, "1");
+    Ok(Unit).
+
+last(deps: Dependencies): Result[Unit, Error] ->
+    _ <- record(deps.log, "2");
+    Err(Error(Failure, "shutdown")).
+
+work(app: App[Dependencies]): Result[Int, Error] ->
+    let client = TestClient(app.router());
+    assert(client.send(Request(path = "/")).body_text() == Some(app.services.label));
+    assert(app.command_names() == ["count"]);
+    assert(app.dispatch("unknown") == Err(Error(UnknownCommand, "Unknown command unknown")));
+    app.dispatch("count", ["a", "b"]).
+
+failed(_app: App[Dependencies]): Result[Int, Error] -> Err(Error(Failure, "body")).
+
+verify(log: String): Bool ->
+    let plan = Bootstrap(configure, provide, routes).command("count", command).on_shutdown(first);
+    let env = Map({"LOG", log});
+    let failing = plan.on_shutdown(last);
+    when {
+        Err(duplicate) <- plan.command("count", command).boot(env);
+        true <- duplicate.code == InvalidCommand;
+        Err(_) <- plan.command(" ", command).boot(env);
+        Err(_) <- plan.boot(Map[String, String]());
+        false <- File.exists(log);
+        Ok(2) <- plan.run(env, work);
+        Ok("CPlive1") <- File.read_text(log);
+        Ok(2) <- plan.providing(fake).run(env, work);
+        Ok("CPlive1Cfake1") <- File.read_text(log);
+        Err(cleanup) <- failing.run(env, work);
+        true <- cleanup.message == "shutdown";
+        Err(body) <- failing.run(env, failed);
+        true <- body.message == "body"
+    } else { _ -> false };
+    File.read_text(log) == Ok("CPlive1Cfake1CPlive21CP21").
+
+/** Record provider resolution separately from password encoding and boot. */
+defaults(deps: Dependencies): FixtureDefaults ->
+    _ <- record(deps.log, "D");
+    let clock = if { deps.label == "live" -> ReferenceTime(1000000); _ -> ReferenceTime(2000000) };
+    FixtureDefaults(clock, (plain: String) ->
+        _ <- record(deps.log, "H");
+        Password.hash(plain)).
+
+/** The same draft definition works with either application's clock. */
+events(settings: FixtureDefaults, seed: Int): Factory[{id: Int, time: Int, seed: Int}] ->
+    Factory((fake: Fake) -> {id: fake.sequence, time: settings.clock.unix_milliseconds(), seed: seed}).
+
+/** Boot three applications together to check lazy resolution, provider
+ * isolation, the standard fallback and continuation across clocks. */
+fixtures(log: String): Bool ->
+    let env = Map({"LOG", log});
+    let base = Bootstrap(configure, provide, routes);
+    let plan = base.fixture_defaults(defaults).plugins([]).command("count", command).on_shutdown(first);
+    when {
+        Ok(live) <- plan.boot(env);
+        Ok(other) <- plan.providing(fake).boot(env);
+        Ok(standard) <- base.boot(env);
+        Ok("CPCCP") <- File.read_text(log)
+    } else { _ -> false };
+    let samples = live.fixtures(42);
+    let changed = other.fixtures();
+    let fallback = standard.fixtures();
+    when {
+        Ok("CPCCPDD") <- File.read_text(log);
+        true <- fallback.seed == 0 and fallback.provider.clock.unix_milliseconds() > 2;
+        true <- Password.verify("test", fallback.provider.password("test"));
+        Ok(batch) <- samples.take(events);
+        true <- batch.values == [{id: 1, time: 1, seed: 42}];
+        Ok(next) <- batch.rest.with_provider(changed.provider).take(events);
+        true <- next.values == [{id: 2, time: 2, seed: 42}];
+        true <- Password.verify("fixture", changed.provider.password("fixture"));
+        Ok("CPCCPDDH") <- File.read_text(log);
+        Ok(_) <- standard.shutdown();
+        Ok(_) <- other.shutdown();
+        Ok(_) <- live.shutdown()
+    } else { _ -> false };
+    File.read_text(log) == Ok("CPCCPDDH11").
+
+run(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-bootstrap") } else { _ -> false };
+    let passed = verify(root + "/log") and fixtures(root + "/fixtures");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Validated bootstrap, dependency overrides, HTTP, commands and reverse shutdown passed").

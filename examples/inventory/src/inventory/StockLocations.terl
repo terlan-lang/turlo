@@ -1,0 +1,20 @@
+/** Resolve primary and optional backup locations within the same project. */
+module inventory.StockLocations.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+
+/** A missing backup leaves the primary warehouse and effective location available. */
+pub struct Location { code: String, home: String, backup: Option[String], version: Option[Int], effective: String }.
+
+/** Prefer a backup at or above the requested revision. Keep products without a qualifying backup. */
+pub locations(project: String, minimum: Int): Result[List[Location], Error] ->
+    sql[Location] {
+        SELECT p.code, w.display_name AS home, b.display_name AS backup,
+               b.revision AS version, coalesce(b.display_name, w.display_name) AS effective
+        FROM products p
+        JOIN warehouses w ON w.project = p.project AND w.code = p.warehouse
+        LEFT JOIN warehouses b ON b.project = p.project AND b.code = p.backup AND b.revision >= ${minimum}
+        WHERE p.project = ${project}
+        ORDER BY p.code
+    }.

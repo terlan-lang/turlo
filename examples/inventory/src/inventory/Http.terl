@@ -1,0 +1,43 @@
+/** Inventory HTTP routes and offline OpenAPI contracts. */
+module inventory.Http.
+
+import inventory.Product.
+import std.collections.Map.
+import std.core.Option.
+import std.data.Json.
+import std.http.{Request, Response, Router}.
+import turlo.auth.Members.BearerScope.
+import turlo.http.OpenApi.
+import turlo.database.PostgresSessions.Session.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.{Route, RouteSet, Get}.
+
+/** Report process liveness without opening a database connection. */
+health(_request: Request): Response -> Response().json({status: "ok"}).
+
+/** Describe the public liveness response. */
+describe_health(): Json ->
+    let schema = OpenApi.object_schema(Json.encode({status: OpenApi.string_enum(["ok"])}), ["status"]);
+    Json.encode({operationId: "health", responses: {"200": OpenApi.response("Service is running", schema)}}).
+
+/** Choose the authorized project and database once. Only a validated, permitted operation opens storage. */
+routes(environment: Map[String, String]): RouteSet ->
+    let access = BearerScope(environment.get("TURLO_INVENTORY_PROJECT"), environment.get("TURLO_INVENTORY_TOKEN_SHA256"));
+    let storage = Session(url = environment.get("TERLAN_DATABASE_URL"));
+    RouteSet().add(Route(Get, "/health", health, describe_health))
+        .resource("/projects/:project/warehouses/:warehouse/products",
+            Product.under_warehouse("warehouses.products", access, storage))
+        .resource("/projects/:project/products", Product.crud("projects.products", "Product", access, storage)).
+
+/** Mount the application using the server's environment snapshot. */
+pub configure_router(environment: Map[String, String]): Router ->
+    routes(environment).mount(Router()).
+
+/** Discover routes offline. Protected requests fail closed without credentials. */
+pub router(): Router -> configure_router(Map[String, String]()).
+
+/** Export the same routes and public product fields without loading credentials or storage. */
+pub openapi(): Json ->
+    let paths = OpenApi.paths(Json.object(), routes(Map[String, String]()));
+    let components = Json.encode({securitySchemes: {bearer: {"type": "http", scheme: "bearer"}}});
+    OpenApi.document("inventory", "0.1.0", paths, components).

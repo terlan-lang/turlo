@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+checkout=$1
+url=$2
+revision=$3
+cache=$4/git
+if [ -f "$checkout" ]; then
+    [ "$url" = https://github.com/terlan-lang/terlan-postgres.git ] || exit 1
+    origin=$url
+else
+    origin=$(git -C "$checkout" config --get remote.origin.url) || { echo "checkout has no origin" >&2; exit 1; }
+fi
+repository=${url#https://github.com/}
+repository=${repository%.git}
+case "${origin%.git}" in
+    "https://github.com/$repository"|"git@github.com:$repository"|"ssh://git@github.com/$repository") ;;
+    *) echo "expected a checkout of $url" >&2; exit 1 ;;
+esac
+case "$revision" in *[!a-f0-9]*|'') exit 1 ;; esac
+[ "${#revision}" -eq 40 ] || exit 1
+
+# The compiler verifies the cached origin, revision and tree when writing the lock.
+mkdir -p -- "$cache"
+cached=$cache/$revision
+if [ ! -e "$cached" ]; then
+    seed=$(mktemp -d "$cache/.turlo-seed.XXXXXXXX")
+    trap 'if [ -d "$seed" ]; then rm -r -- "$seed"; fi' EXIT
+    git clone --quiet --no-checkout --no-local -- "$checkout" "$seed"
+    if [ -f "$checkout" ]; then
+        expected=$(cat "$(dirname "$checkout")/terlan-postgres.rev")
+        [ "$(git -C "$seed" rev-parse HEAD)" = "$expected" ] || { echo "turlo: PostgreSQL mirror does not match release pin" >&2; exit 1; }
+    fi
+    if [ -f "$checkout" ] && ! git -C "$seed" cat-file -e "$revision^{commit}" 2>/dev/null; then
+        GIT_TERMINAL_PROMPT=0 git -C "$seed" fetch --quiet --no-tags "$url" "$revision" || {
+            echo "turlo: revision $revision is outside the release mirror. Supply the original checkout or publish this pin." >&2
+            exit 1
+        }
+    fi
+    git -C "$seed" checkout --quiet --detach "$revision"
+    git -C "$seed" remote set-url origin "$url"
+    mv -nT -- "$seed" "$cached"
+fi

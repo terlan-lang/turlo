@@ -1,0 +1,88 @@
+/** Observe completed PostgreSQL statements without passing bound values to listeners. */
+module turlo.orm.QueryEvents.
+
+import std.collections.List.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.
+import std.db.Postgres.{Connection, Pool, Row}.
+import std.time.Clock.
+
+/** One successful statement. SQL retains placeholders. Duration excludes listener
+ * work, row mapping and commit. A later rollback does not retract an event.
+ */
+pub type ExecutedQuery = {
+    connection: String,
+    dialect: String,
+    sql: String,
+    parameter_count: Int,
+    duration_ns: Int,
+}.
+
+/** A synchronous observer. Keep callbacks short and avoid querying the observed session. */
+pub trait QueryListener[Listener] {
+    /** Handle one completed statement without access to its parameters or result rows. */
+    (listener: Listener) executed(event: ExecutedQuery): Unit.
+}.
+
+/** Immutable observer configuration carried by a session and its related mappers. */
+pub struct QueryEvents { connection: String, #hooks: List[(ExecutedQuery) -> Unit] }.
+
+/** Start without observers. No clock is read until a listener is attached. */
+pub constructor QueryEvents {
+    /** Use the default connection name for an unnamed binding. */
+    (): QueryEvents -> QueryEvents { connection: "default", #hooks: [] }
+}.
+
+/** Preserve all listeners when selecting a named connection. */
+pub (events: QueryEvents) named(name: String): QueryEvents ->
+    QueryEvents { connection: name, #hooks: events.#hooks }.
+
+/** Append an observer to a new configuration. Existing bindings remain unchanged. */
+pub (events: QueryEvents) listen[Listener](listener: QueryListener[Listener]): QueryEvents ->
+    QueryEvents { connection: events.connection, #hooks: events.#hooks.concat([(event: ExecutedQuery) -> listener.executed(event)]) }.
+
+/** Notify every observer once in registration order. */
+emit(hooks: List[(ExecutedQuery) -> Unit], event: ExecutedQuery): Unit ->
+    case hooks {
+        [] -> Unit;
+        [notify | rest] -> _ <- notify(event);
+            emit(rest, event)
+    }.
+
+/** Retain only metadata, including the number of placeholders. */
+completed(events: QueryEvents, start: Int, sql: String, count: Int): Unit ->
+    let elapsed = Clock.monotonic_time_ns() - start;
+    emit(events.#hooks, {connection: events.connection, dialect: "postgres",
+        sql: sql, parameter_count: count, duration_ns: elapsed}).
+
+/** Run a parameterized single-row query. Bind all user values through params.
+ * The SQL string itself is visible to listeners. A missing row counts as success.
+ */
+pub (events: QueryEvents) one(target: Pool | Connection, sql: String, params: List[Json]): Result[Option[Row], Error] ->
+    when { false <- events.#hooks.is_empty() } else { _ -> Postgres.query_one(target, sql, params) };
+    let start = Clock.monotonic_time_ns();
+    when { Ok(result) <- Postgres.query_one(target, sql, params) } else { Err(error) -> Err(error) };
+    _ <- completed(events, start, sql, params.length());
+    Ok(result).
+
+/** Run a parameterized row query. The listener sees placeholder SQL only when
+ * values are supplied through params. Driver errors return without notification.
+ */
+pub (events: QueryEvents) rows(target: Pool | Connection, sql: String, params: List[Json]): Result[List[Row], Error] ->
+    when { false <- events.#hooks.is_empty() } else { _ -> Postgres.query(target, sql, params) };
+    let start = Clock.monotonic_time_ns();
+    when { Ok(result) <- Postgres.query(target, sql, params) } else { Err(error) -> Err(error) };
+    _ <- completed(events, start, sql, params.length());
+    Ok(result).
+
+/** Run a parameterized PostgreSQL command and notify listeners on success.
+ * The event includes the placeholder SQL and binding count, never the values.
+ */
+pub (events: QueryEvents) execute(target: Pool | Connection, sql: String, params: List[Json]): Result[Int, Error] ->
+    when { false <- events.#hooks.is_empty() } else { _ -> Postgres.execute(target, sql, params) };
+    let start = Clock.monotonic_time_ns();
+    when { Ok(result) <- Postgres.execute(target, sql, params) } else { Err(error) -> Err(error) };
+    _ <- completed(events, start, sql, params.length());
+    Ok(result).

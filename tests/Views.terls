@@ -1,0 +1,216 @@
+#!/usr/bin/env -S terlc run
+/** Verify generation, diagnostic boundaries and protection for existing source. */
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.io.{Directory, File}.
+import std.io.Console.{eprintln, println}.
+import std.system.{Environment, Process}.
+
+generate(root: String, expected: String): Bool ->
+    let framework = Environment.current_directory();
+    let compiler = case Environment.get("TERLC") { Some(tool) -> tool; _ -> "terlc" };
+    when {
+        Ok(output) <- Process.command(framework + "/bin/views").with_arguments([framework, compiler])
+            .with_timeout_ms(120000).with_working_directory(root).run()
+    } else { _ -> false };
+    if {
+        expected == "" and output.status == 0 -> true;
+        expected != "" and output.status != 0 and output.stderr.contains(expected) -> true;
+        _ -> let _error = eprintln(output.stderr + output.stdout); false
+    }.
+
+/** Exercise the real compiler and CLI, including a repeated handler and a Unicode prefix. */
+compile_view(root: String, expected: String, reason: String): Bool ->
+    let framework = Environment.current_directory();
+    when {
+        Ok(result) <- Process.command(framework + "/bin/turlo").with_arguments(["check"])
+            .with_working_directory(root).with_timeout_ms(180000).run()
+    } else { _ -> false };
+    if {
+        expected == "" and result.status == 0 -> true;
+        expected != "" and result.status == 1 and result.stderr.contains("  --> " + expected)
+            and result.stderr.contains(reason)
+            and result.stderr.contains("generated at ") and not result.stderr.contains("turlo-key") -> true;
+        _ -> let _error = eprintln(result.stderr + result.stdout); false
+    }.
+
+diagnostics(root: String): Bool ->
+    let model = "pub struct Item { code: String, count: Int }.\n"
+        + "reserve(_request: Request, code: String): Response -> Response.text(code).\n";
+    let page = "template Card { item: Item, } -> html {\n"
+        + "<button ng-post={reserve(item.code)}>First</button>\n"
+        + "☕ <button ng-post={reserve(item.count)}>Second</button>\n}.";
+    let external = "template Card from \"./card.terl.html\" { item: Item, }.";
+    let markup = "<!-- <button ng-get={reserve(item.count)}> -->\n"
+        + "<button ng-get={reserve(item.count)}>Read</button>";
+    let view = root + "/views/Card.terl";
+    when {
+        Ok(_) <- Directory.create_all(root + "/views");
+        Ok(_) <- Directory.create_all(root + "/src/shop");
+        Ok(_) <- File.write_text(root + "/terlan.toml", "[package]\nname = \"shop\"\nnamespace = \"shop\"\nversion = \"0.1.0\"\n"
+            + "[build]\nsource_roots = [\"src\"]\nartifact = \"library\"\n[dependencies]\nturlo = { path = \"" + Environment.current_directory() + "\" }\n");
+        Ok(_) <- File.write_text(view, model + page);
+        true <- compile_view(root, "views/Card.terl:5:28", "error[type_mismatch]");
+        Ok(_) <- File.write_text(view, model + page.replace("reserve(item.count)", "missing(item.code)"));
+        true <- compile_view(root, "views/Card.terl:5:20", "unresolved value `missing`");
+        Ok(_) <- File.write_text(view, model + "wrong(code: String): Response -> Response.text(code).\n"
+            + page.replace("reserve(item.count)", "wrong(item.code)"));
+        true <- compile_view(root, "views/Card.terl:6:20", "function arity mismatch");
+        Ok(_) <- File.write_text(view, model + external);
+        Ok(_) <- File.write_text(root + "/views/card.terl.html", markup);
+        true <- compile_view(root, "views/card.terl.html:2:25", "error[type_mismatch]");
+        Ok(_) <- File.write_text(root + "/views/card.terl.html", markup.replace("item.count", "item.code").replace(">Read", ">☕ {item.missing}"));
+        true <- compile_view(root, "views/card.terl.html:2:40", "invalid field path `item.missing`");
+        Ok(_) <- File.write_text(root + "/views/card.terl.html", markup.replace("item.count", "item.code"));
+        true <- compile_view(root, "", "")
+    } else { _ -> false };
+    true.
+
+check(root: String): Bool ->
+    let dest = root + "/src/shop/turlo_views/";
+    let view = root + "/views/Book.terl";
+    let input = "template Book { book: BookInfo, } -> html {\n"
+        + "<!-- ng-post={ignored(book.id)} -->\n"
+        + "<button title=\"ng-post={literal(book.id)}\" ng-get={read_book(book.code)}>Read</button>\n"
+        + "<button ng-get={read_book(book.code)}>Again</button>\n}.";
+    let collection = "template Book from \"./books.terl.html\" { books: Live[List[BookInfo]], }.";
+    let filtered = collection.replace("books: Live[List[BookInfo]]", "term: String = \"\", books: Live[List[BookInfo]] = Live(catalog(term))");
+    let repeated = "<ul><li ng-repeat=\"book in books\">{book.title}<button ng-post={borrow(book.code)}>Borrow</button></li></ul>";
+    let live = "template Book { book: Live[BookInfo], } -> html {\n"
+        + "<!-- <div ng-app>{book.comment}</div> --><p>{book.outside}</p>"
+        + "<div ng-app><div title=\"{book.attr}\">{book.count}</div>"
+        + "<div ng-non-bindable><div>{book.literal}</div></div>"
+        + "<script>{book.script}</script><style>{book.style}</style>"
+        + "<b>{book.count}</b></div><p>{book.after}</p>\n}.";
+    let event = "pub struct Saved { private: Int, message: String }.\n"
+        + "template Book { book: Live[BookInfo], saved: Channel[Saved], } -> html {\n"
+        + "<article ng-app>{book.count}<section ng-channel={saved}><span ng-bind=\"message\"></span></section></article>\n}.";
+    when {
+        Ok(_) <- Directory.create_all(root + "/src/shop");
+        Ok(_) <- Directory.create_all(root + "/views");
+        Ok(_) <- File.write_text(root + "/terlan.toml", "[package]\nnamespace = \"shop\"\n");
+        Ok(_) <- File.write_text(view, event);
+        true <- generate(root, "");
+        Ok(channel) <- File.read_text(dest + "Book.terl");
+        true <- channel.contains("Json.encode({message: event.message})") and not channel.contains("event.private");
+        Ok(_) <- File.write_text(view, event.replace("ng-bind=\"message\"", "ng-bind=\"misspelled\""));
+        true <- generate(root, "views/Book.terl:3:63 expected a public String field on Saved");
+        Ok(_) <- File.write_text(view, event.replace("ng-bind=\"message\"", "ng-bind=\"private\""));
+        true <- generate(root, "views/Book.terl");
+        Ok(_) <- File.write_text(view, event.replace("<span ng-bind=\"message\"></span>", ""));
+        true <- generate(root, "views/Book.terl");
+        Ok(_) <- File.write_text(view, collection);
+        Ok(_) <- File.write_text(root + "/views/books.terl.html", repeated);
+        true <- generate(root, "");
+        Ok(list) <- File.read_text(dest + "Book.terl");
+        true <- list.contains("links.row_key(") and list.contains("title: book.title");
+        true <- list.contains("item.code");
+        [_, _, _, _] <- list.split("book.code // turlo-key views/books.terl.html:1:");
+        Ok(_) <- File.write_text(view, collection.replace("Live[List[BookInfo]]", "Live[List[BookInfo]] = Live(catalog())"));
+        Ok(_) <- File.write_text(root + "/views/books.terl.html", repeated.replace("book.code", "book.isbn"));
+        true <- generate(root, "");
+        Ok(bound) <- File.read_text(dest + "Book.terl");
+        true <- bound.contains("Live.Source[BookInfo] -> catalog()") and bound.contains("book.isbn") and not bound.contains(".code") and not bound.contains("Postgres");
+        Ok(repeat) <- File.read_text(dest + "Book.terl.html");
+        true <- repeat.contains("ng-repeat=\"book in turlo.record.books\"") and repeat.contains("index=\"turlo_key\"");
+        Ok(server) <- File.read_text(dest + "Book-row.terl.html");
+        true <- server.contains("{book.title}") and server.contains("ng-post={turlo_url_0}");
+        Ok(_) <- File.write_text(root + "/views/books.terl.html", repeated.replace("book.code", "other.code"));
+        true <- generate(root, "views/books.terl.html:1:71 expected an action on a field of book");
+        Ok(_) <- File.write_text(root + "/views/books.terl.html", repeated.replace("book in books", "book in others"));
+        true <- generate(root, "views/books.terl.html:1:9 expected a repeat over books");
+        Ok(_) <- File.write_text(view, filtered);
+        Ok(_) <- File.write_text(root + "/views/books.terl.html", repeated);
+        true <- generate(root, "views/Book.terl");
+        Ok(_) <- File.write_text(root + "/views/books.terl.html", "<input ng-model=\"term\">" + repeated);
+        true <- generate(root, "");
+        Ok(query) <- File.read_text(dest + "Book.terl");
+        true <- query.contains("Live.query_input(request)") and query.contains("catalog(search)") and query.contains("list_source(turlo_query)");
+        Ok(form) <- File.read_text(dest + "Book.terl.html");
+        true <- form.contains("data-turlo-filter=\"term\"") and form.contains("ng-model=\"term\"");
+        Ok(_) <- File.write_text(view, filtered.replace("catalog(term)", "catalog(other)"));
+        true <- generate(root, "views/Book.terl");
+        Ok(_) <- File.write_text(view, filtered.replace("catalog(term)", "catalog()"));
+        true <- generate(root, "views/Book.terl");
+        Ok(_) <- File.write_text(view, filtered.replace("String =", "Int ="));
+        true <- generate(root, "views/Book.terl");
+        Ok(_) <- File.write_text(view, live);
+        true <- generate(root, "");
+        Err(_) <- File.read_text(dest + "Book-row.terl.html");
+        Ok(record) <- File.read_text(dest + "Book.terl");
+        true <- record.contains("Json.encode({count: book.count})");
+        Ok(markup) <- File.read_text(dest + "Book.terl.html");
+        [_, _, _] <- markup.split("turlo.record.count");
+        true <- markup.contains("<!-- <div ng-app>{book.comment}</div> -->");
+        Ok(_) <- File.write_text(view, live.replace("{book.count}", "static"));
+        true <- generate(root, "views/Book.terl");
+        Ok(_) <- File.write_text(view, input);
+        Ok(_) <- File.write_text(root + "/views/Cart.terl", "template Cart from \"./cart.terl.html\" { cart: CartInfo, }.");
+        Ok(_) <- File.write_text(root + "/views/cart.terl.html", "<button ng-post={pay(cart.id)}>Pay</button>");
+        true <- generate(root, "");
+        Ok(registry) <- File.read_text(dest + "Endpoints.terl");
+        true <- registry.contains("Book.turlo_actions()") and registry.contains("Cart.turlo_actions()");
+        Ok(html) <- File.read_text(dest + "Book.terl.html");
+        true <- html.contains("ng-get={turlo_url_0}") and html.contains("ng-get={turlo_url_1}");
+        true <- html.contains("ng-post={ignored(book.id)}") and html.contains("ng-post={literal(book.id)}");
+        Ok(code) <- File.read_text(dest + "Book.terl");
+        Some({_, actions}) <- code.split_once("pub turlo_actions");
+        [_, _] <- actions.split("Endpoint(Get, ");
+        true <- generate(root, "");
+        true <- File.read_text(dest + "Book.terl") == Ok(code);
+        Ok(_) <- File.write_text(view, input.replace("book.code", "load(book.code)"));
+        true <- generate(root, "views/Book.terl");
+        true <- File.read_text(dest + "Book.terl") == Ok(code);
+        Ok(_) <- File.write_text(view, input);
+        Ok(_) <- File.write_text(root + "/views/BookList.terl", filtered.replace("template Book ", "template BookList "));
+        Ok(_) <- File.write_text(root + "/views/books.terl.html", "<input ng-model=\"term\">" + repeated);
+        Ok(_) <- File.write_text(root + "/views/Shelf.terl", "template Shelf from \"./shelf.terl.html\" {}.");
+        Ok(_) <- File.write_text(root + "/views/shelf.terl.html", "<main ng-app><missing-list></missing-list></main>");
+        true <- generate(root, "views/shelf.terl.html:1:14 <missing-list> unknown child");
+        Ok(_) <- File.write_text(root + "/views/shelf.terl.html", "<main ng-app><book-list></book-list><book-list></book-list></main>");
+        true <- generate(root, "");
+        Ok(parent) <- File.read_text(dest + "Shelf.terl");
+        [_, _, _] <- parent.split("BookList.child(request, key, links)");
+        Ok(child) <- File.read_text(dest + "BookList-child.terl.html");
+        true <- not child.contains(" ng-app");
+        Ok(_) <- File.write_text(root + "/views/BookList.terl", filtered.replace("template Book ", "template BookList ").replace("String = \"\"", "String"));
+        Ok(_) <- File.write_text(root + "/views/shelf.terl.html", "<main ng-app>\n  <book-list></book-list>\n</main>");
+        true <- generate(root, "views/shelf.terl.html:2:3 <book-list> missing required input term: String");
+        true <- File.read_text(dest + "Shelf.terl") == Ok(parent);
+        Ok(_) <- File.write_text(root + "/views/Shelf.terl", "template Shelf { initial: Int, } -> html {\n<main ng-app>\n<book-list term={initial}></book-list></main>\n}.");
+        true <- generate(root, "views/Shelf.terl:3:1 <book-list> expected term: String, found Int");
+        Ok(_) <- File.write_text(root + "/views/Shelf.terl", "template Shelf from \"./shelf.terl.html\" { initial: String, }.");
+        Ok(_) <- File.write_text(root + "/views/shelf.terl.html", "<main ng-app><book-list term={42}></book-list></main>");
+        true <- generate(root, "<book-list> expected term: String");
+        Ok(_) <- File.write_text(root + "/views/shelf.terl.html", "<main ng-app><book-list books={initial}></book-list></main>");
+        true <- generate(root, "<book-list> unknown or server-bound input");
+        Ok(_) <- File.write_text(root + "/views/shelf.terl.html", "<main ng-app><book-list term=\"a\" term=\"b\"></book-list></main>");
+        true <- generate(root, "<book-list> expected term: String");
+        Ok(_) <- File.write_text(root + "/views/shelf.terl.html", "<main ng-app><book-list term=\"Café & tea\"></book-list><book-list term={initial}></book-list></main>");
+        true <- generate(root, "");
+        Ok(bound_parent) <- File.read_text(dest + "Shelf.terl");
+        true <- bound_parent.contains("BookList.child(request, key, links, \"Café & tea\")") and bound_parent.contains("BookList.child(request, key, links, turlo_input)");
+        Ok(_) <- File.write_text(root + "/views/shelf.terl.html", "<main ng-app><book-list term={initial}></book-list><book-list/></main>");
+        true <- generate(root, "<book-list> expected an empty paired tag");
+        Ok(_) <- File.write_text(root + "/views/BookList.terl", filtered.replace("template Book ", "template BookList ").replace("String = \"\"", "String = \"tea\""));
+        Ok(_) <- File.write_text(root + "/views/shelf.terl.html", "<main ng-app><book-list></book-list></main>");
+        true <- generate(root, "");
+        Ok(defaulted) <- File.read_text(dest + "BookList.terl");
+        true <- defaulted.contains("links: EndpointFunctions.Binder, turlo_query: String = \"tea\"") and defaulted.contains("Live.valid_query(turlo_query)");
+        Ok(_) <- File.write_text(dest + "Book.terl", "local edit");
+        true <- generate(root, "edited files");
+        Ok("local edit") <- File.read_text(dest + "Book.terl")
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    case Directory.create_temporary("turlo-views") {
+        Err(_) -> false;
+        Ok(root) ->
+            let passed = diagnostics(root + "/consumer") and check(root);
+            let cleaned = Directory.remove_all(root);
+            passed and cleaned == Ok(Unit)
+    }.
+
+assert(run());
+println("Turlo view generation, list scopes, live projection boundaries, scoped captures, deduplication and edit protection passed").

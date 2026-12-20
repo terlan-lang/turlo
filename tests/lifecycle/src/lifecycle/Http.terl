@@ -1,0 +1,74 @@
+/** Probe shutdown ordering with a configured path and two distinct callbacks. */
+module lifecycle.Http.
+import turlo.foundation.Application.Bootstrap.
+import turlo.foundation.Extensions.{Extension, Package, Packages}.
+import turlo.foundation.Lifecycle.{Ready, Stopping}.
+import std.collections.Map.
+import std.core.{Error, Result, String, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.http.{Request, Response, Router}.
+import std.io.File.
+import std.vm.Process.
+import turlo.foundation.Application.
+import turlo.routing.RouterFilters.RouterFilters.
+import turlo.routing.Middleware.ResponseFilter.
+import turlo.routing.Routes.{Get, Route, RouteSet}.
+
+configure(env: Map[String, String]): Result[String, Error] ->
+    case env.get("HOOK_LOG") { Some(path) -> Ok(path); _ -> Ok("offline.log") }.
+provide(path: String): Result[String, Error] -> Ok(path).
+describe(): Json -> Json.object().
+version(): String -> "first".
+record(path: String, event: String): Unit ->
+    when { false <- path == "" } else { _ -> Unit };
+    let _written = File.append_text(path, version() + " " + event + "\n");
+    Unit.
+await_release(path: String): Unit ->
+    if {
+        File.exists(path + "." + version()) -> Unit;
+        _ -> _ <- Process.sleep(Process.timer(100)); await_release(path)
+    }.
+hold(path: String): Response ->
+    _ <- record(path, "start");
+    _ <- await_release(path);
+    _ <- record(path, "finish");
+    Response.text(version()).
+routes(path: String): RouteSet ->
+    RouteSet()
+        .add(Route(Get, "/version", (_request: Request) -> Response.text(version()), describe))
+        .add(Route(Get, "/hold", (_request: Request) -> hold(path), describe)).
+one(path: String): Result[Unit, Error] -> Ok(record(path, "one")).
+two(path: String): Result[Unit, Error] -> Ok(record(path, "two")).
+
+type Monitor.
+type MissingLog.
+start(settings: Map[String, String]): Result[Unit, Error] ->
+    when { Some(path) <- settings.get("HOOK_LOG"); false <- path == "" }
+    else { _ -> Err(Error(MissingLog, "Expected HOOK_LOG")) };
+    Ok(Unit).
+
+stop(settings: Map[String, String]): Result[Unit, Error] ->
+    when { Some(path) <- settings.get("HOOK_LOG") } else { _ -> Ok(Unit) };
+    Ok(record(path, "plugin")).
+
+/** Identify the plugin generation responsible for each served response. */
+impl ResponseFilter for Monitor {
+    (monitor: Monitor) transform(_request: Request, response: Response): Response ->
+        response.with_header("X-Monitor", version()).
+}.
+
+impl Extension for Monitor {
+    (_provider: Monitor) contribute(): Package ->
+        Package("monitor").response_filter(Monitor).setting("HOOK_LOG", "offline.log").on(Ready, start).on(Stopping, stop).
+}.
+
+/** Admit the configured application and retain its services until retirement. */
+pub configure_router(env: Map[String, String]): Router ->
+    let plan = Bootstrap(configure, provide, routes).on_shutdown(one).on_shutdown(two);
+    when { Ok(registry) <- Packages().add(Monitor).resolve(env) } else { _ -> Router() };
+    case registry.install(plan).boot(env) { Ok(app) -> app.router(); Err(_) -> Router() }.
+
+/** Offline declaration for package discovery. */
+pub router(): Router -> routes("offline.log").mount(Router()).

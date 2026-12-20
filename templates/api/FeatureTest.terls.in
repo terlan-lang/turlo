@@ -1,0 +1,19 @@
+#!/usr/bin/env -S terlc run
+/** Exercise the application's routes and commands in one isolated boot. */
+import __APP__.Http.
+import __APP__.Http.Services.
+import std.collections.Map.
+import std.core.{Error, Result, Unit}.
+import std.core.Result.Ok.
+import turlo.foundation.Application.App.
+import turlo.testing.Testing.
+import turlo.testing.Testing.Browser.
+
+smoke(app: App[Services]): Result[Unit, Error] ->
+    let visit = Browser(app.router()).get("/health");
+    assert(visit.status(200));
+    assert(visit.json_is("status", "ok"));
+    assert(Testing.exits(app, "about", ["--json"], 0));
+    Ok(Unit).
+
+assert(Http.bootstrap().run(Map[String, String](), smoke) == Ok(Unit)).

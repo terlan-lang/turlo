@@ -1,0 +1,70 @@
+#!/usr/bin/env -S terlc run
+/** Exercise concurrent reservations with application-local providers. */
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import turlo.orm.Factories.{Factory, Fixtures, SharedFixtures, Fake, Numbers, UniqueExhausted, InvalidCount}.
+import turlo.runtime.{Tasks, Work}.
+import turlo.runtime.Work.Budget.
+
+type Failed.
+type Item = {id: Int, depot: String, seed: Int}.
+
+/** Every worker enumerates the same domain with different settings. */
+items(depot: String, seed: Int): Factory[Item] ->
+    Numbers(1, 14).unique().map((fake: Fake, id: Int) -> {id: id, depot: depot, seed: seed}).
+
+/** Discard invalid requests before drawing two adjacent positions and a third. */
+draw(shared: SharedFixtures[String], depot: String, _budget: Budget): Result[List[Int], Error] ->
+    let local = shared.using(depot);
+    when {
+        Err(InvalidCount) <- local.draw(items, -1);
+        Ok([]) <- local.draw(items, 0);
+        Err(UniqueExhausted) <- local.draw(items, 14);
+        Ok([a, b]) <- local.draw(items, 2);
+        Ok([c]) <- local.draw(items);
+        true <- b.id == a.id + 1 and c.id > b.id;
+        true <- a.depot == depot and b.depot == depot and c.depot == depot;
+        true <- a.seed == 46 and b.seed == 46 and c.seed == 46
+    } else { _ -> Err(Error(Failed, "worker draw")) };
+    Ok([a.id, b.id, c.id]).
+
+/** Eight actors compete for the last value. */
+last(shared: SharedFixtures[String], _index: Int, _budget: Budget): Result[Int, Error] ->
+    case shared.draw(items) {
+        Ok([value]) -> Ok(value.id);
+        Err(UniqueExhausted) -> Ok(0);
+        _ -> Err(Error(Failed, "final draw"))
+    }.
+
+/** Fail after a reservation so cleanup must stop a running coordinator. */
+reject(shared: SharedFixtures[String], _index: Int, _budget: Budget): Result[Int, Error] ->
+    when { Ok([_]) <- shared.draw(items) } else { _ -> Err(Error(Failed, "unexpected exhaustion")) };
+    Err(Error(Failed, "rejected")).
+
+/** Check worker failure, isolation of later runs and continuation from a nonzero offset. */
+verify(): Bool ->
+    when {
+        Ok(workers) <- Tasks.parallel(8);
+        Ok(budget) <- Work.within_ms(5000);
+        Ok(start) <- Fixtures("home", 46).take(items);
+        Err(error) <- start.rest.parallel(workers, [1, 2], budget, reject);
+        true <- error.message == "rejected";
+        Ok(empty) <- start.rest.parallel(workers, List[Int](), budget, last);
+        true <- empty.values == [];
+        Ok(run) <- empty.rest.parallel(workers, ["a", "b", "c", "d"], budget, draw);
+        [a, b, c, d] <- run.values
+    } else { Err(error) -> _ <- println("first group failed"); false; _ -> false };
+    let ids = a.concat(b).concat(c).concat(d);
+    let expected = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    when {
+        true <- [id | id <- expected, [value | value <- ids, value == id] != [id]] == [];
+        Ok(final) <- run.rest.parallel(workers, [1, 2, 3, 4, 5, 6, 7, 8], budget, last);
+        true <- [n | n <- final.values, n != 0] == [14];
+        Err(UniqueExhausted) <- final.rest.take(items)
+    } else { _ -> false };
+    true.
+
+assert(verify());
+println("Concurrent fixture reservations, provider changes and final-value contention passed").

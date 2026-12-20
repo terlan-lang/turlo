@@ -1,0 +1,120 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Option.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Process}.
+
+struct Reply { status: String, cookie: String, xsrf: String, cache: String, body: String }.
+struct SessionPair { cookie: String, csrf: String }.
+
+header(lines: List[String], wanted: String): String ->
+    case lines {
+        [] -> "";
+        [line | rest] -> case line.split_once(":") {
+            Some({name, value}) -> if { name.lowercase() == wanted -> value.trim(); _ -> header(rest, wanted) };
+            None -> header(rest, wanted)
+        }
+    }.
+
+cookie_header(lines: List[String], prefix: String): String ->
+    case lines {
+        [] -> "";
+        [line | rest] -> let value = header([line], "set-cookie");
+            if { value.starts_with(prefix) -> value; _ -> cookie_header(rest, prefix) }
+    }.
+
+fetch(base: String, path: String, cookie: String, csrf: String, credential: String, data: String): Reply ->
+    let use_xsrf_header = path == "/save" or path == "/flash" or (path == "/preference" and csrf != "");
+    let method = if { use_xsrf_header or path == "/login" or path == "/logout" -> "POST"; _ -> "GET" };
+    let csrf_header = if { use_xsrf_header -> "X-XSRF-TOKEN: "; _ -> "X-CSRF-Token: " };
+    when {
+        Ok(output) <- Process.command("curl").with_arguments([
+            "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "15",
+            "--request", method, "--header", "Cookie: " + cookie, "--header", csrf_header + csrf,
+            "--header", "Authorization: Bearer " + credential, "--dump-header", "-", "--write-out", "\nHTTP %{http_code}",
+            "--header", "Content-Type: application/json", "--data-raw", data, base + path
+        ]).with_timeout_ms(20_000).run();
+        0 <- output.status;
+        Some({headers, payload}) <- output.stdout.split_once("\r\n\r\n");
+        Some({body, status}) <- payload.split_once("\nHTTP ")
+    } else { _ -> Reply(status = "failed", cookie = "", xsrf = "", cache = "", body = "") };
+    let lines = headers.split("\r\n");
+    let prefix = if { path == "/preference" -> "preference="; _ -> "terlan_session=" };
+    Reply(status = status, cookie = cookie_header(lines, prefix), xsrf = cookie_header(lines, "XSRF-TOKEN="),
+        cache = header(lines, "cache-control"), body = body).
+
+pair(reply: Reply): Option[SessionPair] ->
+    when {
+        "200" <- reply.status;
+        "no-store" <- reply.cache;
+        Some({cookie, attributes}) <- reply.cookie.split_once(";");
+        true <- cookie.starts_with("terlan_session=") and attributes.contains("HttpOnly") and attributes.contains("Secure")
+            and attributes.contains("SameSite=Lax") and attributes.contains("Path=/");
+        Ok(document) <- Json.parse(reply.body);
+        Ok(field) <- document.get("csrf");
+        Ok(csrf) <- field.as_string();
+        43 <- csrf.byte_size();
+        true <- reply.xsrf.starts_with("XSRF-TOKEN=" + csrf + ";") and reply.xsrf.contains("Secure")
+            and reply.xsrf.contains("SameSite=Lax") and not reply.xsrf.contains("HttpOnly")
+    } else { _ -> let _printed = eprintln("Unexpected browser session response, HTTP " + reply.status); None };
+    Some(SessionPair(cookie = cookie, csrf = csrf)).
+
+read(base: String, path: String, cookie: String, bearer: String): Reply ->
+    fetch(base, path, cookie, "", bearer, "").
+
+login(base: String, guest: SessionPair, name: String, password: String): Reply ->
+    fetch(base, "/login", guest.cookie, guest.csrf, "", Json.encode({login: name, password: password}).to_string()).
+
+check(base: String): Bool ->
+    let token = "ben-fixture-token";
+    when {
+        Some(one) <- pair(read(base, "/session", "", ""));
+        Some(two) <- pair(read(base, "/session", "", ""));
+        "401" <- read(base, "/me", one.cookie, token).status;
+        "403" <- fetch(base, "/login", one.cookie, two.csrf, "", "{}").status;
+        "401" <- login(base, one, "absent", "first password").status;
+        "401" <- login(base, one, "ann", "second password").status;
+        Some(ann) <- pair(login(base, one, "ann", "first password"));
+        Some(ben) <- pair(login(base, two, "ben", "second password"));
+        true <- ann.cookie != one.cookie and ann.csrf != one.csrf and ann.cookie != ben.cookie;
+        "403" <- fetch(base, "/save", ann.cookie, "", "", "").status;
+        "403" <- fetch(base, "/save", ann.cookie, one.csrf, "", "").status;
+        "403" <- fetch(base, "/save", ann.cookie, ben.csrf, "", "").status;
+        "200" <- fetch(base, "/save", ann.cookie, ann.csrf, "", "").status;
+        Some({preference, flags}) <- fetch(base, "/preference", ann.cookie, ann.csrf, "", "").cookie.split_once(";");
+        true <- flags.contains("HttpOnly") and flags.contains("Secure") and not preference.contains("night");
+        "night" <- read(base, "/preference", preference, "").body;
+        "default" <- read(base, "/preference", preference + "X", "").body;
+        "200" <- fetch(base, "/flash", ann.cookie, ann.csrf, "", "").status;
+        "empty" <- read(base, "/notice", ben.cookie, "").body;
+        "saved" <- read(base, "/notice", ann.cookie, "").body;
+        "empty" <- read(base, "/notice", ann.cookie, "").body;
+        "200" <- fetch(base, "/flash", ann.cookie, ann.csrf, "", "").status;
+        "200" <- read(base, "/me", ann.cookie, "").status;
+        "empty" <- read(base, "/notice", ann.cookie, "").body;
+        "401" <- read(base, "/me", one.cookie, "").status;
+        "{\"name\":\"Ann\"}" <- read(base, "/me", ann.cookie, token).body;
+        "{\"name\":\"Ben\"}" <- read(base, "/me", ben.cookie, "").body;
+        "401" <- read(base, "/changed", ann.cookie, "").status;
+        "200" <- read(base, "/changed", ben.cookie, "").status;
+        "401" <- read(base, "/other", ann.cookie, "").status;
+        "401" <- read(base, "/disabled", ann.cookie, "").status;
+        "503" <- read(base, "/offline", ann.cookie, "").status;
+        "{\"error\":\"auth_unavailable\"}" <- read(base, "/offline", ann.cookie, "").body;
+        "401" <- read(base, "/api", ann.cookie, "invalid").status;
+        "{\"name\":\"Ben\"}" <- read(base, "/api", ann.cookie, token).body;
+        "403" <- fetch(base, "/logout", ann.cookie, ben.csrf, "", "").status;
+        true <- cleared(fetch(base, "/logout", ann.cookie, ann.csrf, "", ""));
+        "401" <- read(base, "/me", ann.cookie, "").status;
+        "200" <- read(base, "/me", ben.cookie, "").status
+    } else { _ -> false };
+    true.
+
+cleared(reply: Reply): Bool ->
+    reply.status == "200" and reply.cookie.contains("Max-Age=0") and reply.xsrf.contains("Max-Age=0").
+
+assert(case Arguments.get(0) { Some(base) -> check(base); None -> false });
+println("Typed users, CSRF rotation, XSRF headers, encrypted cookies, flash isolation, provider changes and logout passed").

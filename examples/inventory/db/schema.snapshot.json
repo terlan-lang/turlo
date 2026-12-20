@@ -1,0 +1,1776 @@
+{
+  "schema": "terlan.db-schema-snapshot.v1",
+  "databaseProduct": "PostgreSQL",
+  "migrationSnapshotId": "sha256:e06a33ce76569e13d50509f113c08dbb963b4cbb5691a3d33c1fa70c8bdaf66d",
+  "schemaFingerprint": "sha256:622d6e5d5dabb550aae7098c85348c0e723ea10a182490bd04ef12c421fd5161",
+  "relations": [
+    {
+      "schema": "public",
+      "name": "annotations",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "project",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "code",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "product_code",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "warehouse_code",
+          "ordinal": 4,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "message",
+          "ordinal": 5,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 6,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "annotations_check",
+          "kind": "c",
+          "definition": "CHECK (num_nonnulls(product_code, warehouse_code) = 1)"
+        },
+        {
+          "name": "annotations_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL code"
+        },
+        {
+          "name": "annotations_message_not_null",
+          "kind": "n",
+          "definition": "NOT NULL message"
+        },
+        {
+          "name": "annotations_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (project, code)"
+        },
+        {
+          "name": "annotations_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "annotations_project_product_code_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (project, product_code) REFERENCES products(project, code)"
+        },
+        {
+          "name": "annotations_project_warehouse_code_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (project, warehouse_code) REFERENCES warehouses(project, code)"
+        },
+        {
+          "name": "annotations_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "annotations_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "annotations_pkey",
+          "definition": "CREATE UNIQUE INDEX annotations_pkey ON public.annotations USING btree (project, code)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "catalog_aliases",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "project",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "code",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "external_code",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "nickname",
+          "ordinal": 4,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "series",
+          "ordinal": 5,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "label",
+          "ordinal": 6,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 7,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "catalog_aliases_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL code"
+        },
+        {
+          "name": "catalog_aliases_label_not_null",
+          "kind": "n",
+          "definition": "NOT NULL label"
+        },
+        {
+          "name": "catalog_aliases_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (project, code)"
+        },
+        {
+          "name": "catalog_aliases_project_label_key",
+          "kind": "u",
+          "definition": "UNIQUE (project, label) DEFERRABLE INITIALLY DEFERRED"
+        },
+        {
+          "name": "catalog_aliases_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "catalog_aliases_project_series_label_key",
+          "kind": "u",
+          "definition": "UNIQUE NULLS NOT DISTINCT (project, series, label)"
+        },
+        {
+          "name": "catalog_aliases_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "catalog_aliases_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "catalog_aliases_pkey",
+          "definition": "CREATE UNIQUE INDEX catalog_aliases_pkey ON public.catalog_aliases USING btree (project, code)"
+        },
+        {
+          "name": "catalog_aliases_project_label_key",
+          "definition": "CREATE UNIQUE INDEX catalog_aliases_project_label_key ON public.catalog_aliases USING btree (project, label)"
+        },
+        {
+          "name": "catalog_aliases_project_series_label_key",
+          "definition": "CREATE UNIQUE INDEX catalog_aliases_project_series_label_key ON public.catalog_aliases USING btree (project, series, label) NULLS NOT DISTINCT"
+        },
+        {
+          "name": "catalog_external",
+          "definition": "CREATE UNIQUE INDEX catalog_external ON public.catalog_aliases USING btree (external_code, project) NULLS NOT DISTINCT"
+        },
+        {
+          "name": "catalog_folded",
+          "definition": "CREATE UNIQUE INDEX catalog_folded ON public.catalog_aliases USING btree (project, lower(nickname))"
+        },
+        {
+          "name": "catalog_global",
+          "definition": "CREATE UNIQUE INDEX catalog_global ON public.catalog_aliases USING btree (nickname, label)"
+        },
+        {
+          "name": "catalog_nickname",
+          "definition": "CREATE UNIQUE INDEX catalog_nickname ON public.catalog_aliases USING btree (project, nickname)"
+        },
+        {
+          "name": "catalog_partial",
+          "definition": "CREATE UNIQUE INDEX catalog_partial ON public.catalog_aliases USING btree (project, series) WHERE (series IS NOT NULL)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "deliveries",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "delivery_id",
+          "ordinal": 1,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": true,
+          "identityGeneration": "ALWAYS",
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "project",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "dispatched_at",
+          "ordinal": 3,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "received_at",
+          "ordinal": 4,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 5,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "deliveries_delivery_id_not_null",
+          "kind": "n",
+          "definition": "NOT NULL delivery_id"
+        },
+        {
+          "name": "deliveries_dispatched_at_not_null",
+          "kind": "n",
+          "definition": "NOT NULL dispatched_at"
+        },
+        {
+          "name": "deliveries_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (delivery_id)"
+        },
+        {
+          "name": "deliveries_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "deliveries_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "deliveries_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "deliveries_pkey",
+          "definition": "CREATE UNIQUE INDEX deliveries_pkey ON public.deliveries USING btree (delivery_id)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "measurements",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "project",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "code",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "bucket",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "amount",
+          "ordinal": 4,
+          "dataType": "numeric",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "numeric",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "reading",
+          "ordinal": 5,
+          "dataType": "double precision",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "float8",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "weight",
+          "ordinal": 6,
+          "dataType": "real",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "float4",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 7,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "measurements_bucket_not_null",
+          "kind": "n",
+          "definition": "NOT NULL bucket"
+        },
+        {
+          "name": "measurements_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL code"
+        },
+        {
+          "name": "measurements_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (project, code)"
+        },
+        {
+          "name": "measurements_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "measurements_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "measurements_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "measurements_pkey",
+          "definition": "CREATE UNIQUE INDEX measurements_pkey ON public.measurements USING btree (project, code)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "products",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "project",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "code",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "warehouse",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "product_description",
+          "ordinal": 4,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": "'Unclassified'::text",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "quantity",
+          "ordinal": 5,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "0",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 6,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "backup",
+          "ordinal": 7,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "products_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL code"
+        },
+        {
+          "name": "products_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (project, code)"
+        },
+        {
+          "name": "products_project_backup_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (project, backup) REFERENCES warehouses(project, code)"
+        },
+        {
+          "name": "products_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "products_project_warehouse_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (project, warehouse) REFERENCES warehouses(project, code)"
+        },
+        {
+          "name": "products_quantity_check",
+          "kind": "c",
+          "definition": "CHECK (quantity >= 0)"
+        },
+        {
+          "name": "products_quantity_not_null",
+          "kind": "n",
+          "definition": "NOT NULL quantity"
+        },
+        {
+          "name": "products_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "products_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        },
+        {
+          "name": "products_warehouse_not_null",
+          "kind": "n",
+          "definition": "NOT NULL warehouse"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "products_pkey",
+          "definition": "CREATE UNIQUE INDEX products_pkey ON public.products USING btree (project, code)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "profiles",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "project",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "code",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "settings",
+          "ordinal": 3,
+          "dataType": "jsonb",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "jsonb",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "notes",
+          "ordinal": 4,
+          "dataType": "json",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "json",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 5,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "visibility",
+          "ordinal": 6,
+          "dataType": "USER-DEFINED",
+          "userTypeSchema": "public",
+          "userTypeName": "profile_visibility",
+          "nullable": false,
+          "default": "'private'::profile_visibility",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "profiles_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL code"
+        },
+        {
+          "name": "profiles_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (project, code)"
+        },
+        {
+          "name": "profiles_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "profiles_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "profiles_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        },
+        {
+          "name": "profiles_settings_not_null",
+          "kind": "n",
+          "definition": "NOT NULL settings"
+        },
+        {
+          "name": "profiles_visibility_not_null",
+          "kind": "n",
+          "definition": "NOT NULL visibility"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "profiles_pkey",
+          "definition": "CREATE UNIQUE INDEX profiles_pkey ON public.profiles USING btree (project, code)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "reservations",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "project",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "code",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "product",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 4,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "reservations_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL code"
+        },
+        {
+          "name": "reservations_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (project, code)"
+        },
+        {
+          "name": "reservations_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "reservations_project_product_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (project, product) REFERENCES products(project, code)"
+        },
+        {
+          "name": "reservations_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "reservations_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "reservations_pkey",
+          "definition": "CREATE UNIQUE INDEX reservations_pkey ON public.reservations USING btree (project, code)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "specifications",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "project",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "code",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "product_code",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "note",
+          "ordinal": 4,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 5,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "specifications_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL code"
+        },
+        {
+          "name": "specifications_note_not_null",
+          "kind": "n",
+          "definition": "NOT NULL note"
+        },
+        {
+          "name": "specifications_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (project, code)"
+        },
+        {
+          "name": "specifications_product_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL product_code"
+        },
+        {
+          "name": "specifications_product_code_project_key",
+          "kind": "u",
+          "definition": "UNIQUE (product_code, project)"
+        },
+        {
+          "name": "specifications_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "specifications_project_product_code_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (project, product_code) REFERENCES products(project, code)"
+        },
+        {
+          "name": "specifications_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "specifications_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "specifications_pkey",
+          "definition": "CREATE UNIQUE INDEX specifications_pkey ON public.specifications USING btree (project, code)"
+        },
+        {
+          "name": "specifications_product_code_project_key",
+          "definition": "CREATE UNIQUE INDEX specifications_product_code_project_key ON public.specifications USING btree (product_code, project)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "stock_locations",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "id",
+          "ordinal": 1,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": true,
+          "identityGeneration": "ALWAYS",
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "project",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "product_code",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "warehouse_code",
+          "ordinal": 4,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 5,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "bin_label",
+          "ordinal": 6,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "priority",
+          "ordinal": 7,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "0",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "stock_locations_id_not_null",
+          "kind": "n",
+          "definition": "NOT NULL id"
+        },
+        {
+          "name": "stock_locations_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (id)"
+        },
+        {
+          "name": "stock_locations_priority_check",
+          "kind": "c",
+          "definition": "CHECK (priority >= 0)"
+        },
+        {
+          "name": "stock_locations_priority_not_null",
+          "kind": "n",
+          "definition": "NOT NULL priority"
+        },
+        {
+          "name": "stock_locations_product_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL product_code"
+        },
+        {
+          "name": "stock_locations_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "stock_locations_project_product_code_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (project, product_code) REFERENCES products(project, code)"
+        },
+        {
+          "name": "stock_locations_project_product_code_warehouse_code_key",
+          "kind": "u",
+          "definition": "UNIQUE (project, product_code, warehouse_code)"
+        },
+        {
+          "name": "stock_locations_project_warehouse_code_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (project, warehouse_code) REFERENCES warehouses(project, code)"
+        },
+        {
+          "name": "stock_locations_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "stock_locations_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        },
+        {
+          "name": "stock_locations_warehouse_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL warehouse_code"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "stock_locations_pkey",
+          "definition": "CREATE UNIQUE INDEX stock_locations_pkey ON public.stock_locations USING btree (id)"
+        },
+        {
+          "name": "stock_locations_project_product_code_warehouse_code_key",
+          "definition": "CREATE UNIQUE INDEX stock_locations_project_product_code_warehouse_code_key ON public.stock_locations USING btree (project, product_code, warehouse_code)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "taggings",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "id",
+          "ordinal": 1,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": true,
+          "identityGeneration": "ALWAYS",
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "project",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "tag_code",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "product_code",
+          "ordinal": 4,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "warehouse_code",
+          "ordinal": 5,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 6,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "taggings_check",
+          "kind": "c",
+          "definition": "CHECK (num_nonnulls(product_code, warehouse_code) = 1)"
+        },
+        {
+          "name": "taggings_id_not_null",
+          "kind": "n",
+          "definition": "NOT NULL id"
+        },
+        {
+          "name": "taggings_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (id)"
+        },
+        {
+          "name": "taggings_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "taggings_project_product_code_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (project, product_code) REFERENCES products(project, code)"
+        },
+        {
+          "name": "taggings_project_tag_code_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (project, tag_code) REFERENCES tags(project, code)"
+        },
+        {
+          "name": "taggings_project_tag_code_product_code_key",
+          "kind": "u",
+          "definition": "UNIQUE (project, tag_code, product_code)"
+        },
+        {
+          "name": "taggings_project_tag_code_warehouse_code_key",
+          "kind": "u",
+          "definition": "UNIQUE (project, tag_code, warehouse_code)"
+        },
+        {
+          "name": "taggings_project_warehouse_code_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (project, warehouse_code) REFERENCES warehouses(project, code)"
+        },
+        {
+          "name": "taggings_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "taggings_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        },
+        {
+          "name": "taggings_tag_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL tag_code"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "taggings_pkey",
+          "definition": "CREATE UNIQUE INDEX taggings_pkey ON public.taggings USING btree (id)"
+        },
+        {
+          "name": "taggings_project_tag_code_product_code_key",
+          "definition": "CREATE UNIQUE INDEX taggings_project_tag_code_product_code_key ON public.taggings USING btree (project, tag_code, product_code)"
+        },
+        {
+          "name": "taggings_project_tag_code_warehouse_code_key",
+          "definition": "CREATE UNIQUE INDEX taggings_project_tag_code_warehouse_code_key ON public.taggings USING btree (project, tag_code, warehouse_code)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "tags",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "project",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "code",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "label",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 4,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "tags_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL code"
+        },
+        {
+          "name": "tags_label_not_null",
+          "kind": "n",
+          "definition": "NOT NULL label"
+        },
+        {
+          "name": "tags_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (project, code)"
+        },
+        {
+          "name": "tags_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "tags_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "tags_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "tags_pkey",
+          "definition": "CREATE UNIQUE INDEX tags_pkey ON public.tags USING btree (project, code)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "vault_entries",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "project",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "code",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "category",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "private_note",
+          "ordinal": 4,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "backup",
+          "ordinal": 5,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 6,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "vault_entries_category_not_null",
+          "kind": "n",
+          "definition": "NOT NULL category"
+        },
+        {
+          "name": "vault_entries_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL code"
+        },
+        {
+          "name": "vault_entries_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (project, code)"
+        },
+        {
+          "name": "vault_entries_private_note_not_null",
+          "kind": "n",
+          "definition": "NOT NULL private_note"
+        },
+        {
+          "name": "vault_entries_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "vault_entries_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "vault_entries_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "vault_entries_pkey",
+          "definition": "CREATE UNIQUE INDEX vault_entries_pkey ON public.vault_entries USING btree (project, code)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "warehouses",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "project",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "code",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "display_name",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 4,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "created_at",
+          "ordinal": 5,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": false,
+          "default": "statement_timestamp()",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "updated_at",
+          "ordinal": 6,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": false,
+          "default": "statement_timestamp()",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "warehouses_code_not_null",
+          "kind": "n",
+          "definition": "NOT NULL code"
+        },
+        {
+          "name": "warehouses_created_at_not_null",
+          "kind": "n",
+          "definition": "NOT NULL created_at"
+        },
+        {
+          "name": "warehouses_label_not_null",
+          "kind": "n",
+          "definition": "NOT NULL display_name"
+        },
+        {
+          "name": "warehouses_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (project, code)"
+        },
+        {
+          "name": "warehouses_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "warehouses_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "warehouses_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        },
+        {
+          "name": "warehouses_updated_at_not_null",
+          "kind": "n",
+          "definition": "NOT NULL updated_at"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "warehouses_pkey",
+          "definition": "CREATE UNIQUE INDEX warehouses_pkey ON public.warehouses USING btree (project, code)"
+        }
+      ]
+    }
+  ],
+  "enums": [
+    {
+      "schema": "public",
+      "name": "profile_visibility",
+      "labels": [
+        "private",
+        "team",
+        "public"
+      ]
+    }
+  ]
+}

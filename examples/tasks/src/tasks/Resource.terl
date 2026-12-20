@@ -1,0 +1,86 @@
+/** Authorized task detail and revision-checked title changes. */
+module tasks.Resource.
+
+import std.core.{Error, Option, Result}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import tasks.Access.ProjectAccess.
+import tasks.Contracts.
+import tasks.Records.{TaskKey, TaskRecord}.
+import tasks.TaskRow.TaskRowChange.
+import tasks.TaskRow.
+import turlo.database.PostgresSessions.Session.
+import turlo.auth.Members.
+import turlo.validation.Input.{MalformedJson, error_response}.
+import turlo.http.Problems.JsonProblem.
+import turlo.orm.Records.{UpdateError, MissingRecord, RevisionConflict, InvalidRevision}.
+import turlo.routing.Resources.{Resource, ResourceRoutes}.
+import turlo.routing.Routes.RouteSet.
+
+/** Operations needed by the two task handlers, also implemented by the test double. */
+pub trait TaskResource[Provider] {
+    /** Look up the task in its authorized project. */
+    (provider: Provider) load(key: TaskKey): Result[Option[TaskRecord], Error].
+    /** Change the title only if the expected revision is current. */
+    (provider: Provider) rename(key: TaskKey, revision: Int, title: String): Result[TaskRecord, UpdateError].
+}.
+
+/** Use the generated task mapper for both operations. */
+pub impl TaskResource for Session {
+    /** Keep lookup and decoding inside the request's database budget. */
+    (provider: Session) load(key: TaskKey): Result[Option[TaskRecord], Error] ->
+        TaskRow.find_in(provider, key).
+    /** Roll back storage errors while preserving a conflict or missing row for HTTP. */
+    (provider: Session) rename(key: TaskKey, revision: Int, title: String): Result[TaskRecord, UpdateError] ->
+        TaskRow.update_in(provider, key, revision, TaskRowChange().set_title(title)).
+}.
+
+conflict(): JsonProblem -> JsonProblem(status = 409, description = "Task revision changed", code = "revision_conflict", headers = []).
+invalid_revision(): JsonProblem -> JsonProblem(status = 422, description = "Invalid revision", code = "invalid_revision", headers = []).
+revision(body: Json): Result[Int, Response] ->
+    when { Ok(value) <- body.get("revision"); Ok(number) <- value.as_int() }
+    else { _ -> Err(invalid_revision().respond()) };
+    if { number > 0 and number < 9223372036854775807 -> Ok(number); _ -> Err(invalid_revision().respond()) }.
+
+/** Validate a title and expected revision after authorization and report stale edits as 409. */
+pub edit[Provider](access: ProjectAccess, provider: TaskResource[Provider], request: Request): Response ->
+    when { Ok(task_key) <- TaskRow.route_key("Task", access, request) }
+    else { Err(response) -> response };
+    case request.body_json() {
+        Err(_) -> error_response(MalformedJson);
+        Ok(body) -> case Contracts.task_title().read(body) {
+            Err(error) -> error_response(error);
+            Ok(title) -> case revision(body) {
+                Err(response) -> response;
+                Ok(expected) -> case provider.rename(task_key, expected, title.trim()) {
+                    Ok(record) -> Response().json(TaskRow.public_json(record));
+                    Err(MissingRecord) -> Members.missing("Task").respond();
+                    Err(RevisionConflict) -> conflict().respond();
+                    Err(InvalidRevision) -> invalid_revision().respond();
+                    Err(_) -> Members.storage_failure()
+                }
+            }
+        }
+    }.
+
+/** Describe the title, expected revision and possible edit responses. */
+pub describe_edit(): Json ->
+    let field = Contracts.task_title();
+    let errors = field.error_responses();
+    let invalid = Json.encode({oneOf: [
+        field.error_schema(),
+        Json.encode({"type": "object", required: ["error"], properties: {error: {"type": "string", "enum": ["invalid_revision", "invalid_task_id"]}}})
+    ]});
+    TaskRow.member_operation("Task", "editTask", conflict().document(errors.put("422", {description: "Invalid task input", content: {"application/json": {schema: invalid}}})))
+        .put("requestBody", {required: true, content: {"application/json": {schema: {allOf: [
+            field.object_schema(),
+            Json.encode({"type": "object", required: ["revision"], properties: {
+                revision: {"type": "integer", minimum: 1, maximum: 9223372036854775806}
+            }})
+        ]}}}}).
+
+/** Mount the detail and edit handlers under the caller's project group. */
+pub routes[Provider](access: ProjectAccess, provider: TaskResource[Provider]): RouteSet ->
+    RouteSet().resource("/tasks", TaskRow.detail("projects.tasks", "Task", access, (key: TaskKey) -> provider.load(key))
+        .update((request: Request) -> edit(access, provider, request), describe_edit, "edit")).

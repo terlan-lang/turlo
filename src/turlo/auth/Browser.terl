@@ -1,0 +1,278 @@
+/** Browser session lifecycle, CSRF admission and one-read flash values. */
+module turlo.auth.Browser.
+
+import std.collections.List.
+import turlo.http.Failures.FailurePolicy.
+import std.core.{Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.{Entropy, Hash}.
+import std.data.Json.
+import std.encoding.Base64.
+import std.http.{Cookies, Request, Response, Router, Session}.
+import std.http.Router.{Continue, MiddlewareResult, Respond}.
+import turlo.routing.Middleware.RequestFilter.
+
+/** Implement storage against a request-local handle. Keep the data server-side.
+ * Fail the request on storage errors and never trust an unrecognized session id.
+ */
+pub trait SessionStore[Store, Handle] {
+    /** Resume a live session. Only allocate a fresh identity if create is true. */
+    (store: Store) resume(request: Request, create: Bool): Option[Handle].
+    /** Look up one key without modifying the session. */
+    (store: Store) read_value(handle: Handle, key: String): Option[String].
+    /** Replace a value on a live session. */
+    (store: Store) save_value(handle: Handle, key: String, value: String): Unit.
+    /** Retrieve and remove a flash value. Serialize competing reads if supported. */
+    (store: Store) pull_value(handle: Handle, key: String): Option[String].
+    /** Replace the public id and invalidate the previous id before returning. */
+    (store: Store) renew(handle: Handle): Handle.
+    /** Invalidate the session and return a response deleting its cookie. */
+    (store: Store) destroy(handle: Handle, response: Response): Response.
+    /** Attach pending secure session cookies to a response. */
+    (store: Store) commit(handle: Handle, response: Response): Response.
+}.
+
+/** Default session provider backed by Terlan's HTTP session service. */
+pub type HostSessions.
+
+/** Adapt an actor-owned Terlan session to the browser store contract. */
+pub impl SessionStore[Session] for HostSessions {
+    /** Allocate only for an explicit challenge. */
+    (store: HostSessions) resume(request: Request, create: Bool): Option[Session] ->
+        if { create -> Some(Session.current(request)); _ -> Session.existing(request) }.
+    /** Read a stored value by key. */
+    (store: HostSessions) read_value(handle: Session, key: String): Option[String] -> handle.get(key).
+    /** Store a session value. */
+    (store: HostSessions) save_value(handle: Session, key: String, value: String): Unit ->
+        _ <- handle.set(key, value); Unit.
+    /** Read then delete. Concurrent requests can both observe the same flash message. */
+    (store: HostSessions) pull_value(handle: Session, key: String): Option[String] ->
+        when { Some(value) <- handle.get(key) } else { _ -> None };
+        _ <- handle.delete(key);
+        Some(value).
+    /** Rotate the session id while preserving the session data. */
+    (store: HostSessions) renew(handle: Session): Session -> handle.rotate().
+    /** Expire a session and send the deletion header. */
+    (store: HostSessions) destroy(handle: Session, response: Response): Response ->
+        _ <- handle.expire(); Session.with_response(response, handle).
+    /** Attach a pending cookie on creation or rotation. */
+    (store: HostSessions) commit(handle: Session, response: Response): Response ->
+        Session.with_response(response, handle).
+}.
+
+/** Proof that the request supplied the stored CSRF token. Use only within this request.
+ * A successful check alone establishes no user identity.
+ */
+pub struct Verified {
+    #login: (String, String) -> Response,
+    #logout: () -> Response,
+    #flash: (String, String) -> Unit,
+}.
+
+/** A browser route configuration. Store handles are resolved only inside a request. */
+pub struct Web {
+    #challenge: (Request) -> Response,
+    #verify: (Request) -> Result[Verified, Response],
+    #subject: (Request) -> Option[{String, String}],
+    #pull: (Request, String) -> Option[String],
+    #advance: (Request) -> Unit,
+}.
+
+/** Encode 32 OS-random bytes for a JavaScript-readable request token. */
+token(): String -> Base64.encode_url_unpadded_bytes(Entropy.bytes(32)).
+
+/** Append a host-only CSRF cookie after the HttpOnly session cookie. */
+xsrf(response: Response, value: String, deleting: Bool): Response ->
+    response.with_header("Set-Cookie", Cookies.set_header_with_options(
+        "XSRF-TOKEN", value, "/", "", 0, deleting, "", false, true, "Lax")).
+
+/** Reuse the default session challenge when rendering an interactive page. */
+pub session_token(session: Session): String ->
+    case session.get("turlo.csrf") {
+        Some(value) -> value;
+        None -> let value = token();
+            _ <- session.set("turlo.csrf", value);
+            value
+    }.
+
+/** Attach the default session cookie and readable XSRF-TOKEN cookie to rendered HTML.
+ * Pass the value from session_token for this same session. */
+pub with_session(response: Response, session: Session, csrf: String): Response ->
+    xsrf(Session.with_response(response, session), csrf, false).
+
+/** Publish the token in both a JSON response and the XSRF-TOKEN cookie. */
+respond[S, H](store: SessionStore[S, H], handle: H, csrf: String): Response ->
+    let response = Response().json({csrf: csrf}).with_header("Cache-Control", "no-store");
+    xsrf(store.commit(handle, response), csrf, false).
+
+/** Allocate a session on challenge only. */
+start[S, H](store: SessionStore[S, H], request: Request): Response ->
+    when { Some(handle) <- store.resume(request, true) }
+    else { _ -> Response().with_status(503).json({error: "session_unavailable"}) };
+    case store.read_value(handle, "turlo.csrf") {
+        Some(csrf) -> respond(store, handle, csrf);
+        None -> let csrf = token();
+            _ <- store.save_value(handle, "turlo.csrf", csrf);
+            respond(store, handle, csrf)
+    }.
+
+/** Require a unique CSRF header convention per request. */
+provided(request: Request): Option[String] ->
+    case {request.header("x-csrf-token"), request.header("x-xsrf-token")} {
+        {Some(value), None} -> Some(value);
+        {None, Some(value)} -> Some(value);
+        _ -> None
+    }.
+
+/** Bind the verified user to a fresh id and token. */
+rotate[S, H](store: SessionStore[S, H], previous: H, subject: String, binding: String): Response ->
+    let handle = store.renew(previous);
+    let csrf = token();
+    _ <- store.save_value(handle, "turlo.csrf", csrf);
+    _ <- store.save_value(handle, "turlo.identity", subject);
+    _ <- store.save_value(handle, "turlo.binding", binding);
+    respond(store, handle, csrf).
+
+/** Invalidate both cookies on logout. */
+finish[S, H](store: SessionStore[S, H], handle: H): Response ->
+    let response = Response().json({signed_out: true}).with_header("Cache-Control", "no-store");
+    xsrf(store.destroy(handle, response), "", true).
+
+/** Verify the submitted token against the server-side value before allowing changes. */
+check[S, H](store: SessionStore[S, H], request: Request): Result[Verified, Response] ->
+    when {
+        Some(value) <- provided(request);
+        true <- value.byte_size() == 43;
+        Some(handle) <- store.resume(request, false);
+        Some(expected) <- store.read_value(handle, "turlo.csrf");
+        true <- Hash.sha256(value) == Hash.sha256(expected)
+    } else { _ -> Err(Response().with_status(403).json({error: "csrf_mismatch"})) };
+    Ok(Verified {
+        #login: (subject: String, binding: String) -> rotate(store, handle, subject, binding),
+        #logout: () -> finish(store, handle),
+        #flash: (name: String, value: String) -> queue_flash(store, handle, name, value)
+    }).
+
+/** Read subject and binding through one handle. */
+subject[S, H](store: SessionStore[S, H], request: Request): Option[{String, String}] ->
+    when {
+        Some(handle) <- store.resume(request, false);
+        Some(id) <- store.read_value(handle, "turlo.identity");
+        Some(binding) <- store.read_value(handle, "turlo.binding")
+    } else { _ -> None };
+    Some({id, binding}).
+
+/** Keep all messages for the next request in a separate namespace from the current ones. */
+queue_flash[S, H](store: SessionStore[S, H], handle: H, name: String, value: String): Unit ->
+    let messages = case store.read_value(handle, "turlo.flash.next") {
+        None -> Json.object();
+        Some(text) -> case Json.parse(text) { Ok(saved) -> saved; Err(_) -> Json.object() }
+    };
+    store.save_value(handle, "turlo.flash.next", messages.put(name, value).to_string()).
+
+/** Advance once per admitted request. Discard unread messages from the previous request. */
+advance[S, H](store: SessionStore[S, H], request: Request): Unit ->
+    when { Some(handle) <- store.resume(request, false) } else { _ -> Unit };
+    case store.pull_value(handle, "turlo.flash.next") {
+        Some(messages) -> store.save_value(handle, "turlo.flash.current", messages);
+        None -> _ <- store.pull_value(handle, "turlo.flash.current"); Unit
+    }.
+
+/** Read a flash message without allocating a session. */
+pull[S, H](store: SessionStore[S, H], request: Request, name: String): Option[String] ->
+    when {
+        Some(handle) <- store.resume(request, false);
+        Some(text) <- store.read_value(handle, "turlo.flash.current");
+        Ok(messages) <- Json.parse(text);
+        Ok(field) <- messages.get(name);
+        Ok(value) <- field.as_string()
+    } else { _ -> None };
+    _ <- store.save_value(handle, "turlo.flash.current", messages.remove(name).to_string());
+    Some(value).
+
+/** Select the same provider for challenge, CSRF admission, user lookup and flash data. */
+pub sessions[S, H](store: SessionStore[S, H]): Web ->
+    let begin = ((request: Request) -> start(store, request));
+    let validate = ((request: Request) -> check(store, request));
+    let current = ((request: Request) -> subject(store, request));
+    let take = ((request: Request, name: String) -> pull(store, request, name));
+    let age = ((request: Request) -> advance(store, request));
+    Web { #challenge: begin, #verify: validate, #subject: current, #pull: take, #advance: age }.
+
+/** Use the Terlan session service for this browser scope. */
+pub constructor Web {
+    /** Use the host session store. */
+    (): Web -> sessions(HostSessions)
+}.
+
+/** Get a session and a CSRF token, including the readable XSRF-TOKEN cookie. */
+pub (web: Web) challenge(request: Request): Response ->
+    let run = web.#challenge; run(request).
+
+/** Accept X-CSRF-Token or X-XSRF-TOKEN. Reject conflicting headers. */
+pub (web: Web) verify(request: Request): Result[Verified, Response] ->
+    let run = web.#verify; run(request).
+
+/** Return the stored subject and credential binding for guard validation.
+ * This lookup alone does not authorize the user.
+ */
+pub (web: Web) bound_identity(request: Request): Option[{String, String}] ->
+    let run = web.#subject; run(request).
+
+/** Consume one message during the next admitted browser request. Keep secrets out of flash values. */
+pub (web: Web) take_flash(request: Request, name: String): Option[String] ->
+    let run = web.#pull; run(request, name).
+
+/** Use as a route filter for cookie-authenticated endpoints. Safe methods bypass CSRF. */
+pub impl RequestFilter for Web {
+    /** Reject unsafe requests before dispatch unless the session token matches. */
+    (web: Web) inspect(request: Request): MiddlewareResult ->
+        when { Continue <- admission(web, request) } else { Respond(response) -> Respond(response) };
+        let age = web.#advance;
+        _ <- age(request);
+        Continue.
+}.
+
+/** Check unsafe requests before advancing flash data. */
+admission(web: Web, request: Request): MiddlewareResult ->
+    case request.method() {
+        "GET" -> Continue;
+        "HEAD" -> Continue;
+        "OPTIONS" -> Continue;
+        _ -> case web.verify(request) { Ok(_) -> Continue; Err(response) -> Respond(response) }
+    }.
+
+/** Return a router with CSRF protection on every unsafe method in this scope. */
+pub (web: Web) router(): Router -> Router().use((request: Request) -> web.inspect(request)).
+
+/** Challenge with the default store. */
+pub challenge(request: Request): Response -> Web().challenge(request).
+
+/** Look up the default session subject without allocating a session. */
+pub identity(request: Request): Option[String] ->
+    case Web().bound_identity(request) { Some({id, _}) -> Some(id); None -> None }.
+
+/** Verify the submitted request token against the default store. */
+pub verify(request: Request): Result[Verified, Response] -> Web().verify(request).
+
+/** Queue a message for the next request through this Web filter. Reusing its name replaces it. */
+pub (verified: Verified) flash(name: String, value: String): Unit ->
+    let save = verified.#flash; save(name, value).
+
+/** Queue only explicitly selected public input fields that survive all policy
+ * exclusions. Read them with take_flash on the next admitted request. */
+pub (verified: Verified) flash_input[E](policy: FailurePolicy[E], fields: List[{String, String}]): Unit ->
+    let _saved = [verified.flash(name, value) | {name, value} <- policy.old_input(fields)];
+    Unit.
+
+/** Rotate the session id and CSRF token after authenticating the subject. */
+pub (verified: Verified) login(subject: String): Response -> verified.login_bound(subject, "").
+
+/** Store the server-side credential binding alongside the authenticated subject. */
+pub (verified: Verified) login_bound(subject: String, binding: String): Response ->
+    let run = verified.#login; run(subject, binding).
+
+/** Invalidate the verified session and clear both cookies. */
+pub (verified: Verified) logout(): Response ->
+    let run = verified.#logout; run().

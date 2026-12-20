@@ -1,0 +1,62 @@
+module tasks.Access.
+
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.core.{Error, Option, Result}.
+import std.http.{Request, Response}.
+import tasks.Configuration.{AccessSettings, ConfigurationError}.
+import tasks.Contracts.
+import turlo.auth.Auth.
+import turlo.auth.Auth.{Policy, Principal}.
+import turlo.routing.Filters.{AccessFilter, authorize}.
+import turlo.auth.Members.ScopePolicy.
+
+pub struct ProjectEditor {
+    project: String,
+}.
+
+pub type Unauthenticated.
+
+pub type Unconfigured.
+
+pub type AuthError = Unauthenticated | Unconfigured.
+
+pub struct ProjectAccess {
+    settings: Result[AccessSettings, ConfigurationError],
+}.
+
+pub (guard: ProjectAccess) authenticate(header: Option[String]): Result[ProjectEditor, AuthError] ->
+    case guard.settings {
+        Err(_) -> Err(Unconfigured);
+        Ok(settings) -> if {
+            settings.credential.verifies(header) -> Ok(ProjectEditor(project = settings.project));
+            _ -> Err(Unauthenticated)
+        }
+    }.
+
+pub struct EditProject { target: Option[String] }.
+
+pub impl Policy[ProjectEditor] for EditProject {
+    (rule: EditProject) allows(editor: ProjectEditor): Result[Bool, Error] ->
+        Ok(rule.target == Some(editor.project)).
+}.
+
+pub impl AccessFilter[ProjectEditor] for ProjectAccess {
+    (guard: ProjectAccess) identify(request: Request): Result[ProjectEditor, Response] ->
+        case guard.authenticate(request.header("authorization")) {
+            Err(Unauthenticated) -> Err(Auth.unauthenticated());
+            Err(Unconfigured) -> Err(Contracts.auth_unavailable().respond());
+            Ok(editor) -> Ok(editor)
+        }.
+
+    (guard: ProjectAccess) permits(editor: ProjectEditor, request: Request): Result[Bool, Error] ->
+        Principal[ProjectEditor](actor = editor).check(EditProject(target = request.param("project"))).
+}.
+
+/** Use the project's existing access policy for generated member actions. */
+pub impl ScopePolicy for ProjectAccess {
+    /** Return the authenticated editor's project after checking the route parent. */
+    (guard: ProjectAccess) authorize_scope(request: Request): Result[String, Response] ->
+        when { Ok(editor) <- authorize(guard, request) } else { Err(response) -> Err(response) };
+        Ok(editor.project).
+}.

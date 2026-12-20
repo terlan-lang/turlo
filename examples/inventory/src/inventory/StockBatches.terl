@@ -1,0 +1,19 @@
+/** Find equal batch sizes for a stock adjustment and a shipment. */
+module inventory.StockBatches.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+
+/** The largest batch size that divides both quantities for a product. */
+pub struct Batch { code: String, units: Int }.
+
+/** Measure the distance from target stock regardless of direction.
+ * PostgreSQL returns zero when both the distance and shipment are zero.
+ * Integer overflow is reported as a query error. */
+pub batches(project: String, target: Int, shipment: Int): Result[List[Batch], Error] ->
+    sql[Batch] {
+        SELECT code, pg_catalog.gcd(abs(quantity - ${target}), ${shipment}) AS units
+        FROM products
+        WHERE project = ${project}
+        ORDER BY code
+    }.

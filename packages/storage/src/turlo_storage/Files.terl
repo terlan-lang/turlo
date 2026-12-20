@@ -1,0 +1,287 @@
+/** Named private disks with bounded binary transfers and version-bound download permissions. */
+module turlo_storage.Files.
+
+import std.collections.List.
+import std.core.{Error, Int, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.http.Request.
+import std.io.{Directory, File, Path}.
+import std.random.Random.
+import std.regex.Regex.
+import std.time.Clock.
+import std.vm.Bytes.
+
+/** A disk name, relative key, storage root or size bound is invalid. */
+pub type InvalidDiskInput.
+/** No disk or more than one disk has the requested name. */
+pub type UnknownDisk.
+/** The producer exceeded its chunk or object budget or failed to advance. */
+pub type InvalidTransfer.
+/** The stored metadata or chunk lengths do not describe a valid bounded object. */
+pub type DamagedObject.
+/** A temporary link is missing, invalid, expired or refers to an earlier version. */
+pub type InvalidDownload.
+
+/** One immutable local disk configuration. Use an application-owned, symlink-free tree.
+ * Serialize writes and deletes with reads of the same key.
+ */
+pub struct Volume { name: String, #base: String, #maximum: Int, #chunk: Int }.
+/** Object metadata. A new version is assigned to every successful upload. */
+pub struct Metadata { size: Int, chunks: Int, version: String, modified_ns: Int }.
+/** A set of named volumes. Lookups reject duplicate names. */
+pub struct Disks { #items: List[Volume] }.
+/** Configure available volumes in declaration order. */
+pub constructor Disks {
+    /** Bind already opened disks without accessing their contents. */
+    (...items: Volume): Disks -> Disks { #items: items }
+}.
+/** Resolve an exact name. Never fall back to another volume. */
+pub (disks: Disks) disk(name: String): Result[Volume, Error] ->
+    case [item | item <- disks.#items, item.name == name] {
+        [item] -> Ok(item);
+        _ -> Err(Error(UnknownDisk, "Unknown or ambiguous disk"))
+    }.
+
+/** A source supplies at most the requested number of bytes and signals EOF with None. */
+pub trait ChunkSource[Source] {
+    /** Read at the given absolute byte offset. Return an error to abort the upload. */
+    (source: Source) read_chunk(offset: Int, maximum: Int): Result[Option[Bytes], Error].
+}.
+
+/** A sink accepts each verified binary chunk before the next file is opened. */
+pub trait ChunkSink[Sink] {
+    /** Return an error to stop delivery immediately. Already accepted bytes remain delivered. */
+    (sink: Sink) write_chunk(offset: Int, data: Bytes): Result[Unit, Error].
+}.
+
+/** A private test disk. Only this handle can remove its generated root. */
+pub struct TestDisk { volume: Volume, #root: String }.
+
+/** Produce an input error without echoing a private filesystem location. */
+invalid(): Error -> Error(InvalidDiskInput, "Invalid disk configuration or relative key").
+
+/** Restrict keys to slash-separated portable segments with no dot or hidden components. */
+valid(key: String): Bool ->
+    when { true <- key.byte_size() <= 1024; Ok(pattern) <- Regex.compile("^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}(/[A-Za-z0-9_-][A-Za-z0-9._-]{0,127})*$") }
+    else { _ -> false };
+    pattern.is_match(key).
+
+/** Create a directory tree and preserve the underlying error code. */
+mkdir(path: String): Result[Unit, Error] ->
+    case Directory.create_all(path) { Ok(_) -> Ok(Unit); Err(reason) -> Err(Error(reason.code, reason.message)) }.
+
+/** Open a private disk under root/name. Refuse existing symbolic links. Keep the root
+ * under exclusive application control throughout its lifetime.
+ */
+pub local(name: String, root: String, maximum: Int, chunk: Int): Result[Volume, Error] ->
+    when { true <- valid(name) and not name.contains("/") and root.trim() != "" and maximum > 0 and chunk > 0 and chunk <= maximum }
+    else { _ -> Err(invalid()) };
+    let base = root + "/" + name;
+    when { Ok(_) <- mkdir(root) } else { Err(reason) -> Err(reason) };
+    when { Ok(usage) <- Directory.tree_usage(root); 0 <- usage.symbolic_link_count } else { _ -> Err(invalid()) };
+    when { Ok(_) <- mkdir(base + "/tree"); Ok(_) <- mkdir(base + "/data") } else { Err(reason) -> Err(reason) };
+    Ok(Volume { name: name, #base: base, #maximum: maximum, #chunk: chunk }).
+
+/** Create an isolated test volume using the same path and byte checks as production. */
+pub isolated(name: String, maximum: Int, chunk: Int): Result[TestDisk, Error] ->
+    when { Ok(root) <- Directory.create_temporary("turlo-disk") } else { Err(reason) -> Err(Error(reason.code, reason.message)) };
+    case local(name, root, maximum, chunk) {
+        Ok(volume) -> Ok(TestDisk { volume: volume, #root: root });
+        Err(reason) -> let _cleanup = Directory.remove_all(root); Err(reason)
+    }.
+
+/** Remove only the temporary directory created for this test disk. */
+pub (fixture: TestDisk) close(): Result[Unit, Error] ->
+    case Directory.remove_all(fixture.#root) { Ok(_) -> Ok(Unit); Err(reason) -> Err(Error(reason.code, reason.message)) }.
+
+/** Create the relative directory and its missing parents. */
+pub (disk: Volume) make_directory(key: String): Result[Unit, Error] ->
+    if { valid(key) -> mkdir(disk.#base + "/tree/" + key); _ -> Err(invalid()) }.
+
+/** List sorted immediate children using disk-relative keys. An empty key selects the root. */
+pub (disk: Volume) entries(key: String): Result[List[String], Error] ->
+    when { true <- key == "" or valid(key) } else { _ -> Err(invalid()) };
+    let prefix = disk.#base + "/tree/";
+    when { Ok(paths) <- Directory.entries(prefix + key) } else { Err(reason) -> Err(Error(reason.code, reason.message)) };
+    let skip = prefix.byte_size();
+    Ok([path.utf8_slice(skip, path.byte_size() - skip) | path <- paths]).
+
+/** Remove an empty directory. Refuse root, files and nonempty trees. Serialize directory mutations. */
+pub (disk: Volume) remove_directory(key: String): Result[Unit, Error] ->
+    when { true <- valid(key); Ok([]) <- disk.entries(key) } else { _ -> Err(invalid()) };
+    case Directory.remove_all(disk.#base + "/tree/" + key) {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(Error(reason.code, reason.message))
+    }.
+
+/** Reject malformed manifests before deriving a path from a stored version. */
+damaged(): Error -> Error(DamagedObject, "Invalid stored metadata or chunk length").
+
+/** Inspect size, version, modification time and chunk count without reading the contents. */
+pub (disk: Volume) metadata(key: String): Result[Metadata, Error] ->
+    when { true <- valid(key) } else { _ -> Err(invalid()) };
+    let path = disk.#base + "/tree/" + key;
+    when { Ok(raw) <- File.read_text_bounded(path, 512) } else { Err(reason) -> Err(Error(reason.code, reason.message)) };
+    when {
+        Ok(doc) <- Json.parse(raw);
+        Ok(s) <- doc.get("size"); Ok(size) <- s.as_int();
+        Ok(c) <- doc.get("chunks"); Ok(chunks) <- c.as_int();
+        Ok(v) <- doc.get("version"); Ok(version) <- v.as_string();
+        Ok(pattern) <- Regex.compile("^[a-f0-9]{64}$");
+        true <- pattern.is_match(version);
+        true <- size >= 0 and size <= disk.#maximum and chunks >= 0 and chunks <= size;
+        true <- (size == 0) == (chunks == 0);
+        Ok(times) <- File.timestamps(path)
+    } else { _ -> Err(damaged()) };
+    Ok(Metadata(size = size, chunks = chunks, version = version, modified_ns = times.modified_unix_ns)).
+
+/** Allocate a new generation so source failures cannot replace a previous upload. */
+generation(): String ->
+    let {next, first} = Random.entropy().int();
+    let {_, second} = next.int();
+    Hash.sha256_domain_framed("turlo.volume.v1", [first.to_string(), second.to_string()]).
+
+/** Accumulate byte and chunk counts without retaining earlier buffers. */
+type Counts = { size: Int, chunks: Int }.
+
+/** At the byte ceiling request one last byte to distinguish exact EOF from overflow. */
+receive_chunks(directory: String, offset: Int, count: Int, maximum: Int, chunk: Int,
+    reader: ChunkSource): Result[Counts, Error] ->
+    let left = maximum - offset;
+    let limit = if { left == 0 -> 1; left < chunk -> left; _ -> chunk };
+    when { Ok(piece) <- reader.read_chunk(offset, limit) } else { Err(reason) -> Err(reason) };
+    when { Some(data) <- piece } else { None -> Ok({size: offset, chunks: count}) };
+    let size = data.length();
+    when { true <- size > 0 and size <= limit and size <= left }
+    else { _ -> Err(Error(InvalidTransfer, "Invalid or oversized upload chunk")) };
+    when { Ok(_) <- File.write_bytes(directory + "/" + count.to_string(), data) }
+    else { Err(reason) -> Err(Error(reason.code, reason.message)) };
+    receive_chunks(directory, offset + size, count + 1, maximum, chunk, reader).
+
+/** Publish the manifest only after EOF. Preserve the old generation on source failure. */
+store(disk: Volume, key: String, reader: ChunkSource): Result[Metadata, Error] ->
+    when { true <- valid(key) } else { _ -> Err(invalid()) };
+    let path = disk.#base + "/tree/" + key;
+    when { Ok(parsed) <- Path.from_string(path); Some(parent) <- parsed.parent() } else { _ -> Err(invalid()) };
+    when { Ok(_) <- mkdir(parent.to_string()) } else { Err(reason) -> Err(reason) };
+    let version = generation();
+    let directory = disk.#base + "/data/" + version;
+    let previous = if { File.exists(path) -> case disk.metadata(key) { Ok(info) -> info.version; _ -> "" }; _ -> "" };
+    when { Ok(_) <- mkdir(directory) } else { Err(reason) -> Err(reason) };
+    when { Ok(counts) <- receive_chunks(directory, 0, 0, disk.#maximum, disk.#chunk, reader) }
+    else { Err(reason) -> let _discard = Directory.remove_all(directory); Err(reason) };
+    let manifest = Json.encode({size: counts.size, chunks: counts.chunks, version: version}).to_string();
+    when { Ok(_) <- File.write_text(path, manifest) }
+    else { Err(reason) -> let _discard = Directory.remove_all(directory); Err(Error(reason.code, reason.message)) };
+    let _removed = if { previous == "" -> true; _ -> Directory.remove_all(disk.#base + "/data/" + previous) == Ok(Unit) };
+    disk.metadata(key).
+
+/** Stream an upload and return its published metadata. The caller owns the source lifetime. */
+pub (disk: Volume) upload(key: String, source: ChunkSource): Result[Metadata, Error] ->
+    store(disk, key, source).
+
+/** Adapt an existing bounded byte buffer to the streaming upload path. */
+struct BufferedInput { data: Bytes }.
+
+/** Slice only the next requested piece. */
+impl ChunkSource for BufferedInput {
+    /** None marks the end, including the first read of an empty buffer. */
+    (source: BufferedInput) read_chunk(offset: Int, maximum: Int): Result[Option[Bytes], Error] ->
+        let left = source.data.length() - offset;
+        if {
+            left == 0 -> Ok(None);
+            left <= maximum -> Ok(Some(source.data.slice(offset, left)));
+            _ -> Ok(Some(source.data.slice(offset, maximum)))
+        }.
+}.
+
+/** Store an already buffered upload, rejecting oversized values before creating any files. */
+pub (disk: Volume) put(key: String, content: Bytes): Result[Metadata, Error] ->
+    if {
+        content.length() > disk.#maximum -> Err(Error(InvalidTransfer, "Object exceeds disk limit"));
+        _ -> disk.upload(key, BufferedInput(data = content))
+    }.
+
+/** Deliver one bounded chunk at a time and verify the declared total at EOF. */
+send_chunks(directory: String, info: Metadata, offset: Int, index: Int, chunk: Int,
+    writer: ChunkSink): Result[Unit, Error] ->
+    when { false <- index == info.chunks }
+    else { true -> if { offset == info.size -> Ok(Unit); _ -> Err(damaged()) } };
+    when { Ok(data) <- File.read_bytes_bounded(directory + "/" + index.to_string(), chunk) }
+    else { Err(reason) -> Err(Error(reason.code, reason.message)) };
+    when { true <- data.length() > 0 and data.length() <= info.size - offset } else { _ -> Err(damaged()) };
+    when { Ok(_) <- writer.write_chunk(offset, data) } else { Err(reason) -> Err(reason) };
+    send_chunks(directory, info, offset + data.length(), index + 1, chunk, writer).
+
+/** Stream the current object to a sink, stopping on the first failed chunk. */
+pub (disk: Volume) download(key: String, sink: ChunkSink): Result[Metadata, Error] ->
+    when { Ok(info) <- disk.metadata(key) } else { Err(reason) -> Err(reason) };
+    when { Ok(_) <- send_chunks(disk.#base + "/data/" + info.version, info, 0, 0, disk.#chunk,
+        sink) } else { Err(reason) -> Err(reason) };
+    Ok(info).
+
+/** Delete the manifest and the chunks belonging to the current version. */
+pub (disk: Volume) delete(key: String): Result[Unit, Error] ->
+    when { Ok(info) <- disk.metadata(key) } else { Err(reason) -> Err(reason) };
+    when { Ok(_) <- File.delete(disk.#base + "/tree/" + key) } else { Err(reason) -> Err(Error(reason.code, reason.message)) };
+    case Directory.remove_all(disk.#base + "/data/" + info.version) {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(Error(reason.code, reason.message))
+    }.
+
+/** A relative GET link issuer and verifier for this disk. Keep the secret on the server. */
+pub struct Downloads { #volume: Volume, #secret: String }.
+
+/** Bind at least 32 bytes of independent secret material to the disk's /files/name route. */
+pub (disk: Volume) downloads(secret: String): Result[Downloads, Error] ->
+    if {
+        secret.byte_size() < 32 -> Err(Error(InvalidDownload, "Missing download secret"));
+        _ -> Ok(Downloads { #volume: disk, #secret: secret })
+    }.
+
+/** Separate download permissions from other uses of an HMAC key and from other disk roots. */
+permission(disk: Volume, target: String): String ->
+    Hash.sha256_domain_framed("turlo.download.v1", ["GET", disk.#base, target]).
+
+/** Issue a relative URL for the current object version. Expiry is a Unix second.
+ * The route must be served through the application's configured public origin.
+ */
+pub (links: Downloads) temporary_url(key: String, expires: Int): Result[String, Error] ->
+    let disk = links.#volume;
+    when { true <- expires > 0 } else { _ -> Err(Error(InvalidDownload, "Invalid expiry")) };
+    when { Ok(info) <- disk.metadata(key) } else { Err(reason) -> Err(reason) };
+    let target = "/files/" + disk.name + "?key=" + key + "&version=" + info.version + "&expires=" + expires.to_string();
+    Ok(target + "&signature=" + Hash.hmac_sha256(links.#secret, permission(disk, target))).
+
+/** Verify the exact method, path, query, disk, deadline and version before reading data. */
+authorize(links: Downloads, request: Request, now: Int): Result[Metadata, Error] ->
+    let disk = links.#volume;
+    when {
+        true <- request.method() == "GET" and request.path() == "/files/" + disk.name;
+        Some({fields, tag}) <- request.query_string().split_once("&signature=");
+        [first, second, third] <- fields.split("&");
+        Some({"key", key}) <- first.split_once("=");
+        Some({"version", version}) <- second.split_once("=");
+        Some({"expires", text}) <- third.split_once("=");
+        Some(deadline) <- Int.from_string(text);
+        true <- now >= 0 and now < deadline and deadline.to_string() == text;
+        true <- Hash.verify_hmac_sha256(links.#secret, permission(disk, request.path() + "?" + fields), tag);
+        Ok(info) <- disk.metadata(key);
+        true <- info.version == version
+    } else { _ -> Err(Error(InvalidDownload, "Invalid or expired download")) };
+    Ok(info).
+
+/** Use a trusted Unix second for deterministic tests. Stream only the authenticated version. */
+pub (links: Downloads) download_at(request: Request, now: Int, sink: ChunkSink): Result[Metadata, Error] ->
+    let disk = links.#volume;
+    when { Ok(info) <- authorize(links, request, now) } else { Err(reason) -> Err(reason) };
+    when { Ok(_) <- send_chunks(disk.#base + "/data/" + info.version, info, 0, 0, disk.#chunk,
+        sink) } else { Err(reason) -> Err(reason) };
+    Ok(info).
+
+/** Verify and stream the signed request at the server's current wall time. */
+pub (links: Downloads) download(request: Request, sink: ChunkSink): Result[Metadata, Error] ->
+    links.download_at(request, Clock.unix_time_ns() div 1_000_000_000, sink).

@@ -1,0 +1,33 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.http.Request.
+import std.io.Console.println.
+import turlo.orm.Pagination.{Pagination, InvalidPage, InvalidPageResult}.
+
+key(value: Int): Int -> value.
+run(): Bool ->
+    let pages = Pagination(default_size = 2);
+    when {
+        Ok(first) <- pages.cursor(Request(query_string = "cursor=start"));
+        Ok(next) <- pages.cursor(Request(query_string = "cursor=1&cursor=%35"));
+        Ok(last) <- pages.cursor(Request(query_string = "cursor=9223372036854775807&per_page=1"))
+    } else { _ -> false };
+    first.boundary() == None and first.fetch_limit() == 3 and next.boundary() == Some(5)
+        and first.window([1, 5, 9], key, false) == Ok({data: [1, 5], per_page: 2, next_cursor: Some(5)})
+        and next.window([9, 10], key, false) == Ok({data: [9, 10], per_page: 2, next_cursor: None})
+        and next.window([4, 3, 1], key, true) == Ok({data: [4, 3], per_page: 2, next_cursor: Some(3)})
+        and last.window[Int]([], key, false) == Ok({data: [], per_page: 1, next_cursor: None})
+        and next.window([5], key, false) == Err(InvalidPageResult)
+        and next.window([4, 3, 3], key, true) == Err(InvalidPageResult)
+        and first.window([1, 2, 3, 4], key, false) == Err(InvalidPageResult)
+        and first.window([0], key, true) == Err(InvalidPageResult).
+
+assert(run());
+assert(Pagination().cursor(Request(query_string = "cursor=0")) == Err(InvalidPage(field = "cursor")));
+assert(Pagination().cursor(Request(query_string = "cursor=bad")) == Err(InvalidPage(field = "cursor")));
+assert(Pagination().cursor(Request(query_string = "cursor=01")) == Err(InvalidPage(field = "cursor")));
+assert(Pagination().cursor(Request(query_string = "cursor=1&page=2")) == Err(InvalidPage(field = "page")));
+assert(Pagination().cursor(Request(query_string = "cursor=start&per_page=101")) == Err(InvalidPage(field = "per_page")));
+assert(Pagination(default_size = 9223372036854775807, max_size = 9223372036854775807).cursor(Request()) == Err(InvalidPage(field = "per_page")));
+println("Exclusive cursor bounds, ordered lookahead, final windows, invalid inputs and overflow passed").

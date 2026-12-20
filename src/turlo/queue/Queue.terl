@@ -1,0 +1,145 @@
+/** Poll replay-safe work sources under a shared deadline. Per-invocation retries and durable
+ * job attempt limits are separate policies.
+ */
+module turlo.queue.Queue.
+
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.time.Clock.
+import turlo.runtime.Work.Budget.
+
+/** The poll found no available work. Delayed or locked items can still exist. */
+pub type Idle.
+/** The source completed one item and committed its acknowledgement. */
+pub type Processed.
+/** The source recorded a terminal job failure. Stop this invocation and leave the item for
+ * inspection.
+ */
+pub type Quarantined.
+/** A successful poll reports idle, processed or quarantined. Each outcome ends polling. */
+pub type Outcome = Idle | Processed | Quarantined.
+/** An attempt limit was below one or the retry delay was negative. */
+pub type InvalidPolicy.
+/** The budget expired or the configured delay would leave no time for another attempt. */
+pub type WorkerExpired.
+
+/** A replay-safe operation that claims, handles and settles at most one available item per
+ * poll.
+ */
+pub trait WorkSource[Source] {
+    /** Use the shared budget and one-based poll number. Return a committed outcome to stop or a
+     * recoverable error to permit another poll. A later poll can select another job.
+     */
+    (source: Source) poll(budget: Budget, attempt: Int): Result[Outcome, Error].
+}.
+
+/** A validated polling policy with a maximum number of tries and a fixed delay in
+ * milliseconds.
+ */
+pub struct Worker { #tries: Int, #delay_ms: Int }.
+
+/** Create a worker with at least one poll. A zero delay retries immediately. Invalid counts
+ * or delays return InvalidPolicy.
+ */
+pub worker(tries: Int, delay_ms: Int): Result[Worker, InvalidPolicy] ->
+    if {
+        tries < 1 or delay_ms < 0 -> Err(InvalidPolicy);
+        _ -> Ok(Worker { #tries: tries, #delay_ms: delay_ms })
+    }.
+
+/** Wait this many milliseconds before retrying. Durable sources persist the due time. */
+pub type RetryAfter = {Atom["retry_after"], milliseconds: Int}.
+
+/** Construct the deadline error shared by admission and retry checks. */
+expired(): Error -> Error(WorkerExpired, "Worker deadline exceeded").
+
+/** Decide whether to retry a failed poll without sleeping. Supply the one-based poll
+ * number, remaining time in milliseconds rounded up after the failure, and its error.
+ * Zero remaining time means cancelled or expired. Preserve the source error at the
+ * attempt limit. A delay must leave time for another poll. Recheck after waking.
+ */
+pub (worker: Worker) retry_after(attempt: Int, remaining_ms: Int, reason: Error): Result[RetryAfter, Error] ->
+    if {
+        attempt < 1 -> Err(Error(InvalidPolicy, "Poll numbers start at one"));
+        remaining_ms <= 0 -> Err(expired());
+        attempt >= worker.#tries -> Err(reason);
+        remaining_ms <= worker.#delay_ms -> Err(expired());
+        _ -> Ok(RetryAfter(worker.#delay_ms))
+    }.
+
+/** Check the budget before polling and after failures. Sleep only when the delay fits and
+ * return the final source error on exhaustion.
+ */
+run(worker: Worker, source: WorkSource, budget: Budget, attempt: Int): Result[Outcome, Error] ->
+    when { true <- budget.active() } else { _ -> Err(expired()) };
+    case source.poll(budget, attempt) {
+        Ok(outcome) -> Ok(outcome);
+        Err(reason) -> case worker.retry_after(attempt, budget.remaining_ms(), reason) {
+            Err(error) -> Err(error);
+            Ok(RetryAfter(delay)) ->
+                let _wait = if { delay == 0 -> true; _ -> Clock.sleep_ms(delay) };
+                run(worker, source, budget, attempt + 1)
+        }
+    }.
+
+/** Poll until the source reports an outcome, the attempt limit is reached or time runs out.
+ * The source must enforce deadlines during I/O and tolerate repeated polls.
+ */
+pub (worker: Worker) once(source: WorkSource, budget: Budget): Result[Outcome, Error] ->
+    run(worker, source, budget, 1).
+
+/** Decide whether a failed job should be delayed for retry or held for manual inspection. */
+pub type Disposition = RetryAfter | Quarantined.
+/** Per-job failure policy evaluated against persisted attempt history across worker
+ * invocations.
+ */
+pub struct RetryPolicy { #limit: Int, #delay: Int }.
+
+/** Require a positive job attempt limit and nonnegative delay in milliseconds. Use a
+ * separate worker policy to bound each invocation.
+ */
+pub retry_policy(limit: Int, delay_ms: Int): Result[RetryPolicy, InvalidPolicy] ->
+    if {
+        limit < 1 or delay_ms < 0 -> Err(InvalidPolicy);
+        _ -> Ok(RetryPolicy { #limit: limit, #delay: delay_ms })
+    }.
+
+/** Include the current failed attempt in the count. Quarantine at or above the limit,
+ * otherwise return the configured retry delay. The caller must persist this decision.
+ */
+pub (policy: RetryPolicy) after_failure(attempts: Int): Disposition ->
+    if {
+        attempts >= policy.#limit -> Quarantined;
+        _ -> RetryAfter(policy.#delay)
+    }.
+
+/** Totals for this worker invocation. Idle polls include locked and delayed queues. */
+pub struct WorkerStats { processed: Int, quarantined: Int, idle: Int }.
+
+/** Recheck the stop predicate between completed polls. Never sleep past the deadline. */
+serve(worker: Worker, source: WorkSource, budget: Budget, idle_ms: Int,
+    stop: (WorkerStats) -> Bool, stats: WorkerStats): Result[WorkerStats, Error] ->
+    when { false <- stop(stats) } else { true -> Ok(stats) };
+    when { Ok(outcome) <- worker.once(source, budget) } else { Err(reason) -> Err(reason) };
+    let next = case outcome {
+        Processed -> WorkerStats(processed = stats.processed + 1, quarantined = stats.quarantined, idle = stats.idle);
+        Quarantined -> WorkerStats(processed = stats.processed, quarantined = stats.quarantined + 1, idle = stats.idle);
+        Idle -> WorkerStats(processed = stats.processed, quarantined = stats.quarantined, idle = stats.idle + 1)
+    };
+    if {
+        outcome == Idle and stop(next) -> Ok(next);
+        outcome == Idle and idle_ms >= budget.remaining_ms() -> Err(expired());
+        outcome == Idle -> let _wait = Clock.sleep_ms(idle_ms); serve(worker, source, budget, idle_ms, stop, next);
+        _ -> serve(worker, source, budget, idle_ms, stop, next)
+    }.
+
+/** Keep polling across successes, idle periods and quarantines. Supply a positive idle
+ * delay in milliseconds and a stop predicate for graceful shutdown between jobs.
+ * A shared deadline bounds the loop. An exhausted poll retry policy returns its error.
+ */
+pub (worker: Worker) work(source: WorkSource, budget: Budget, idle_ms: Int,
+    stop: (WorkerStats) -> Bool): Result[WorkerStats, Error] ->
+    if {
+        idle_ms <= 0 -> Err(Error(InvalidPolicy, "Idle delay must be positive"));
+        _ -> serve(worker, source, budget, idle_ms, stop, WorkerStats(processed = 0, quarantined = 0, idle = 0))
+    }.

@@ -1,0 +1,50 @@
+#!/usr/bin/env -S terlc run
+/** Check seeded address and identifier formats across split batches. */
+import std.core.Result.{Ok, Err}.
+import std.io.Console.println.
+import std.collections.List.
+import std.regex.Regex.{Regex, compile}.
+import turlo.orm.Factories.{Factory, InvalidRange, InvalidSeed}.
+import turlo.orm.Identifiers.Identifiers.
+import turlo.orm.Temporal.ReferenceTime.
+
+matches(rows: List[String], regex: Regex): Bool ->
+    case rows {
+        [] -> true;
+        [row | rest] -> regex.is_match(row) and matches(rest, regex)
+    }.
+
+valid(source: Factory[String], pattern: String): Bool ->
+    when {
+        Ok(regex) <- compile(pattern);
+        Ok(rows) <- source.drafts(16);
+        true <- matches(rows, regex);
+        Ok([a, b, c]) <- source.drafts(3, 7);
+        Ok([x, y]) <- source.drafts(2, 8)
+    } else { _ -> false };
+    a != b and b == x and c == y.
+
+let ids = Identifiers(47);
+let clock = ReferenceTime(1700000000123999999);
+assert(clock.unix_milliseconds() == 1700000000123);
+assert(ReferenceTime(-1).unix_milliseconds() == -1);
+assert(ReferenceTime(-1000001).unix_milliseconds() == -2);
+assert(valid(ids.ipv4(), "^(192[.]0[.]2|198[.]51[.]100|203[.]0[.]113)[.]([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$"));
+assert(valid(ids.ipv6(), "^2001:db8(:[0-9a-f]{4}){6}$"));
+assert(valid(ids.uuid(), "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"));
+assert(valid(ids.ulid(clock), "^01HF7YAT3V[0-9A-HJKMNP-TV-Z]{16}$"));
+assert(valid(ids.ulid(ReferenceTime(0)), "^0000000000[0-9A-HJKMNP-TV-Z]{16}$"));
+assert(ids.ulid(ReferenceTime(-1)).drafts() == Err(InvalidRange));
+assert(ids.ulid(ReferenceTime(-1)).drafts(0) == Ok([]));
+assert(Identifiers(-1).uuid().drafts() == Err(InvalidSeed));
+assert(Identifiers(-1).ipv4().drafts() == Err(InvalidSeed));
+assert(ids.uuid().drafts(3) != Identifiers(48).uuid().drafts(3));
+assert(case ids.ulid(ReferenceTime(999999)).drafts() {
+    Ok([first]) -> case ids.ulid(ReferenceTime(1000000)).drafts() {
+        Ok([second]) -> first.starts_with("0000000000") and second.starts_with("0000000001")
+            and first.utf8_slice(10, 16) == second.utf8_slice(10, 16);
+        _ -> false
+    };
+    _ -> false
+});
+println("Fixture address ranges, UUID version and variant, ULID clock precision and seeded replay passed").

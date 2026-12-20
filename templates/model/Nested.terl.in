@@ -1,0 +1,34 @@
+
+/** Resolve one __MODEL__ through the verified scoped __LINK__ foreign key.
+ * Authorize the project before parsing either key. Missing and unrelated
+ * children have the same response. No record escapes on a mismatch. */
+pub from___LINK___route[Guard](guard: ScopePolicy[Guard], request: Request, storage: Session): Result[__MODEL__Record, Response] ->
+    when { Ok(key) <- route_key("__MODEL__", guard, request) } else { Err(response) -> Err(response) };
+    when { Ok(raw) <- PathParameter("__LINK__").required(request, __PARENT_CODEC__) }
+    else { _ -> Err(Members.invalid("__MODEL__", "__LINK__").respond()) };
+    case find_in(storage, key) {
+        Err(_) -> Err(Members.storage_failure());
+        Ok(Some(record)) -> if {
+            record.value.__LINK__ == __EXPECTED_PARENT__ -> Ok(record);
+            _ -> Err(Members.missing("__MODEL__").respond())
+        };
+        Ok(None) -> Err(Members.missing("__MODEL__").respond())
+    }.
+
+/** Include the parent parameter and both invalid-key errors in the detail contract. */
+under___LINK___operation(): Json ->
+    let invalid = Members.invalid("__MODEL__", "__KEY__").document(Json.object(), [Members.invalid("__MODEL__", "__LINK__").code]);
+    let operation = member_operation("__MODEL__", "show__MODEL__Under__LINK_LABEL__", invalid);
+    when { Ok(parameters) <- operation.get("parameters") } else { _ -> operation };
+    let parent = PathParameter("__LINK__").document(__PARENT_CODEC__);
+    operation.put("parameters", parameters.push(parent)).
+
+/** Register a nested GET under a path containing :__SCOPE__ and :__LINK__.
+ * The resource appends :__KEY__ and projects only the declared public fields. */
+pub under___LINK__[Guard](prefix: String, guard: ScopePolicy[Guard], storage: Session): Resource ->
+    Resource(prefix, "__KEY__").show(
+        (request: Request) -> case from___LINK___route(guard, request, storage) {
+            Err(response) -> response;
+            Ok(record) -> Response().json(public_json(record))
+        },
+        under___LINK___operation).

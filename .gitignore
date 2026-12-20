@@ -1,0 +1,7 @@
+_build/
+node_modules/
+.env
+.env.local
+*.pem
+*.key
+.terlan/

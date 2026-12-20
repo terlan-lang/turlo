@@ -1,0 +1,428 @@
+#!/usr/bin/env -S terlc run
+/** Check typed scalar expressions against the shared inventory fixtures. */
+import inventory.{Product, Warehouse}.
+import inventory.StockBatches.batches.
+import postgres.Driver.connect.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Connection, Pool, Row, batch_execute, execute, transaction}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{QueryEvents, QueryListener, ExecutedQuery}.
+import turlo.orm.Subqueries.{ValueSet, FixedScalarColumn, TextFunction, IntegerFunction, fixed_fragment}.
+import turlo.database.Schema.InvalidSchema.
+import turlo.orm.Rankings.{FirstPer, RankInt}.
+
+type Undo.
+type Unexpected.
+struct Trace { path: String }.
+
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** Reusing an expression must allocate fresh placeholders in each position. */
+bindings(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path)));
+    let adjusted = Product.field_quantity().plus(17).times(3).minus(Product.field_revision());
+    let predicate = adjusted.greater_than(65).or_where(Product.by_code("b"));
+    when {
+        Ok([{"b", Some(65)}, {"d", Some(68)}]) <- products.query().filter(predicate).select(Product.column_code(), adjusted);
+        Ok(log) <- File.read_text(path)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    log.starts_with("7 SELECT ") and log.split("\n").length() == 2
+        and log.contains("$7") and not log.contains("gamma") and not log.contains("17").
+
+/** Filter and project the same fallback with independent bound values. */
+fallback_bindings(pool: Pool, path: String): Bool ->
+    let rows = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path))).query();
+    let label = Product.field_description().coalesce("owner's default");
+    when {
+        Ok([_, _, _]) <- rows.filter(label.equal_to("owner's default")).select(Product.column_code(), label);
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.starts_with("4 SELECT ") and sql.contains("$4")
+        and sql.split("COALESCE").length() == 3 and not sql.contains("owner").
+
+/** Normalize bound text once per use. The trace must never contain the fallback. */
+labels(pool: Pool, path: String): Bool ->
+    let rows = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path))).query();
+    let label = Product.field_description().coalesce("  Café's  ").trim().lowercase();
+    when {
+        Ok([{"b", first}, {"c", second}, {"d", third}]) <- rows.filter(label.equal_to("café's"))
+            .select(Product.column_code(), label.and_select(label.length()));
+        true <- first == {Some("café's"), Some(6)} and first == second and second == third;
+        Ok(log) <- File.read_text(path)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    log.starts_with("5 SELECT ") and log.contains("$5") and log.split("\n").length() == 2
+        and log.contains("CHAR_LENGTH") and not log.contains("afé") and not log.contains("gamma").
+
+/** Preserve empty values, missing fields and the outer scope of a scalar lookup. */
+text_values(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    let codes = Product.column_code();
+    let description = Product.field_description();
+    let backup = Product.field_backup();
+    let place = Product.scalar(backup.values([Product.by_code("b")]).scalar()).uppercase();
+    let shared = Product.scalar(backup.values([Product.by_code("one")]).scalar()).lowercase();
+    when {
+        Ok([{"a", {Some(""), Some(0)}}]) <- rows.filter(Product.by_code("a"))
+            .select(codes, description.trim().and_select(description.length()));
+        Ok([{"b", {None, None}}]) <- rows.filter(Product.by_code("b"))
+            .select(codes, description.lowercase().and_select(description.length().plus(1)));
+        Ok(["b", "c"]) <- rows.filter(backup.uppercase().equal_to(place)).select(codes);
+        Ok(["b", "c"]) <- rows.filter(backup.length().plus(1).equal_to(5)).select(codes);
+        Ok(["one", "two"]) <- Product.bind(pool, "path-a").query().filter(shared.equal_to("west")).select(codes);
+        Ok([{"one", None}]) <- Product.bind(pool, "path-b").query().select(codes, shared)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Function identifiers are trusted configuration. Values stay in the binding list. */
+functions(pool: Pool, path: String): Bool ->
+    when {
+        Err(invalid) <- TextFunction("reverse); DROP TABLE products; --");
+        true <- invalid.code == InvalidSchema;
+        Err(_) <- TextFunction("reverse", schema = "bad.schema");
+        Err(_) <- TextFunction("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl");
+        Ok(reverse) <- TextFunction("reverse");
+        Ok(join) <- TextFunction("textcat")
+    } else { _ -> false };
+    let codes = Product.column_code();
+    let scoped = Product.bind(pool, "gamma");
+    let observed = scoped.observing(QueryEvents().listen(Trace(path = path))).query();
+    let label = Product.field_code().apply_text_with(join, "owner's").apply_text(reverse);
+    let alternate = Product.field_backup().apply_text(reverse);
+    let groups = scoped.query().group_by(Product.column_warehouse());
+    let suffix = Product.field_code().values([Product.by_code("b")]).scalar();
+    when {
+        Ok([{"a", Some("s'renwoa")}, {"c", Some("s'renwoc")}]) <- observed
+            .filter(label.equal_to("s'renwoa").or_where(label.equal_to("s'renwoc"))).select(codes, label);
+        Ok(log) <- File.read_text(path);
+        true <- log.starts_with("6 SELECT ") and log.contains("$6") and not log.contains("owner") and not log.contains("renwo");
+        Ok([{"a", None}, {"b", Some("tsew")}]) <- scoped.query().filter(Product.field_code().in_set(["a", "b"])).select(codes, alternate);
+        Ok([{"a", Some("ab")}]) <- scoped.query().filter(Product.by_code("a")).select(codes, Product.field_code().apply_text_with(join, suffix));
+        Ok([{"a", Some("awest")}]) <- scoped.query().filter(Product.by_code("a")).select(codes,
+            Product.field_code().lowercase().apply_text_with(join, Product.field_warehouse()));
+        Ok(page) <- scoped.query().order_by(label).keyset(2);
+        [a, b] <- page.data;
+        true <- a.key.code == "a" and b.key.code == "b";
+        Ok(last) <- scoped.query().order_by(label).keyset(2, page.next);
+        [c, d] <- last.data;
+        true <- c.key.code == "c" and d.key.code == "d";
+        Err(_) <- scoped.query().order_by(Product.field_code().apply_text_with(join, "changed").apply_text(reverse)).keyset(2, page.next);
+        Ok([west, main]) <- groups.having(label.maximum().greater_than("s'renwob"))
+            .order_by(label.highest(), descending = true).select(label.highest());
+        true <- west.key == "west" and west.value == Some("s'renwod") and main.key == "main" and main.value == Some("s'renwoc");
+        Ok(["west"]) <- Warehouse.bind(pool, "gamma").query().filter(Warehouse.field_label().apply_text(reverse).equal_to("xennA")).select(Warehouse.column_depot());
+        Ok([]) <- Product.bind(pool, "missing").query().filter(label.equal_to("s'renwoa").or_where(label.equal_to("s'renwoc"))).select(codes);
+        Ok(absent) <- TextFunction("turlo_no_such_function");
+        Err(_) <- scoped.query().select(codes, Product.field_code().apply_text(absent))
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Exercise integer functions across scopes, nullable arguments and grouped totals. */
+integer_functions(pool: Pool): Bool ->
+    when {
+        Err(_) <- IntegerFunction("abs", schema = "bad.schema");
+        Ok(absolute) <- IntegerFunction("abs");
+        Ok(common) <- IntegerFunction("gcd")
+    } else { _ -> false };
+    let rows = Product.bind(pool, "gamma").query();
+    let codes = Product.column_code();
+    let units = Product.field_quantity();
+    let distance = units.minus(7).apply_integer(absolute);
+    let divisor = units.apply_integer_with(common, 4);
+    let missing = units.values([Product.by_code("absent")]).scalar();
+    let peak = units.values([Product.by_code("d")]).scalar();
+    when {
+        Ok([a, b, c, d]) <- batches("gamma", 7, 4);
+        Ok([]) <- batches("missing", 7, 4);
+        Ok(computed) <- rows.select(codes, distance.apply_integer_with(common, 4));
+        true <- computed == [{a.code, Some(a.units)}, {b.code, Some(b.units)}, {c.code, Some(c.units)}, {d.code, Some(d.units)}];
+        Ok(["d"]) <- rows.filter(distance.equal_to(1)).select(codes);
+        Ok([{"a", Some(1)}, {"d", Some(2)}]) <- rows.filter(units.apply_integer_with(common, peak).equal_to(6)
+            .or_where(Product.by_code("a"))).select(codes, divisor);
+        Ok([{"a", None}]) <- rows.filter(Product.by_code("a")).select(codes, units.apply_integer_with(common, missing));
+        Ok([{"a", Some(5)}]) <- rows.filter(Product.by_code("a")).select(codes, units.apply_integer_with(common, units.times(2)));
+        Ok([group]) <- rows.group_by(Product.column_warehouse()).having(divisor.sum().greater_than(2))
+            .order_by(divisor.total()).select(divisor.total());
+        Some(total) <- group.value;
+        true <- group.key == "west" and total.text() == "3";
+        Ok([]) <- Product.bind(pool, "missing").query().filter(distance.equal_to(1)).select(codes)
+    } else { _ -> false };
+    true.
+
+/** Preserve nested subquery scope and SQL NULL, even with a right-hand calculation. */
+operands(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma").query();
+    let quantity = Product.field_quantity();
+    let codes = Product.column_code();
+    let peak = quantity.values([Product.by_warehouse("west")]).maximum();
+    let missing = quantity.values([Product.by_code("absent")]).minimum();
+    let gap = quantity.minus(peak);
+    let empty = quantity.plus(missing);
+    when {
+        Ok(["a", "b", "c"]) <- products.filter(gap.less_than(0)).select(codes);
+        Ok(["a", "b", "c"]) <- products.filter(gap.in_set([-1, -1])).select(codes);
+        Ok(["d"]) <- products.filter(gap.not_in_set([-1])).select(codes);
+        Ok(["a", "b", "c"]) <- products.filter(quantity.plus(1).in_set(quantity.values([Product.by_code("d")]))).select(codes);
+        Ok([{"d", None}]) <- products.filter(Product.by_code("d")).select(codes, empty);
+        Ok(4) <- products.filter(empty.is_null()).count();
+        Ok(0) <- products.filter(quantity.greater_than(quantity.plus(1))).count();
+        Ok([{"a", Some(20)}]) <- products.filter(Product.by_code("a")).select(codes, quantity.times(quantity.minus(1)));
+        Err(_) <- products.filter(Product.by_code("a")).select(codes, quantity.times(5000000000000000000));
+        Ok([]) <- Product.bind(pool, "missing").query().filter(gap.less_than(5).or_where(Product.by_code("a"))).select(codes)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Split signed balances into whole cases and loose units using one typed query. */
+packing(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    let codes = Product.column_code();
+    let units = Product.field_quantity();
+    let cases = units.divided_by(3);
+    let loose = units.remainder(3);
+    let deficit = units.minus(10);
+    let size = units.values([Product.by_code("a")]).minimum();
+    let missing = units.values([Product.by_code("absent")]).minimum();
+    when {
+        Ok([{"d", {Some(2), Some(0)}}]) <- rows.filter(cases.at_least(2)).select(codes, cases.and_select(loose));
+        Ok([{"a", signed}]) <- rows.filter(Product.by_code("a"))
+            .select(codes, deficit.divided_by(3).and_select(deficit.remainder(3)));
+        true <- signed == {Some(-1), Some(-2)};
+        Ok([{"d", Some(1)}]) <- rows.filter(units.remainder(size).greater_than(0))
+            .select(codes, units.divided_by(units.minus(1)));
+        Ok(4) <- rows.filter(units.divided_by(missing).is_null()).count();
+        Ok(4) <- rows.filter(units.remainder(missing).is_null()).count();
+        Err(_) <- rows.select(codes, units.divided_by(0));
+        Err(_) <- rows.select(codes, units.remainder(units.minus(units)));
+        Ok(4) <- rows.filter(cases.times(3).plus(loose).equal_to(units)).count()
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Fallbacks preserve empty text, evaluate only the chosen branch and
+ * keep the enclosing scope when the fallback is another selection. */
+fallbacks(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    let codes = Product.column_code();
+    let quantity = Product.field_quantity();
+    let backup = Product.field_backup().coalesce(Product.field_code());
+    let description = Product.field_description().coalesce("owner's default");
+    let missing = quantity.values([Product.by_code("absent")]).minimum();
+    let peak = quantity.values().maximum();
+    let adjusted = Product.scalar(missing).coalesce(peak).minus(quantity);
+    let many = quantity.values().scalar();
+    when {
+        Ok(["b", "c"]) <- rows.filter(backup.equal_to("west")).select(codes);
+        Ok(["d"]) <- rows.filter(backup.equal_to("d")).select(codes);
+        Ok([{"a", Some("")}, {"b", Some("owner's default")}]) <- rows.filter(Product.field_code().in_set(["a", "b"])).select(codes, description);
+        Ok(["b", "c", "d"]) <- rows.filter(description.equal_to("owner's default")).select(codes);
+        Ok(["a", "b", "c"]) <- rows.filter(adjusted.equal_to(1)).select(codes);
+        Ok([{"d", Some(0)}]) <- rows.filter(Product.by_code("d")).select(codes, adjusted);
+        Ok(4) <- rows.filter(Product.scalar(missing).coalesce(missing).is_null()).count();
+        Ok(4) <- rows.filter(quantity.coalesce(many).at_least(5)).count();
+        Err(_) <- rows.filter(Product.scalar(missing).coalesce(many).is_null()).count()
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Keep all rows while applying the same grouped rule to a label and a count. */
+conditional(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    let codes = Product.column_code();
+    let quantity = Product.field_quantity();
+    let preferred = Product.by_warehouse("west").and_where(quantity.greater_than(5).or_where(Product.by_code("a")));
+    let units = quantity.when_matching(preferred, otherwise = 0);
+    let label = Product.field_description().when_matching(preferred, otherwise = Product.field_code());
+    let adjusted = quantity.plus(1).when_matching(preferred, otherwise = quantity.minus(1));
+    let many = quantity.values().scalar();
+    when {
+        Ok([{"a", Some(5)}, {"b", Some(0)}, {"c", Some(0)}, {"d", Some(6)}]) <- rows.select(codes, units);
+        Ok(["a", "d"]) <- rows.filter(units.greater_than(0)).select(codes);
+        Ok([{"a", Some("")}, {"b", Some("b")}, {"c", Some("c")}, {"d", None}]) <- rows.select(codes, label);
+        Ok(["b", "c"]) <- rows.filter(adjusted.equal_to(4)).select(codes);
+        Ok(4) <- rows.filter(quantity.when_matching(quantity.at_least(5), otherwise = many).at_least(5)).count();
+        Err(_) <- rows.filter(quantity.when_matching(preferred, otherwise = many).is_null()).count();
+        Ok([]) <- Product.bind(pool, "absent").query().select(codes, units)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Both CASE branches and the predicate allocate fresh slots on every use. */
+conditional_bindings(pool: Pool, path: String): Bool ->
+    let rows = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path))).query();
+    let adjusted = Product.field_quantity().plus(37).when_matching(Product.by_warehouse("west"), otherwise = 11);
+    when {
+        Ok([{"a", Some(42)}, {"d", Some(43)}]) <- rows.filter(adjusted.greater_than(40)).select(Product.column_code(), adjusted);
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.starts_with("8 SELECT ") and sql.contains("$8") and sql.split("CASE WHEN").length() == 3
+        and not sql.contains("west") and not sql.contains("37") and not sql.contains("11").
+
+/** Page across a nullable text boundary. Changing a bound fallback invalidates the cursor. */
+text_pages(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    let place = Product.field_backup().uppercase();
+    let ranked = rows.order_by(place);
+    let named = rows.order_by(place.coalesce("ZZ"));
+    when {
+        Ok(first) <- ranked.keyset(2);
+        [b, c] <- first.data;
+        true <- b.key.code == "b" and c.key.code == "c";
+        Ok(last) <- ranked.keyset(2, first.next);
+        [a, d] <- last.data;
+        true <- a.key.code == "a" and d.key.code == "d";
+        Ok(back) <- ranked.keyset_before(2, last.previous);
+        true <- back.data == first.data;
+        Ok(start) <- named.keyset(2);
+        true <- start.data == first.data;
+        Err(_) <- rows.order_by(place.coalesce("AA")).keyset(2, start.next)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** A computed priority participates in forward and backward cursor identity. */
+ranking(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma").query().filter(Product.field_quantity().at_least(5));
+    let quantity = Product.field_quantity();
+    let ranked = products.order_by(quantity.times(-1));
+    let packed = products.order_by(quantity.divided_by(3), descending = true);
+    let titles = products.order_by(Product.field_code().uppercase());
+    let available = quantity.when_matching(Product.by_warehouse("main"), otherwise = 0);
+    let priority = products.order_by(available, descending = true);
+    when {
+        Ok(first) <- ranked.keyset(2);
+        [d, a] <- first.data;
+        true <- d.key.code == "d" and a.key.code == "a";
+        Ok(last) <- ranked.keyset(2, first.next);
+        [b, c] <- last.data;
+        true <- b.key.code == "b" and c.key.code == "c";
+        Ok(back) <- ranked.keyset_before(2, last.previous);
+        true <- back.data == first.data;
+        Err(_) <- products.order_by(quantity.times(2)).keyset(2, first.next);
+        Ok(boxes) <- packed.keyset(2);
+        true <- boxes.data == first.data;
+        Ok(rest) <- packed.keyset(2, boxes.next);
+        true <- rest.data == last.data;
+        Err(_) <- products.order_by(quantity.divided_by(4), descending = true).keyset(2, boxes.next);
+        Err(_) <- products.order_by(quantity.remainder(3), descending = true).keyset(2, boxes.next);
+        Ok(names) <- titles.keyset(2);
+        true <- names.data == [a, b];
+        Ok(more) <- titles.keyset(2, names.next);
+        true <- more.data == [c, d];
+        Err(_) <- products.order_by(Product.field_code().lowercase()).keyset(2, names.next);
+        Ok(head) <- priority.keyset(2);
+        true <- head.data == last.data;
+        Ok(tail) <- priority.keyset(2, head.next);
+        [start, end] <- tail.data;
+        true <- start.key.code == "a" and end.key.code == "d";
+        Err(_) <- products.order_by(quantity.when_matching(Product.by_warehouse("west"), otherwise = 0), descending = true).keyset(2, head.next)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Decode only the paired calculated values. */
+stock(pair: {Option[Int], Option[String]}): {quantity: Option[Int], label: Option[String]} ->
+    let {quantity, label} = pair;
+    {quantity: quantity, label: label}.
+
+/** Three independent aliases share one scoped query and preserve missing values. */
+combined(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path)));
+    let quantity = Product.field_quantity();
+    let label = Product.field_description().coalesce("owner's default");
+    let missing = Product.scalar(quantity.values([Product.by_code("missing-product-code")]).minimum());
+    let fields = quantity.plus(12).and_select(label).map(stock).and_select(missing);
+    when {
+        Ok([{"a", {first, None}}, {"b", {second, None}}]) <- products.query()
+            .filter(Product.by_code("a").or_where(Product.by_code("b"))).select(Product.column_code(), fields);
+        true <- first.quantity == Some(17) and first.label == Some("") and second.label == Some("owner's default");
+        Ok(log) <- File.read_text(path)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    log.starts_with("6 SELECT ") and log.split("\n").length() == 2 and log.contains("$6")
+        and not log.contains("owner's default") and not log.contains("missing-product-code") and not log.contains("gamma").
+
+/** Read the only projected scalar in an older generated mapper. */
+read_fixed(row: Row): Result[Int, Error] -> row.int("__scalar").
+
+/** Reproduce the original generated column adapter. */
+fixed_values(): ValueSet[String, Int] ->
+    let selection = fixed_fragment("SELECT quantity AS __value FROM public.products WHERE project = $1");
+    ValueSet[String, Int](selection, read_fixed).
+
+/** Reproduce the original generated related-row adapter. */
+fixed_candidates(): FirstPer[String, String, Int] ->
+    let candidates = fixed_fragment("SELECT quantity AS __picked, warehouse AS __match, quantity AS __sort, code AS __tie FROM public.products WHERE project = $1");
+    FirstPer[String, String, Int](candidates, false, RankInt, read_fixed).
+
+/** Exercise both constructor signatures emitted before multi-column projections. */
+fixed_columns(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query().filter(Product.by_code("d"));
+    let codes = Product.column_code();
+    let values = fixed_values();
+    let source = fixed_candidates();
+    let related = Product.field_warehouse().related(source);
+    when {
+        Ok([{"d", Some(6)}]) <- rows.select_with(codes, values.maximum());
+        Ok([{"d", Some(5)}]) <- rows.select_related(codes, related);
+        Ok([{"d", {Some(5), Some(7)}}]) <- rows.select(codes, related.and_select(Product.field_quantity().plus(1)));
+        Err(reason) <- rows.select(codes, Product.field_quantity().plus(1).and_select(related))
+    } else { _ -> false };
+    reason.code == FixedScalarColumn.
+
+/** Calculations see pending writes on the mapper's borrowed transaction. */
+borrowed(connection: Connection, pool: Pool): Result[Unit, Error] ->
+    let amount = Product.field_quantity().plus(1);
+    let missing = Product.field_quantity().values([Product.by_code("absent")]).scalar();
+    let available = Product.scalar(missing).coalesce(Product.field_quantity().values().maximum());
+    let codes = Product.column_code();
+    when {
+        Ok(1) <- execute(connection, "UPDATE products SET quantity = 10, product_description = '  Box  ' WHERE project = 'gamma' AND code = 'a'", []);
+        Ok(_) <- batch_execute(connection, "CREATE FUNCTION pg_temp.wrap_label(text) RETURNS text LANGUAGE sql AS 'SELECT upper(trim($1))'");
+        Ok(wrap) <- TextFunction("wrap_label", schema = "pg_temp");
+        Ok(_) <- batch_execute(connection, "CREATE FUNCTION pg_temp.pack(bigint) RETURNS bigint LANGUAGE sql AS 'SELECT $1 * 2'");
+        Ok(pack) <- IntegerFunction("pack", schema = "pg_temp");
+        Ok([{"a", Some(20)}]) <- Product.bind(connection, "gamma").query().filter(Product.by_code("a"))
+            .select(codes, Product.field_quantity().apply_integer(pack));
+        Ok([{"a", Some("BOX")}]) <- Product.bind(connection, "gamma").query().filter(Product.by_code("a"))
+            .select(codes, Product.field_description().apply_text(wrap));
+        Ok(["a"]) <- Product.bind(connection, "gamma").query().filter(Product.field_description().trim().lowercase().equal_to("box")).select(codes);
+        Ok([]) <- Product.bind(pool, "gamma").query().filter(Product.field_description().trim().lowercase().equal_to("box")).select(codes);
+        Ok([{"a", {Some(3), Some(1)}}]) <- Product.bind(connection, "gamma").query().filter(Product.by_code("a"))
+            .select(codes, Product.field_quantity().divided_by(3).and_select(Product.field_quantity().remainder(3)));
+        Ok([{"a", {Some(1), Some(2)}}]) <- Product.bind(pool, "gamma").query().filter(Product.by_code("a"))
+            .select(codes, Product.field_quantity().divided_by(3).and_select(Product.field_quantity().remainder(3)));
+        Ok([{"a", {Some(11), Some(10)}}]) <- Product.bind(connection, "gamma").query().filter(Product.by_code("a")).select(codes, amount.and_select(available));
+        Ok(4) <- Product.bind(connection, "gamma").query().filter(available.equal_to(10)).count();
+        Ok(0) <- Product.bind(pool, "gamma").query().filter(available.equal_to(10)).count();
+        Ok(["a"]) <- Product.bind(connection, "gamma").query().filter(amount.greater_than(9)).select(codes);
+        Ok([]) <- Product.bind(pool, "gamma").query().filter(amount.greater_than(9)).select(codes)
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Transaction visibility")) };
+    Err(Error(Undo, "rollback")).
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-calculations")
+    } else { _ -> false };
+    let traced = bindings(pool, root + "/events") and fallback_bindings(pool, root + "/fallback")
+        and conditional_bindings(pool, root + "/conditional") and combined(pool, root + "/combined")
+        and labels(pool, root + "/labels") and functions(pool, root + "/functions");
+    assert(Directory.remove_all(root) == Ok(Unit));
+    assert(traced);
+    assert(text_values(pool));
+    assert(text_pages(pool));
+    assert(fixed_columns(pool));
+    assert(operands(pool));
+    assert(integer_functions(pool));
+    assert(packing(pool));
+    assert(fallbacks(pool));
+    assert(conditional(pool));
+    assert(ranking(pool));
+    when { Err(reason) <- transaction[Unit](pool, (connection) -> borrowed(connection, pool)) }
+    else { _ -> false };
+    reason.code == Undo.
+
+assert(run());
+println("Computed values, scoped fallbacks, text and integer functions, conditional branches, binding order, ranked cursors and transactions passed").

@@ -1,0 +1,77 @@
+/** Share success status and schema metadata between JSON handlers and OpenAPI export. */
+module turlo.http.Output.
+
+import std.core.Int.
+import std.collections.List.
+import std.data.Json.
+import std.data.Json.JsonEncodable.
+import std.http.Response.
+import turlo.http.OpenApi.
+
+/** An HTTP success status and description. The handler supplies a body and the contract
+ * supplies its matching schema.
+ */
+pub struct JsonSuccess {
+    status: Int,
+    description: String,
+}.
+
+/** Encode a JSON-compatible value into a response with this success status. */
+pub (success: JsonSuccess) respond(body: JsonEncodable): Response ->
+    Response().with_status(success.status).json(body).
+
+/** Add or replace the response under the decimal status key, using the supplied schema and
+ * success description.
+ */
+pub (success: JsonSuccess) document(responses: Json, schema: Json): Json ->
+    responses.put(success.status.to_string(), OpenApi.response(success.description, schema)).
+
+/** One required output property. Both the encoder and the schema visit this same entry. */
+struct Property[T] { name: String, kind: String, project: (T) -> Json }.
+
+/** A typed, ordered JSON object projection. Only declared properties are public.
+ * Replacing a name moves it to the end and keeps it unique in the required list.
+ */
+pub struct JsonObject[T] { #fields: List[Property[T]] }.
+
+/** Start with an empty projection for the application's response type. */
+pub constructor JsonObject[T] {
+    /** Start with an empty projection. */
+    (): JsonObject[T] -> JsonObject { #fields: List[Property[T]]() }
+}.
+
+/** Return a new projection with one property added or replaced. */
+append[T](shape: JsonObject[T], property: Property[T]): JsonObject[T] ->
+    let prior = [item | item <- shape.#fields, item.name != property.name];
+    JsonObject { #fields: prior.concat([property]) }.
+
+/** Expose a required string computed from the body. The selector only runs during encoding. */
+pub (shape: JsonObject[T]) text(name: String, select: (T) -> String): JsonObject[T] ->
+    append(shape, Property[T](name = name, kind = "string", project = (body: T) -> Json.string(select(body)))).
+
+/** Expose a required integer computed from the body. Use the same name on the wire and in OpenAPI. */
+pub (shape: JsonObject[T]) integer(name: String, select: (T) -> Int): JsonObject[T] ->
+    append(shape, Property[T](name = name, kind = "integer", project = (body: T) -> Json.int(select(body)))).
+
+/** Evaluate each selector once in declaration order, writing only to a fresh object. */
+encode_fields[T](fields: List[Property[T]], body: T, result: Json): Json ->
+    case fields {
+        [] -> result;
+        [field | rest] -> let project = field.project;
+            encode_fields(rest, body, result.put(field.name, project(body)))
+    }.
+
+/** Render a response body using the selected properties, omitting undeclared data. */
+pub (shape: JsonObject[T]) encode(body: T): Json ->
+    encode_fields(shape.#fields, body, Json.object()).
+
+/** Build property schemas without evaluating selectors or constructing a sample body. */
+properties[T](fields: List[Property[T]], result: Json): Json ->
+    case fields {
+        [] -> result;
+        [field | rest] -> properties(rest, result.put(field.name, OpenApi.typed(field.kind)))
+    }.
+
+/** Describe exactly the declared required properties in their output order. */
+pub (shape: JsonObject[T]) schema(): Json ->
+    OpenApi.object_schema(properties(shape.#fields, Json.object()), [field.name | field <- shape.#fields]).

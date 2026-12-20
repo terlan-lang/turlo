@@ -1,0 +1,145 @@
+/** Resolve typed users through an application provider with separate browser and bearer guards. */
+module turlo.auth.Identity.
+
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.{Hash, Password}.
+import std.http.{Request, Response}.
+import turlo.auth.Auth.
+import turlo.auth.Browser.
+import turlo.auth.Browser.Web.
+
+/** A stable, nonempty identifier in the configured realm. */
+pub type ById = {Atom["by_id"], id: String}.
+/** An application login name, normally the account email. */
+pub type ByLogin = {Atom["by_login"], login: String}.
+/** Lowercase SHA-256 digest of an opaque, high-entropy API token. */
+pub type ByToken = {Atom["by_token"], digest: String}.
+/** Each lookup has one purpose. Never treat a login or a token digest as an id. */
+pub type Lookup = ById | ByLogin | ByToken.
+
+/** A provider result with a stable subject and stored Password.hash value.
+ * Keep credential data out of the actor. Only the actor reaches the handler.
+ */
+pub struct Account[Actor] { id: String, encoded: String, actor: Actor }.
+
+/** The application chooses eligible accounts, including expiry and revocation of API tokens. */
+pub trait Users[Store, Actor] {
+    /** Return the exact match or Ok(None) for missing, disabled or ineligible users.
+     * Return Err for storage failures. Never return an account for an unsupported lookup.
+     */
+    (store: Store) find_user(lookup: Lookup): Result[Option[Account[Actor]], Error].
+}.
+
+/** Choose a distinct, stable realm for each provider or tenant sharing session cookies. */
+pub struct Guard { realm: String, #web: Web }.
+
+/** Bind an identity realm to the default Terlan session service. */
+pub constructor Guard {
+    /** Set a unique scope for this identity provider. */
+    (realm: String): Guard -> Guard { realm: realm, #web: Web() }
+}.
+
+/** Select the same session provider used by the browser route group. */
+pub (guard: Guard) using(web: Web): Guard -> Guard { realm: guard.realm, #web: web }.
+
+/** Report unavailable storage without disclosing provider details. */
+offline(): Response -> Response().with_status(503).json({error: "auth_unavailable"}).
+
+/** Give the same response for missing users, incorrect passwords and stale sessions. */
+guest(): Response -> Response().with_status(401).json({error: "unauthenticated"}).with_header("Cache-Control", "no-store").
+
+/** Bind a server-side session to the provider, account and current password hash. */
+stamp(guard: Guard, id: String, encoded: String): String ->
+    Hash.sha256_domain_framed("turlo.session.v1", [guard.realm, id, encoded]).
+
+/** Exact supplied login and password. Keep both out of logs. */
+pub type Credentials = {login: String, password: String}.
+
+/** The login or password did not identify an eligible account. */
+pub type Rejected.
+/** Authentication could not run with the configured provider or realm. */
+pub type Unavailable.
+/** Distinguish a failed check from an unavailable check without exposing account details. */
+pub type AttemptError = Rejected | Unavailable.
+
+/** A verified actor and private session binding. Only expose the public actor projection. */
+pub struct Authenticated[Actor] { actor: Actor, #id: String, #binding: String }.
+
+/** Check credentials without creating a session. The provider decides who can sign in.
+ * Preserve password bytes and perform password work even for a missing account.
+ */
+pub (guard: Guard) attempt[Store, Actor](credentials: Credentials, users: Users[Store, Actor]): Result[Authenticated[Actor], AttemptError] ->
+    when { false <- guard.realm.trim().is_empty() } else { _ -> Err(Unavailable) };
+    when { false <- credentials.login.trim().is_empty() or credentials.password.is_empty() } else { _ -> Err(Rejected) };
+    case users.find_user(ByLogin(credentials.login)) {
+        Err(_) -> Err(Unavailable);
+        Ok(None) -> let _dummy = Password.hash(credentials.password); Err(Rejected);
+        Ok(Some(account)) ->
+            if {
+                account.id.is_empty() -> Err(Unavailable);
+                Password.verify(credentials.password, account.encoded) ->
+                    Ok(Authenticated { actor: account.actor, #id: account.id, #binding: stamp(guard, account.id, account.encoded) });
+                _ -> Err(Rejected)
+            }
+    }.
+
+/** Authenticate JSON login and password fields after CSRF verification. Rotate the
+ * session and token on success. Limit request size and login attempts before calling.
+ */
+pub (guard: Guard) login[Store, Actor](request: Request, users: Users[Store, Actor]): Response ->
+    when { Ok(verified) <- guard.#web.verify(request) } else { Err(response) -> response };
+    when {
+        Ok(body) <- request.body_json();
+        Ok(name) <- body.get("login");
+        Ok(login) <- name.as_string();
+        Ok(field) <- body.get("password");
+        Ok(password) <- field.as_string()
+    } else { _ -> guest() };
+    case guard.attempt({login: login, password: password}, users) {
+        Err(Rejected) -> guest();
+        Err(Unavailable) -> offline();
+        Ok(identity) -> verified.login_bound(identity.#id, identity.#binding)
+    }.
+
+/** Reload the current browser user. Removal, a changed password or a realm mismatch
+ * returns 401. Provider failures return 503. Authorization headers are ignored.
+ */
+pub (guard: Guard) user[Store, Actor](request: Request, users: Users[Store, Actor]): Result[Actor, Response] ->
+    when {
+        Some({id, saved}) <- guard.#web.bound_identity(request);
+        false <- guard.realm.trim().is_empty() or saved.is_empty()
+    } else { _ -> Err(guest()) };
+    case users.find_user(ById(id)) {
+        Err(_) -> Err(offline());
+        Ok(None) -> Err(guest());
+        Ok(Some(account)) ->
+            if {
+                account.id == id and saved == stamp(guard, id, account.encoded) -> Ok(account.actor);
+                _ -> Err(guest())
+            }
+    }.
+
+/** Expire the session after CSRF verification, including when the account has been removed. */
+pub (guard: Guard) logout(request: Request): Response ->
+    case guard.#web.verify(request) { Ok(verified) -> verified.logout(); Err(response) -> response }.
+
+/** Authenticate only an opaque bearer token. Ignore browser cookies. The provider
+ * receives the digest and must match a live token in its own scope.
+ */
+pub token_user[Store, Actor](request: Request, users: Users[Store, Actor]): Result[Actor, Response] ->
+    when {
+        Some(header) <- request.header("authorization");
+        Some({scheme, raw}) <- header.split_once(" ");
+        "bearer" <- scheme.lowercase()
+    } else { _ -> Err(Auth.unauthenticated()) };
+    let token = raw.trim_start();
+    when {
+        false <- token.is_empty() or token.contains(" ") or token.contains("\t") or token.contains("\n") or token.contains("\r") or token.contains(",")
+    } else { _ -> Err(Auth.unauthenticated()) };
+    case users.find_user(ByToken(Hash.sha256(token))) {
+        Err(_) -> Err(offline());
+        Ok(None) -> Err(Auth.unauthenticated());
+        Ok(Some(account)) -> if { account.id.is_empty() -> Err(offline()); _ -> Ok(account.actor) }
+    }.

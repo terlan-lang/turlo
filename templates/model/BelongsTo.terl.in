@@ -1,0 +1,361 @@
+
+/** Match the __LINK__ relationship by the parent's scope and local key.
+ * An absent link or a parent from another scope never matches. */
+pub belongs_to___LINK__(parent: __RELATED__Record): __MODEL__Filter ->
+    by___SCOPE__(parent.key.__FOREIGN_SCOPE__).and_where(by___LINK__(__PARENT_VALUE__)).
+
+__MISSING_HELPER__/** Resolve __LINK__ once per batch in input order. Targets excluded by
+ * matching yield None without discarding their parent records.
+ */
+pub (mapper: __MODEL__Mapper) load___LINK__(rows: List[__MODEL__Record], matching: List[__RELATED__Filter] = []): Result[List[Option[__RELATED__Record]], Error] ->
+    __BATCH__([__LINK_KEY__ | row <- rows],
+        __RELATED__.bind(mapper.#target, mapper.#scope).observing(mapper.#events).query(matching)__MISSING_ARG__).
+
+/** Follow __LINK__ in a forward path. Matching applies to this step only.
+ * The calling mapper supplies scope, connection and listeners at load time.
+ */
+pub __LINK___path(matching: List[__RELATED__Filter] = []): RelationshipPath[__SCOPE_TYPE__, __MODEL__Record, __RELATED__Record] ->
+    RelationshipPath[__SCOPE_TYPE__, __MODEL__Record, __RELATED__Record](
+        (context: Context[__SCOPE_TYPE__], rows: List[__MODEL__Record]) ->
+            bind(context.target, context.scope).observing(context.events).load___LINK__(rows, matching)).
+
+/** Follow a path from __LINK__ on existing snapshots. Retain loaded absences,
+ * fetch unresolved links together and skip parents outside the mapper scope. */
+pub (mapper: __MODEL__Mapper) extend___LINK__[T](rows: List[__MODEL__Relations], next: RelationshipPath[__SCOPE_TYPE__, __RELATED__Record, T]): Result[List[Node[__MODEL__Record, Node[__RELATED__Record, T]]], Error] ->
+    let scoped = path_snapshots(mapper, rows, __LINK___link());
+    when { Ok(values) <- selected___LINK__(mapper, scoped, [__LINK___link()]) } else { Err(reason) -> Err(reason) };
+    Eager.extend_nodes[__SCOPE_TYPE__, __MODEL__Record, __RELATED__Record, T](
+        {scope: mapper.#scope, target: mapper.#target, events: mapper.#events}, root_records(rows), values, next).
+
+/** Select __LINK__ for include or load_links. Filters apply only to the target.
+ * A loaded check uses the link identity regardless of these filters.
+ */
+pub __LINK___link(matching: List[__RELATED__Filter] = []): __MODEL__Link ->
+    link_selection("__LINK__", for___LINK__ = matching).
+
+/** Combine all constraints on this link in request order. */
+filters_for___LINK__(links: List[__MODEL__Link]): List[__RELATED__Filter] ->
+    case links {
+        [] -> [];
+        [first | rest] -> first.#for___LINK__.concat(filters_for___LINK__(rest))
+    }.
+
+/** Fetch only parents that have not resolved this link, preserving loaded absences. */
+selected___LINK__(mapper: __MODEL__Mapper, rows: List[__MODEL__Relations], links: List[__MODEL__Link]): Result[List[Option[__RELATED__Record]], Error] ->
+    let link = __LINK___link();
+    let pending = if { requested(links, link) -> pending_records(rows, link); _ -> [] };
+    when { false <- pending.is_empty() } else { _ -> Ok([item.__LINK__ | item <- rows]) };
+    when { Ok(values) <- mapper.load___LINK__(pending, filters_for___LINK__(links)) } else { Err(reason) -> Err(reason) };
+    when { false <- pending.length() == rows.length() } else { _ -> Ok(values) };
+    Eager.fill_missing[__RELATED__Record]([{loaded: item.loaded(link), value: item.__LINK__} | item <- rows], values).
+
+/** A loaded parent and its optional __LINK__ snapshot. */
+pub struct __MODEL__With__LABEL__ { record: __MODEL__Record, __LINK__: Option[__RELATED__Record] }.
+
+/** A counted selection that also loads __LINK__ for the returned window. */
+pub struct __MODEL__With__LABEL__Query { #parent: __MODEL__Query, #matching: List[__RELATED__Filter] }.
+
+/** Request __LINK__ after parent pagination. Matching filters the related records
+ * without changing the parent order, count or page boundaries.
+ */
+pub (builder: __MODEL__Query) with___LINK__(matching: List[__RELATED__Filter] = []): __MODEL__With__LABEL__Query ->
+    __MODEL__With__LABEL__Query { #parent: builder, #matching: matching }.
+
+/** Pair the two ordered lists, preserving missing and repeated references. */
+pair___LINK__(rows: List[__MODEL__Record], matches: List[Option[__RELATED__Record]]): Result[List[__MODEL__With__LABEL__], Error] ->
+    case {rows, matches} {
+        {[], []} -> Ok([]);
+        {[row | rest], [item | tail]} ->
+            when { Ok(pairs) <- pair___LINK__(rest, tail) } else { Err(error) -> Err(error) };
+            Ok([__MODEL__With__LABEL__(record = row, __LINK__ = item) | pairs]);
+        _ -> Err(Error(InvalidPageResult, "Relationship result length mismatch"))
+    }.
+
+/** Run the parent query and at most one batch read. Preserve the parent count on empty pages. */
+pub (builder: __MODEL__With__LABEL__Query) fetch(page: Page): Result[PageResult[__MODEL__With__LABEL__], Error] ->
+    let parent = builder.#parent;
+    let mapper = parent.#selection.scope;
+    when { Ok(result) <- parent.fetch(page) } else { Err(error) -> Err(error) };
+    let body = result.body();
+    when {
+        Ok(matches) <- mapper.load___LINK__(body.data, builder.#matching);
+        Ok(items) <- pair___LINK__(body.data, matches)
+    } else { Err(error) -> Err(error) };
+    case page.result(items, body.total) {
+        Ok(loaded) -> Ok(loaded);
+        Err(_) -> Err(Error(InvalidPageResult, "Inconsistent relationship page"))
+    }.
+
+/** Reject foreign scopes before binding the ordered parent slots. */
+roots_for___LINK__(scope: __SCOPE_TYPE__, keys: List[__RELATED__Key]): Conditions ->
+    let ids = [if { key.__FOREIGN_SCOPE__ == scope -> Json.encode(key.__FOREIGN_KEY__); _ -> Json.null() } | key <- keys];
+    let sql = "SELECT slot, item::__LINK_CAST__ AS item FROM jsonb_array_elements_text($2::jsonb) WITH ORDINALITY AS k(item, slot)";
+    {sql: sql, params: [Json.encode(scope), Json.string(Json.encode(ids).to_string())]}.
+
+/** Use __MODEL__ as a filtered intermediate between __RELATED__ and its descendants. */
+pub from___LINK__(matching: List[__MODEL__Filter] = []): Inverse[__SCOPE_TYPE__, __RELATED__Key, __RELATED__Record, __MODEL__Record] ->
+    let source = Deferred((params: List[Json]) -> join_source(matching, params));
+    Inverse[__SCOPE_TYPE__, __RELATED__Key, __RELATED__Record, __MODEL__Record](roots_for___LINK__, source, "__LINK__", "__KEY__").
+
+/** Select ordered __MODEL__ children of each __RELATED__ via __LINK__. Use first for one
+ * child per key, page for independent windows or through for another parent step. */
+pub (builder: __MODEL__Query) via___LINK__(): Children[__SCOPE_TYPE__, __RELATED__Key, __RELATED__Record, __MODEL__Record] ->
+    let mapper = builder.#selection.scope;
+    let context = {scope: mapper.#scope, target: mapper.#target, events: mapper.#events};
+    Children[__SCOPE_TYPE__, __RELATED__Key, __RELATED__Record, __MODEL__Record](context,
+        from___LINK__(builder.#selection.predicates), ordering(builder, "s.", false), ordering(builder, "s.", true), decode).
+
+/** Group matching __MODEL__ rows by each __RELATED__ key through __LINK__.
+ * Preserve input slots, including duplicates and foreign scopes. Order each group
+ * by ascending __KEY__. Empty input skips storage. Use a bounded set of parents.
+ */
+pub (mapper: __MODEL__Mapper) for___LINK__(keys: List[__RELATED__Key], matching: List[__MODEL__Filter] = []): Result[List[List[__MODEL__Record]], Error] ->
+    mapper.query(matching).via___LINK__().all(keys).
+
+/** Load the ordered children of every __RELATED__ through __LINK__ in one
+ * query. A parent with no matches gets a loaded empty collection. */
+pub children_via___LINK__(matching: List[__MODEL__Filter] = []): RelationshipPath[__SCOPE_TYPE__, __RELATED__Record, List[__MODEL__Record]] ->
+    RelationshipPath[__SCOPE_TYPE__, __RELATED__Record, List[__MODEL__Record]](
+        (context: Context[__SCOPE_TYPE__], rows: List[__RELATED__Record]) ->
+            children_batch___LINK__(context, rows, matching)).
+
+/** Use the originating scope, transaction and query listeners for this step. */
+children_batch___LINK__(context: Context[__SCOPE_TYPE__], rows: List[__RELATED__Record],
+    matching: List[__MODEL__Filter]): Result[List[Option[List[__MODEL__Record]]], Error] ->
+    let mapper = bind(context.target, context.scope).observing(context.events);
+    when { Ok(groups) <- mapper.for___LINK__([row.key | row <- rows], matching) }
+    else { Err(reason) -> Err(reason) };
+    Ok([Some(group) | group <- groups]).
+
+/** Load ordered inverse collections through __LINK__, then fetch selected
+ * relationships across all groups in one batch per populated link. Missing
+ * or out-of-scope keys keep an empty slot. Bound the input and child set.
+ */
+pub (builder: __MODEL__RelationsQuery) load_for___LINK__(keys: List[__RELATED__Key]): Result[List[List[__MODEL__Relations]], Error] ->
+    batch_for___LINK__(builder, keys, None).
+
+/** Apply one child page independently to every input key before loading links.
+ * Repeated and missing keys keep their original slots.
+ */
+pub (builder: __MODEL__RelationsQuery) load_for___LINK__(keys: List[__RELATED__Key], page: Page): Result[List[List[__MODEL__Relations]], Error] ->
+    batch_for___LINK__(builder, keys, Some(page)).
+
+/** Return a page of ordered child records per key in a single scoped query. */
+pub (builder: __MODEL__Query) for___LINK__(keys: List[__RELATED__Key], page: Page): Result[List[List[__MODEL__Record]], Error] ->
+    builder.via___LINK__().page(keys, page).
+
+/** Resolve selected links once across the visible child batches. */
+batch_for___LINK__(builder: __MODEL__RelationsQuery, keys: List[__RELATED__Key], page: Option[Page]): Result[List[List[__MODEL__Relations]], Error] ->
+    when { [_ | _] <- keys } else { _ -> Ok([]) };
+    let parent = builder.#parent;
+    let children = parent.via___LINK__();
+    let result = case page { None -> children.all(keys); Some(window) -> children.page(keys, window) };
+    when { Ok(groups) <- result } else { Err(error) -> Err(error) };
+    let batch = RelationshipBatch[__MODEL__Record](groups);
+    when { Ok(items) <- parent.#selection.scope.load_links(batch.items, builder.#links) }
+    else { Err(error) -> Err(error) };
+    regroup[__MODEL__Relations](batch.sizes, items).
+
+/** Bind the parent's scope and prior parameters before filtering the child rows. */
+stats_source___LINK__(column: String, matching: List[__MODEL__Filter]): Deferred ->
+    let sql = "SELECT __LINK_COLUMN__ AS __owner, " + column + " AS __metric FROM public.__TABLE__ WHERE __SCOPE_COLUMN__ = $1";
+    Deferred((params: List[Json]) -> conditions(matching, {sql: sql, params: params})).
+
+/** Count matching children and compute integer extrema, sum and average for each __LINK__. */
+pub (field: __MODEL__Column[Int]) stats_for___LINK__(matching: List[__MODEL__Filter] = []): Report[__RELATED__Record, NumberStats] ->
+    RelatedStats.numbers[__RELATED__Record](stats_source___LINK__(field.#source, matching)).
+
+/** Count matching children and compute text extrema for each __LINK__, ignoring SQL NULL inputs. */
+pub (field: __MODEL__Column[String]) stats_for___LINK__(matching: List[__MODEL__Filter] = []): Report[__RELATED__Record, TextStats] ->
+    RelatedStats.text[__RELATED__Record](stats_source___LINK__(field.#source, matching)).
+
+/** Count matching __MODEL__ records for each __RELATED__ key in input order.
+ * Missing and out-of-scope keys return zero. Empty input issues no SQL.
+ */
+pub (mapper: __MODEL__Mapper) count_for___LINK__(keys: List[__RELATED__Key], matching: List[__MODEL__Filter] = []): Result[List[Int], Error] ->
+    when { [_ | _] <- keys } else { _ -> Ok([]) };
+    let source = join_source(matching, [Json.encode(mapper.#scope), Json.string(Json.encode(keys).to_string())]);
+    let sql = "WITH scoped AS (" + source.sql + ") SELECT k.slot AS __slot, count(s.__KEY__) AS __total"
+        + " FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS k(item, slot) LEFT JOIN scoped s"
+        + " ON s.__LINK__ = (k.item->>'__FOREIGN_KEY__')::__LINK_CAST__ AND s.__SCOPE__::text = k.item->>'__FOREIGN_SCOPE__'"
+        + " GROUP BY k.slot ORDER BY k.slot DESC";
+    when { Ok(rows) <- mapper.#events.rows(mapper.#target, sql, source.params) } else { Err(error) -> Err(error) };
+    counts_by_slot(rows, keys.length()).
+
+/** Correlate scoped keys against the physical parent table before projection. */
+exists___LINK__(plan: Conditions, matching: List[__RELATED__Filter], absent: Bool): Conditions ->
+    let target = __RELATED__.join_source(matching, plan.params);
+    let operator = if { absent -> "NOT EXISTS"; _ -> "EXISTS" };
+    let sql = plan.sql + operator + " (SELECT 1 FROM (" + target.sql + ") AS __target"
+        + " WHERE __target.__FOREIGN_SCOPE__ = __TABLE__.__SCOPE_COLUMN__ AND __target.__FOREIGN_KEY__ = __TABLE__.__LINK_COLUMN__)";
+    {sql: sql, params: target.params}.
+
+/** Require a matching __LINK__ in the parent's project without loading it. */
+pub has___LINK__(matching: List[__RELATED__Filter] = []): __MODEL__Filter ->
+    operand((plan: Conditions) -> exists___LINK__(plan, matching, false)).
+
+/** Match an absent __LINK__ or a target excluded by the supplied filters. */
+pub without___LINK__(matching: List[__RELATED__Filter] = []): __MODEL__Filter ->
+    operand((plan: Conditions) -> exists___LINK__(plan, matching, true)).
+
+/** Decode both mapped snapshots without exposing overlapping column names. */
+joined___LINK__(row: Row): Result[__MODEL__With__LABEL__, Error] ->
+    when {
+        Ok(parent) <- decode(row);
+        Ok(target) <- __RELATED__.joined(row)
+    } else { Err(reason) -> Err(reason) };
+    Ok(__MODEL__With__LABEL__(record = parent, __LINK__ = target)).
+
+/** Apply typed predicates independently, sharing one scope and one parameter list. */
+join___LINK___page(builder: __MODEL__Query, page: Page, matching: List[__RELATED__Filter], outer: Bool): Result[PageResult[__MODEL__With__LABEL__], Error] ->
+    let selection = builder.#selection;
+    let mapper = selection.scope;
+    let parent = join_source(selection.predicates, [Json.encode(mapper.#scope)]);
+    let target = __RELATED__.join_source(matching, parent.params);
+    let mode = if { outer -> " LEFT JOIN "; _ -> " INNER JOIN " };
+    let sql = "SELECT p.*, r.__FOREIGN_KEY__ IS NOT NULL AS __matched, to_jsonb(r) AS __related FROM ("
+        + parent.sql + ") p" + mode + "(" + target.sql + ") r ON r.__FOREIGN_SCOPE__ = p.__SCOPE__ AND r.__FOREIGN_KEY__ = p.__LINK__";
+    when { Ok(rows) <- window_query(builder, page, page.limit(), true, {sql: sql, params: target.params}) }
+    else { Err(reason) -> Err(reason) };
+    joined_page[__MODEL__With__LABEL__](page, rows, joined___LINK__).
+
+/** Count and page only parents with a matching __LINK__ in one scoped statement.
+ * Every returned __LINK__ is present. Target predicates apply before pagination.
+ */
+pub (builder: __MODEL__Query) join___LINK__(page: Page, matching: List[__RELATED__Filter] = []): Result[PageResult[__MODEL__With__LABEL__], Error] ->
+    join___LINK___page(builder, page, matching, false).
+
+/** Keep all selected parents in one scoped statement. An absent __LINK__ or a
+ * target excluded by matching yields None without reducing the parent count.
+ */
+pub (builder: __MODEL__Query) left_join___LINK__(page: Page, matching: List[__RELATED__Filter] = []): Result[PageResult[__MODEL__With__LABEL__], Error] ->
+    join___LINK___page(builder, page, matching, true).
+
+/** Read the scoped __LINK__ key from this snapshot without fetching the parent. */
+pub (item: __MODEL__) __LINK___key(): __KEY_RESULT__ ->
+    __KEY_VALUE__.
+__ASSOCIATION_SECTION__
+/** Move a persisted row to this __RELATED__ in one revision-checked update.
+ * Reject foreign scopes before SQL. Return the new snapshot.__EXCLUSIVE_NOTE__ */
+pub (mapper: __MODEL__Mapper) associate___LINK__(row: __MODEL__Record, parent: __RELATED__Key): Result[__MODEL__Record, UpdateError] ->
+    when { true <- parent.__FOREIGN_SCOPE__ == mapper.#scope } else { _ -> Err(MissingRecord) };
+    let change = __MODEL__Change().set___LINK__(__PARENT_VALUE__)__CLEAR_OTHERS__;
+    mapper.update_record(row.key, row.revision, change).
+
+/** A new __MODEL__ whose __LINK__ is supplied by its parent key. */
+pub struct __MODEL__For__LABEL__ { #fields: List[Assignment] }.
+
+/** Construct a child without repeating the parent's key. */
+pub constructor __MODEL__For__LABEL__ {
+    /** Supply the remaining required fields. Optional fields use database defaults. */
+    (__CHILD_REQUIRED__): __MODEL__For__LABEL__ ->
+        __MODEL__For__LABEL__ { #fields: [__CHILD_INITIAL__] }
+}.
+__CHILD_SETTERS__
+/** Bind both parts of the parent key without SQL. Use the resulting scoped
+ * input with create_many_on or create_many_with for creation listeners. */
+pub (draft: __MODEL__For__LABEL__) relate(parent: __RELATED__Key): __MODEL__Insert ->
+    let fields = assign(draft.#fields, "__LINK__", Json.encode(parent.__FOREIGN_KEY__));
+    {__SCOPE__: parent.__FOREIGN_SCOPE__, input: New__MODEL__ { #fields: fields }}.
+
+/** Reuse stored __RELATED__ records for one scoped batch. Reject any foreign
+ * parent before generating drafts. Sequence numbers select parents in order.
+ * Branches receive the selected parent before ordinary creation listeners.
+ * A changed reference or callback failure rolls back the graph. */
+pub (hooks: __MODEL__Creation) reuse___LINK__(storage: Session, scope: __SCOPE_TYPE__,
+    parents: Parents[__RELATED__Record], factory: Factory[__MODEL__For__LABEL__],
+    count: Int = 1, start: Int = 1,
+    branches: List[FactoryBranch[__RELATED__Record, __MODEL__Record]] = []): Result[List[__MODEL__Record], FactoryError | Error] ->
+    when { [] <- [parent.key | parent <- parents.values(), parent.key.__FOREIGN_SCOPE__ != scope] }
+    else { _ -> Err(Error(InvalidParentScope, "Parent belongs to a different scope")) };
+    when { Ok(rows) <- parents.drafts(factory, count, start) } else { Err(reason) -> Err(reason) };
+    case hooks.create_graph(storage, [row.draft.relate(row.parent.key) | row <- rows],
+        (session: Session, stored: List[__MODEL__Record]) ->
+            PostgresRelationships.share_parents[__RELATED__Record, __MODEL__Record](session,
+                [row.parent | row <- rows], stored, matches___LINK___parent, branches)) {
+        Ok(records) -> Ok(records);
+        Err(reason) -> Err(reason)
+    }.
+
+__BEGIN_PARENT_FACTORY__
+/** Create one __RELATED__ per child and return both snapshots in sequence order.
+ * Both factories use the same count and start. Parent and child hooks share
+ * the transaction. Invalid batches skip storage. A failed branch rolls back both writes. */
+pub (hooks: __MODEL__Creation) for___LINK__(storage: Session, scope: __SCOPE_TYPE__,
+    parents: Factory[New__RELATED__], factory: Factory[__MODEL__For__LABEL__],
+    count: Int = 1, start: Int = 1, creating: Option[__RELATED__Creation] = None,
+    branches: List[FactoryBranch[__RELATED__Record, __MODEL__Record]] = []): Result[List[__MODEL__With__LABEL__], FactoryError | Error] ->
+    when {
+        Ok(children) <- factory.drafts(count, start);
+        Ok(drafts) <- parents.drafts(count, start)
+    } else { Err(reason) -> Err(reason) };
+    when { false <- children.is_empty() } else { _ -> Ok([]) };
+    let creator = case creating { Some(custom) -> custom; None -> __RELATED__Creation() };
+    case storage.atomic[List[__MODEL__With__LABEL__]](connect, (connection) ->
+        hooks.insert_for___LINK__(storage, connection, scope, creator, drafts, children, branches)) {
+        Ok(items) -> Ok(items);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Pair returned parent keys with child inputs before running creation listeners. */
+(hooks: __MODEL__Creation) insert_for___LINK__(storage: Session, connection: Connection, scope: __SCOPE_TYPE__,
+    creator: __RELATED__Creation, drafts: List[New__RELATED__], children: List[__MODEL__For__LABEL__],
+    branches: List[FactoryBranch[__RELATED__Record, __MODEL__Record]]): Result[List[__MODEL__With__LABEL__], Error] ->
+    when {
+        Ok(parents) <- creator.create_many_in(storage.borrow(connection), [ {__FOREIGN_SCOPE__: scope, input: draft} | draft <- drafts]);
+        [] <- [parent.key | parent <- parents, parent.key.__FOREIGN_SCOPE__ != scope]
+    } else {
+        Err(reason) -> Err(reason);
+        _ -> Err(Error(InvalidParentScope, "Created parent belongs to a different scope"))
+    };
+    when {
+        Ok(rows) <- PostgresRelationships.bind_drafts[__RELATED__Record, __MODEL__For__LABEL__, __MODEL__Insert](
+            parents, children, (parent: __RELATED__Record, child: __MODEL__For__LABEL__) -> child.relate(parent.key));
+        Ok(records) <- hooks.insert_graph(storage, connection, rows,
+            (session: Session, stored: List[__MODEL__Record]) ->
+                PostgresRelationships.share_parents[__RELATED__Record, __MODEL__Record](session,
+                    parents, stored, matches___LINK___parent, branches))
+    } else { Err(reason) -> Err(reason) };
+    pair___LINK__(records, [Some(parent) | parent <- parents]).
+__END_PARENT_FACTORY__
+/** Reject a prepared or trigger-modified row that changed its selected parent. */
+matches___LINK___parent(selected: __RELATED__Record, row: __MODEL__Record): Bool ->
+    let parent = selected.key;
+    row.key.__SCOPE__ == parent.__FOREIGN_SCOPE__ and row.value.__LINK__ == __PARENT_VALUE__.
+
+/** Build an after_creating callback for a stored __RELATED__. Generate one
+ * child batch per parent. Derive both scope and foreign key from the parent,
+ * run child hooks on the borrowed session and abort on any batch error. */
+pub (hooks: __MODEL__Creation) seed_for___LINK__(children: (__RELATED__Record) -> Factory[__MODEL__For__LABEL__],
+    count: Int = 1, start: Int = 1): (Session, __RELATED__Record) -> Result[Unit, Error] ->
+    (storage: Session, parent: __RELATED__Record) ->
+        seed_children___LINK__(hooks, storage, parent.key, children(parent), count, start).
+
+/** Attach the stored parent key before the child creation pipeline runs. */
+seed_children___LINK__(hooks: __MODEL__Creation, storage: Session, parent: __RELATED__Key,
+    factory: Factory[__MODEL__For__LABEL__], count: Int, start: Int): Result[Unit, Error] ->
+    when { Ok(rows) <- factory.drafts(count, start) }
+    else { Err(reason) -> Err(Error(reason, "Invalid child factory batch")) };
+    case hooks.create_many_in(storage, [row.relate(parent) | row <- rows]) {
+        Ok(_) -> Ok(Unit);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Insert one child through a scoped parent key and return the stored snapshot.
+ * Query listeners observe the insert. Record callbacks do not run. */
+pub (mapper: __MODEL__Mapper) create_for___LINK__(parent: __RELATED__Key, draft: __MODEL__For__LABEL__): Result[__MODEL__Record, Error] ->
+    when { true <- parent.__FOREIGN_SCOPE__ == mapper.#scope }
+    else { _ -> Err(Error(InvalidParentScope, "Parent belongs to a different scope")) };
+    let bound = draft.relate(parent);
+    mapper.create(bound.input).
+
+/** Insert children in one atomic statement and return snapshots in draft order.
+ * Empty batches skip SQL. Query listeners run without record callbacks. */
+pub (mapper: __MODEL__Mapper) create_many_for___LINK__(parent: __RELATED__Key, drafts: List[__MODEL__For__LABEL__]): Result[List[__MODEL__Record], Error] ->
+    when { true <- parent.__FOREIGN_SCOPE__ == mapper.#scope }
+    else { _ -> Err(Error(InvalidParentScope, "Parent belongs to a different scope")) };
+    batch_records(mapper.#target, [draft.relate(parent) | draft <- drafts], mapper.#events).
+__DETACH_SECTION__
+/** Clear this nullable reference with the supplied row's scope and revision. */
+pub (mapper: __MODEL__Mapper) detach___LINK__(row: __MODEL__Record): Result[__MODEL__Record, UpdateError] ->
+    mapper.update_record(row.key, row.revision, __MODEL__Change().set___LINK__(None)).

@@ -1,0 +1,157 @@
+/** Public projections for typed, batched relationships in both directions. */
+module turlo.orm.PublicPaths.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import turlo.orm.Eager.{Context, RelationshipPath, Node}.
+import turlo.orm.Pagination.InvalidPageResult.
+
+/** A selected relationship name and its public value or schema. */
+type Entry = {name: String, value: Json}.
+
+/** Materialized sibling values for one parent. Only the public path loader
+ * constructs these, in selection order. */
+pub struct Siblings { #entries: List[Entry] }.
+
+/** Two links at the same depth selected the same response property. */
+pub type DuplicatePublicLink.
+
+/** A generated loader paired with the public encoders and schemas for
+ * that selection. The mapper supplies the scope at load time. */
+pub struct PublicPath[S, R, V] {
+    #path: RelationshipPath[S, R, V],
+    #name: String,
+    #root: (R) -> Json,
+    #root_schema: Json,
+    #encode: (V) -> List[Entry],
+    #empty: List[Entry],
+    #fields: List[Entry],
+    #conflict: String,
+}.
+
+/** Build a single slot, carrying errors from any nested selection. */
+single[S, R, V](path: RelationshipPath[S, R, V], name: String, root: (R) -> Json, root_schema: Json,
+    encode: (V) -> Json, target_schema: Json, collection: Bool, conflict: String): PublicPath[S, R, V] ->
+    let target = if {
+        collection -> target_schema;
+        _ -> Json.encode({anyOf: [target_schema, Json.encode({"type": "null"})]})
+    };
+    let empty = if { collection -> Json.array(); _ -> Json.null() };
+    PublicPath { #path: path, #name: name, #root: root, #root_schema: root_schema,
+        #encode: (value: V) -> [{name: name, value: encode(value)}],
+        #empty: [{name: name, value: empty}], #fields: [{name: name, value: target}], #conflict: conflict }.
+
+/** Generated adapters supply public projections for both ends of a link. */
+pub constructor PublicPath[S, R, V] {
+    /** Pair a relationship with its public output and OpenAPI shape.
+     * Collection paths use required arrays and map absent groups to empty arrays. */
+    (path: RelationshipPath[S, R, V], name: String, root: (R) -> Json, root_schema: Json,
+        encode: (V) -> Json, target_schema: Json, collection: Bool = false): PublicPath[S, R, V] ->
+        single[S, R, V](path, name, root, root_schema, encode, target_schema, collection, "")
+}.
+
+/** Emit each property in selection order, for both schemas and values. */
+properties(entries: List[Entry], result: Json): Json ->
+    case entries {
+        [] -> result;
+        [entry | rest] -> properties(rest, result.put(entry.name, entry.value))
+    }.
+
+/** Describe one result. A conflicting selection has the false schema,
+ * which accepts no response. */
+pub (view: PublicPath[S, R, V]) schema(): Json ->
+    when { "" <- view.#conflict } else { _ -> Json.encode(false) };
+    let names = [entry.name | entry <- view.#fields];
+    let links = properties(view.#fields, Json.object());
+    Json.encode({"type": "object", required: ["data", "relations"], additionalProperties: false,
+        properties: {data: view.#root_schema, relations: {"type": "object", required: names,
+            properties: links, additionalProperties: false}}}).
+
+/** Project one slot, keeping null links distinct from empty groups. */
+entries[S, R, V](view: PublicPath[S, R, V], node: Node[R, V]): List[Entry] ->
+    let encode = view.#encode;
+    case node.related { None -> view.#empty; Some(row) -> encode(row) }.
+
+/** Project an already loaded node without reading storage. */
+render[S, R, V](view: PublicPath[S, R, V], node: Node[R, V]): Json ->
+    let project = view.#root;
+    let links = properties(entries[S, R, V](view, node), Json.object());
+    Json.encode({data: project(node.record), relations: links}).
+
+/** Check for duplicate response keys even when different inverse links
+ * select the same child table. */
+conflict(fields: List[Entry]): String ->
+    case fields {
+        [] -> "";
+        [field | rest] -> if {
+            [other | other <- rest, other.name == field.name].is_empty() -> conflict(rest);
+            _ -> field.name
+        }
+    }.
+
+/** Both paths ran against the same ordered batch. Pair by position so
+ * duplicate keys and filtered slots retain their original positions. */
+pair[S, R, A, B](left: PublicPath[S, R, A], right: PublicPath[S, R, B],
+    a: List[Node[R, A]], b: List[Node[R, B]]): Result[List[Option[Siblings]], Error] ->
+    case {a, b} {
+        {[], []} -> Ok([]);
+        {[x | xs], [y | ys]} ->
+            when { Ok(tail) <- pair[S, R, A, B](left, right, xs, ys) } else { Err(reason) -> Err(reason) };
+            let values = entries[S, R, A](left, x).concat(entries[S, R, B](right, y));
+            Ok([Some(Siblings { #entries: values }) | tail]);
+        _ -> Err(Error(InvalidPageResult, "Inconsistent public relationship batches"))
+    }.
+
+/** Resolve both branches with the same scope, connection and listeners. */
+siblings[S, R, A, B](left: PublicPath[S, R, A], right: PublicPath[S, R, B],
+    context: Context[S], rows: List[R]): Result[List[Option[Siblings]], Error] ->
+    when {
+        Ok(a) <- left.#path.load_nodes(context, rows);
+        Ok(b) <- right.#path.load_nodes(context, rows)
+    } else { Err(reason) -> Err(reason) };
+    pair[S, R, A, B](left, right, a, b).
+
+/** Include another public branch from the same parent. Compose siblings
+ * before through or each to share the parent batch. Duplicate response
+ * keys cause DuplicatePublicLink before any relationship query. */
+pub (left: PublicPath[S, R, A]) alongside[B](right: PublicPath[S, R, B]): PublicPath[S, R, Siblings] ->
+    let fields = left.#fields.concat(right.#fields);
+    let duplicate = if {
+        left.#conflict != "" -> left.#conflict;
+        right.#conflict != "" -> right.#conflict;
+        _ -> conflict(fields)
+    };
+    let path = RelationshipPath[S, R, Siblings]((context: Context[S], rows: List[R]) ->
+        siblings[S, R, A, B](left, right, context, rows));
+    PublicPath { #path: path, #name: "", #root: left.#root, #root_schema: left.#root_schema,
+        #encode: (group: Siblings) -> group.#entries, #empty: left.#empty.concat(right.#empty),
+        #fields: fields, #conflict: duplicate }.
+
+/** Nest the next public selection under this link. Compose from the inside
+ * out. A missing intermediate stays null and stops its branch. */
+pub (first: PublicPath[S, R, V]) through[T](next: PublicPath[S, V, T]): PublicPath[S, R, Node[V, T]] ->
+    single[S, R, Node[V, T]](first.#path.through(next.#path), first.#name, first.#root,
+        first.#root_schema, (node: Node[V, T]) -> render[S, V, T](next, node), next.schema(), false, next.#conflict).
+
+/** Project one ordered child group using the nested selection. */
+render_group[S, C, V](view: PublicPath[S, C, V], nodes: List[Node[C, V]]): Json ->
+    Json.encode([render[S, C, V](view, node) | node <- nodes]).
+
+/** Follow a public selection for every child. Batch each populated step
+ * across all parents and keep empty groups as arrays in the response. */
+pub (first: PublicPath[S, R, List[C]]) each[V](next: PublicPath[S, C, V]): PublicPath[S, R, List[Node[C, V]]] ->
+    single[S, R, List[Node[C, V]]](first.#path.each(next.#path), first.#name, first.#root,
+        first.#root_schema, (nodes: List[Node[C, V]]) -> render_group[S, C, V](next, nodes),
+        Json.encode({"type": "array", items: next.schema()}), true, next.#conflict).
+
+/** Resolve the selected path in batches and project the ordered results.
+ * Empty input issues no queries. Duplicates retain their positions. */
+pub (view: PublicPath[S, R, V]) load_public_nodes(context: Context[S], rows: List[R]): Result[List[Json], Error] ->
+    when { "" <- view.#conflict } else {
+        name -> Err(Error(DuplicatePublicLink, "Duplicate public relationship " + name))
+    };
+    when { Ok(nodes) <- view.#path.load_nodes(context, rows) } else { Err(reason) -> Err(reason) };
+    Ok([render[S, R, V](view, node) | node <- nodes]).

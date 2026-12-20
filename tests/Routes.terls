@@ -1,0 +1,33 @@
+#!/usr/bin/env -S terlc run
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.io.Console.{eprintln, println}.
+import std.system.Process.
+
+expected(): String -> String.join([
+    "POST /tasks/preview",
+    "POST /projects/:project/tasks/draft",
+    "POST /projects/:project/tasks",
+    "GET /projects/:project/tasks",
+    "POST /projects/:project/notes/preview",
+    "GET /projects/:project/tasks/:id",
+    "PATCH /projects/:project/tasks/:id",
+    "",
+], "\n").
+
+list_matches(): Bool ->
+    let command = Process.command("../../bin/turlo")
+        .with_arguments(["route", "list"])
+        .with_working_directory("examples/tasks")
+        .with_timeout_ms(180_000);
+    case command.run() {
+        Err(error) -> let _printed = eprintln(error.message); false;
+        Ok(output) ->
+            if {
+                output.status == 0 and output.stdout == expected() -> true;
+                _ -> let _printed = eprintln(output.stderr + output.stdout); false
+            }
+    }.
+
+assert(list_matches());
+println("Turlo CLI route list passed").

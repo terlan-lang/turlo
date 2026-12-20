@@ -1,0 +1,97 @@
+#!/usr/bin/env -S terlc run
+import std.collections.{List, Map}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response, Router}.
+import std.http.Router.RouteInfo.
+import std.io.Console.println.
+import turlo.http.OpenApi.
+import turlo.routing.Routes.{Route, RouteSet, Get, Post, Put, Patch, Delete, Head, Options,
+    UnknownRoute, AmbiguousRoute, MissingParameter, InvalidParameter, InvalidPattern}.
+
+handler(request: Request): Response -> Response().json({method: request.method()}).
+describe(): Json -> Json.encode({responses: {"200": {description: "OK"}}}).
+
+rejects_patterns(paths: List[String]): Bool ->
+    case paths {
+        [] -> true;
+        [path | rest] ->
+            RouteSet().add(Route(Get, path, handler, describe).named("invalid")).url("invalid", Map({"*", "a"}, {"file", "a"}))
+                == Err(InvalidPattern(path = path)) and rejects_patterns(rest)
+    }.
+
+let empty = RouteSet();
+let methods = RouteSet()
+    .add(Route(Get, "/", handler, describe).named("items.index"))
+    .add(Route(Post, "/", handler, describe))
+    .add(Route(Put, "/", handler, describe))
+    .add(Route(Patch, "/", handler, describe))
+    .add(Route(Delete, "/", handler, describe))
+    .add(Route(Head, "/", handler, describe))
+    .add(Route(Options, "/", handler, describe));
+let children = methods.add(Route(Get, "/:item", handler, describe).named("items.show"));
+let routes = empty.group("/api/", RouteSet().group("/projects/:project/", children));
+assert(empty.entries == []);
+assert(methods.entries.length() == 7);
+assert(children.url("items.index", Map[String, String]()) == Ok("/"));
+assert(routes.url("items.index", Map({"project", "alpha"})) == Ok("/api/projects/alpha"));
+assert(routes.url("items.show", Map({"project", "a b"}, {"item", "café/+?#%"})) == Ok("/api/projects/a%20b/caf%C3%A9%2F%2B%3F%23%25"));
+assert(routes.url("missing", Map[String, String]()) == Err(UnknownRoute(name = "missing")));
+assert(routes.url("items.show", Map({"project", "alpha"})) == Err(MissingParameter(name = "item")));
+assert(routes.url("items.show", Map({"project", "alpha"}, {"item", ".."})) == Err(InvalidParameter(name = "item", value = "..")));
+assert(routes.url("items.show", Map({"project", "alpha"}, {"item", ""})) == Err(InvalidParameter(name = "item", value = "")));
+let duplicate = routes.add(Route(Get, "/other", handler, describe).named("items.index"));
+assert(duplicate.url("items.index", Map[String, String]()) == Err(AmbiguousRoute(name = "items.index")));
+let typed = RouteSet().add(Route(Get, "/items/{id:Int}/{active:Bool}", handler, describe).named("typed"));
+assert(typed.url("typed", Map({"id", "-42"}, {"active", "false"})) == Ok("/items/-42/false"));
+assert(typed.url("typed", Map({"id", "wrong"}, {"active", "true"})) == Err(InvalidParameter(name = "id", value = "wrong")));
+assert(typed.url("typed", Map({"id", "42"}, {"active", "yes"})) == Err(InvalidParameter(name = "active", value = "yes")));
+let wildcard = RouteSet().add(Route(Get, "/files/*", handler, describe).named("files"));
+assert(wildcard.url("files", Map[String, String]()) == Err(MissingParameter(name = "*")));
+assert(wildcard.url("files", Map({"*", ""})) == Ok("/files/"));
+assert(wildcard.url("files", Map({"*", "docs/café +?#%.txt"})) == Ok("/files/docs/caf%C3%A9%20%2B%3F%23%25.txt"));
+assert(wildcard.url("files", Map({"*", "a/%2F/b"})) == Ok("/files/a/%252F/b"));
+assert(wildcard.url("files", Map({"*", "a//b"})) == Err(InvalidParameter(name = "*", value = "a//b")));
+assert(wildcard.url("files", Map({"*", "/a"})) == Err(InvalidParameter(name = "*", value = "/a")));
+assert(wildcard.url("files", Map({"*", "a/"})) == Err(InvalidParameter(name = "*", value = "a/")));
+assert(wildcard.url("files", Map({"*", "a/../b"})) == Err(InvalidParameter(name = "*", value = "a/../b")));
+assert(wildcard.url("files", Map({"*", "./a"})) == Err(InvalidParameter(name = "*", value = "./a")));
+let suffix = RouteSet().add(Route(Get, "/:file.json", handler, describe).named("suffix"));
+assert(suffix.url("suffix", Map({"file.json", "wrong"})) == Err(MissingParameter(name = "file")));
+assert(suffix.url("suffix", Map({"file", "café/+?#%"})) == Ok("/caf%C3%A9%2F%2B%3F%23%25.json"));
+assert(suffix.url("suffix", Map({"file", "report.json"})) == Ok("/report.json.json"));
+assert(suffix.url("suffix", Map({"file", ""})) == Err(InvalidParameter(name = "file", value = "")));
+let grouped = RouteSet().group("/projects/:project", wildcard);
+assert(grouped.url("files", Map({"project", "alpha"}, {"*", "one/two"})) == Ok("/projects/alpha/files/one/two"));
+let archive = RouteSet().add(Route(Get, "/:file.tar.gz", handler, describe).named("archive"));
+assert(archive.url("archive", Map({"file", "report"})) == Ok("/report.tar.gz"));
+let root_wildcard = RouteSet().add(Route(Get, "/*", handler, describe).named("root"));
+assert(root_wildcard.url("root", Map({"*", ""})) == Ok("/"));
+assert(root_wildcard.url("root", Map({"*", "a/b"})) == Ok("/a/b"));
+assert(case OpenApi.paths(Json.object(), suffix).get("/{file}.json") { Ok(_) -> true; _ -> false });
+assert(case OpenApi.paths(Json.object(), archive).get("/{file}.tar.gz") { Ok(_) -> true; _ -> false });
+let invalid_patterns = ["/files/*/tail", "/files/name*", "/:File.json", "/:_file.json", "/:file.bad suffix", "/:file.x:y", "/{file:String}.json", "/files//tail", "//host/path", "*"];
+assert(rejects_patterns(invalid_patterns));
+let trailing = RouteSet().add(Route(Get, "/:file.json/", handler, describe).named("trailing"));
+assert(trailing.url("trailing", Map({"file", "report"})) == Ok("/report.json/"));
+let trailing_wildcard = RouteSet().add(Route(Get, "/files/*/", handler, describe).named("trailing"));
+assert(trailing_wildcard.url("trailing", Map({"*", "a/b"})) == Ok("/files/a/b"));
+let mounted = routes.mount(Router()).routes();
+assert(mounted == [
+    RouteInfo(method = "GET", path = "/api/projects/:project"),
+    RouteInfo(method = "POST", path = "/api/projects/:project"),
+    RouteInfo(method = "PUT", path = "/api/projects/:project"),
+    RouteInfo(method = "PATCH", path = "/api/projects/:project"),
+    RouteInfo(method = "DELETE", path = "/api/projects/:project"),
+    RouteInfo(method = "HEAD", path = "/api/projects/:project"),
+    RouteInfo(method = "OPTIONS", path = "/api/projects/:project"),
+    RouteInfo(method = "GET", path = "/api/projects/:project/:item")
+]);
+let paths = OpenApi.paths(Json.object(), routes);
+assert(case paths.get("/api/projects/{project}") {
+    Ok(item) -> item.object_length() == Ok(7);
+    _ -> false
+});
+assert(case paths.get("/api/projects/{project}/{item}") { Ok(_) -> true; _ -> false });
+assert(case OpenApi.paths(Json.object(), typed).get("/items/{id}/{active}") { Ok(_) -> true; _ -> false });
+println("Route composition, all methods, named URLs, encoding, errors, and OpenAPI passed").

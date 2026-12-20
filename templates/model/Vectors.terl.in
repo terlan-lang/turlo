@@ -1,0 +1,18 @@
+
+/** A pgvector column from this model's schema. */
+pub struct __MODEL__VectorColumn { #column: String }.
+
+/** Filter by inclusive cosine similarity. SQL NULL and zero-norm vectors
+ * have no qualifying similarity. This predicate leaves the order unchanged. */
+pub (field: __MODEL__VectorColumn) similar_to(vector: Vector, minimum: Float): __MODEL__Filter ->
+    operand((plan: Conditions) -> vector.compare(field.#column, minimum, plan)).
+
+/** Rank all matching records by increasing cosine distance. Existing sort
+ * fields and the authorized local key break ties. NULL distances sort last. */
+pub (builder: __MODEL__Query) order_by_distance(field: __MODEL__VectorColumn, vector: Vector): __MODEL__Ranked ->
+    let rank = vector.distance(field.#column, Json.encode(builder.#selection.scope.#scope));
+    __MODEL__Ranked { #query: builder, #priority: rank }.
+
+/** Filter by minimum cosine similarity and return nearest matches first. */
+pub (builder: __MODEL__Query) similar_to(field: __MODEL__VectorColumn, vector: Vector, minimum: Float): __MODEL__Ranked ->
+    builder.filter(field.similar_to(vector, minimum)).order_by_distance(field, vector).

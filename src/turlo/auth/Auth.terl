@@ -1,0 +1,96 @@
+/** Authenticate bearer credentials and evaluate resource policies for a typed actor. */
+module turlo.auth.Auth.
+
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.core.{Error, Option, Result, String}.
+import std.crypto.Hash.
+import std.collections.List.
+import std.http.Response.
+import turlo.http.Problems.{FixedHeader, JsonProblem}.
+
+/** A policy carries the resource or dependencies for one authorization decision. */
+pub trait Policy[Rule, Actor] {
+    /** Return Ok(true) to grant access, Ok(false) to deny it, or Err when the decision cannot be
+     * made. Keep lookup failures distinct from denials.
+     */
+    (rule: Rule) allows(actor: Actor): Result[Bool, Error].
+}.
+
+/** The actor supplied to policy checks. Construct this wrapper only after establishing
+ * identity.
+ */
+pub struct Principal[Actor] { actor: Actor }.
+
+/** Evaluate the supplied policy for this actor and preserve both its decision and any
+ * provider error.
+ */
+pub (principal: Principal[Actor]) check[Rule](policy: Policy[Rule, Actor]): Result[Bool, Error] ->
+    policy.allows(principal.actor).
+
+/** A validated lowercase SHA-256 digest of a high-entropy bearer token. Keep the original
+ * token outside the application configuration.
+ */
+pub struct BearerCredential {
+    #digest: String,
+}.
+
+/** The configured digest is not exactly 64 lowercase hexadecimal characters. */
+pub type InvalidCredential.
+
+/** Validate a configured SHA-256 digest once at startup. Return InvalidCredential for an
+ * invalid representation.
+ */
+pub credential(digest: String): Result[BearerCredential, InvalidCredential] ->
+    if {
+        digest.length() == 64 and hexadecimal(digest.codepoints()) -> Ok(BearerCredential {#digest: digest});
+        _ -> Err(InvalidCredential)
+    }.
+
+/** Accept only ASCII decimal digits and lowercase a through f in the digest. */
+hexadecimal(points: List[Int]): Bool ->
+    case points {
+        [] -> true;
+        [point | rest] -> ((point >= 48 and point <= 57) or (point >= 97 and point <= 102)) and hexadecimal(rest)
+    }.
+
+/** Verify an optional Authorization header against the stored digest. Missing or malformed
+ * credentials fail the check.
+ */
+pub (credential: BearerCredential) verifies(header: Option[String]): Bool ->
+    verified_bearer(header, credential.#digest).
+
+/** Match a case-insensitive Bearer scheme and hash the nonempty token after leading
+ * whitespace. Use credential at startup to validate the expected digest.
+ */
+pub verified_bearer(header: Option[String], token_digest: String): Bool ->
+    when {
+        Some(value) <- header;
+        Some({scheme, credentials}) <- value.split_once(" ")
+    } else {
+        _ -> false
+    };
+    scheme.lowercase() == "bearer" and matches_token(credentials.trim_start(), token_digest).
+
+/** Reject the empty token and compare its SHA-256 representation with the configured digest. */
+matches_token(token: String, digest: String): Bool ->
+    not token.is_empty() and Hash.sha256(token) == digest.
+
+/** Describe a 401 JSON problem with a WWW-Authenticate bearer challenge for responses and
+ * OpenAPI.
+ */
+pub bearer_required(): JsonProblem ->
+    JsonProblem(
+        status = 401, description = "Bearer credential required", code = "unauthenticated",
+        headers = [FixedHeader(name = "WWW-Authenticate", value = "Bearer")],
+    ).
+
+/** Describe a 403 JSON problem for an identified caller who lacks access to the project. */
+pub access_denied(): JsonProblem ->
+    JsonProblem(status = 403, description = "Project access denied", code = "forbidden", headers = []).
+
+/** Return the 401 bearer challenge without revealing which credential check failed. */
+pub unauthenticated(): Response -> bearer_required().respond().
+
+/** Return a 403 forbidden response without issuing a new authentication challenge. */
+pub forbidden(): Response -> access_denied().respond().

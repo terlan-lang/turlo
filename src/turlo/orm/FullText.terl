@@ -1,0 +1,68 @@
+/** PostgreSQL full-text predicates and relevance ranks for generated mappers. */
+module turlo.orm.FullText.
+
+import std.collections.List.
+import std.core.String.
+import std.data.Json.
+import turlo.orm.Rankings.{Ranking, RankReal}.
+import turlo.orm.Subqueries.Statement.
+
+/** Require all searchable words, disregarding their order. */
+pub type Plain.
+/** Require the supplied sequence of words, accounting for stop words. */
+pub type Phrase.
+/** Accept quoted phrases, OR alternatives and minus-prefixed exclusions. */
+pub type WebSearch.
+/** PostgreSQL parser for the supplied search terms. */
+pub type SearchMode = Plain | Phrase | WebSearch.
+
+/** Use PostgreSQL's English stemmer and stop words. */
+pub type English.
+/** Lowercase tokens without applying language-specific stemming. */
+pub type Simple.
+/** Select another installed PostgreSQL text search configuration by name.
+ * The driver binds this name as data. An unknown configuration fails at execution. */
+pub struct Configuration { name: String }.
+/** A built-in choice or a database-defined text search configuration. */
+pub type Language = English | Simple | Configuration.
+
+/** The typed query settings shared by a predicate and its rank. */
+pub struct Terms { text: String, mode: SearchMode, language: Language }.
+
+/** Choose a fixed configuration expression or allocate a bound regconfig parameter. */
+configuration(language: Language, params: List[Json]): Statement ->
+    case language {
+        English -> {sql: "'english'::regconfig", params: params};
+        Simple -> {sql: "'simple'::regconfig", params: params};
+        Configuration {name: name} -> {sql: "$" + (params.length() + 1).to_string() + "::text::regconfig",
+            params: params.concat([Json.string(name)])}
+    }.
+
+/** Build the same ordered document for filtering and ranking. Only generated
+ * field expressions belong in columns. Each NULL contributes an empty vector. */
+expression(terms: Terms, columns: List[String], params: List[Json], relevance: Bool): Statement ->
+    let config = configuration(terms.language, params);
+    let parser = case terms.mode {
+        Plain -> "plainto_tsquery";
+        Phrase -> "phraseto_tsquery";
+        WebSearch -> "websearch_to_tsquery"
+    };
+    let vectors = ["to_tsvector(" + config.sql + ", coalesce(" + column + ", ''))" | column <- columns];
+    let document = "(" + String.join(vectors, " || ") + ")";
+    let slot = "$" + (config.params.length() + 1).to_string();
+    let query = parser + "(" + config.sql + ", " + slot + "::text)";
+    let sql = if {
+        relevance -> "ts_rank(" + document + ", " + query + ")";
+        _ -> document + " @@ " + query
+    };
+    {sql: sql, params: config.params.concat([Json.string(terms.text)])}.
+
+/** Append a match on trusted mapped columns, after all earlier bound operands. */
+pub (terms: Terms) append(columns: List[String], plan: Statement): Statement ->
+    let clause = expression(terms, columns, plan.params, false);
+    {sql: plan.sql + clause.sql, params: clause.params}.
+
+/** Rank the trusted mapped columns from highest to lowest relevance.
+ * Preserve PostgreSQL real precision when binding a keyset boundary. */
+pub (terms: Terms) rank(columns: List[String], scope: Json): Ranking ->
+    Ranking(plan = expression(terms, columns, [scope], true), descending = true, kind = RankReal).

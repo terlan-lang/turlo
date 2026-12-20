@@ -1,0 +1,9 @@
+/** Managed by turlo make resource. Customize policy in each resource module. */
+module __APP__.Mounted.
+
+import std.collections.Map.
+import turlo.routing.Routes.RouteSet.
+
+/** Mount the declared resources without opening database connections. */
+pub routes(base: RouteSet, environment: Map[String, String]): RouteSet ->
+    base.

@@ -1,0 +1,116 @@
+/** Checked timestamp inputs for PostgreSQL models and JSON writes. */
+module turlo.orm.Timestamps.
+
+import std.core.Option.
+import std.core.Option.{Some, None}.
+import std.core.Result.Ok.
+import std.regex.Regex.
+import std.time.Date.{Date, new, parse_iso}.
+import turlo.orm.Factories.{Factory, Fake, Numbers}.
+
+/** An explicit instant with a validated calendar date and a UTC designator or numeric offset. */
+pub struct Timestamp { #source: String }.
+
+/** Return the accepted spelling to bind as data. PostgreSQL normalizes it on storage. */
+pub (stamp: Timestamp) text(): String -> stamp.#source.
+
+/** OpenAPI pattern for the supported date-time syntax. Calendar validity is checked separately. */
+pub pattern(): String ->
+    "^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+        + "([.][0-9]{1,6})?(Z|[+-](0[0-9]|1[0-5]):[0-5][0-9])$".
+
+/** Parse an ISO date and time with seconds, optional microseconds and an explicit zone.
+ * Return None for invalid dates, local times, leap seconds or excess fractional precision.
+ */
+pub parse(source: String): Option[Timestamp] ->
+    when {
+        true <- source.byte_size() >= 20 and source.byte_size() <= 32;
+        Ok(syntax) <- Regex.compile(pattern());
+        true <- syntax.is_match(source);
+        Some(_) <- parse_iso(source.utf8_slice(0, 10))
+    } else { _ -> None };
+    Some(Timestamp { #source: source }).
+
+/** Inclusive UTC calendar days stored as distances from 1970-01-01. */
+pub struct Dates { #days: Numbers }.
+
+/** Use checked calendar endpoints. Reversed or invalid dates fail on sampling. */
+pub constructor Dates {
+    /** Include both dates even when a range crosses a leap day. */
+    (first: Date, last: Date): Dates -> calendar_range(first, last)
+}.
+
+/** Validate both public Date values before computing their ordinals. */
+calendar_range(first: Date, last: Date): Dates ->
+    when {
+        Some(_) <- new(first.year, first.month, first.day);
+        Some(_) <- new(last.year, last.month, last.day)
+    } else { _ -> day_range(1, 0) };
+    let epoch = Date(year = 1970, month = 1, day = 1);
+    day_range(epoch.days_between(first), epoch.days_between(last)).
+
+/** Bind a checked pair of inclusive day offsets to a numeric source. */
+day_range(first: Int, last: Int): Dates ->
+    let bounds = Numbers(first, last);
+    Dates { #days: bounds }.
+
+/** Invert std.time.Date.days_between for the supported years 1 through 9999.
+ * Use the same March-based Gregorian cycles as std.time.Date.from_epoch_days,
+ * which is private to the standard library. The shifted day is nonnegative. */
+calendar(days: Int): Date ->
+    let shifted = days + 719468;
+    let era = shifted div 146097;
+    let day = shifted rem 146097;
+    let year = (day - day div 1460 + day div 36524 - day div 146096) div 365;
+    let ordinal = day - (year * 365 + year div 4 - year div 100);
+    let part = (5 * ordinal + 2) div 153;
+    let month = if { part < 10 -> part + 3; _ -> part - 9 };
+    let base = year + era * 400;
+    Date(year = if { month <= 2 -> base + 1; _ -> base }, month = month,
+        day = ordinal - (153 * part + 2) div 5 + 1).
+
+/** Draw calendar days with equal weight and stable absolute sequence positions. */
+pub (dates: Dates) sample(seed: Int): Factory[Date] ->
+    dates.#days.sample(seed).map((fake: Fake, days: Int) -> calendar(days)).
+
+/** Inclusive UTC instants at whole-second precision. */
+pub struct Times { #seconds: Numbers }.
+
+/** Build a timestamp range from signed Unix seconds. */
+pub constructor Times {
+    /** Dates outside years 1–9999 and reversed ranges return InvalidRange on a nonempty draw. */
+    (first: Int, last: Int): Times -> seconds_range(first, last)
+}.
+
+/** Restrict times to the four-digit years supported by Timestamp. */
+seconds_range(first: Int, last: Int): Times ->
+    let bounds = if {
+        first < -62135596800 or last > 253402300799 -> Numbers(1, 0);
+        _ -> Numbers(first, last)
+    };
+    Times { #seconds: bounds }.
+
+/** Find the containing UTC day, including the second before the epoch. */
+utc_day(seconds: Int): Int ->
+    let day = seconds div 86400;
+    if { seconds rem 86400 < 0 -> day - 1; _ -> day }.
+
+/** Sample whole calendar days touched by the interval with equal weight. */
+pub (times: Times) dates(): Dates ->
+    let bounds = times.#seconds;
+    when { true <- bounds.low <= bounds.high } else { _ -> day_range(1, 0) };
+    day_range(utc_day(bounds.low), utc_day(bounds.high)).
+
+/** Pad a nonnegative clock component to two digits. */
+pair(value: Int): String -> if { value < 10 -> "0" + value.to_string(); _ -> value.to_string() }.
+
+/** Convert a checked second into an ISO timestamp accepted by generated writers. */
+stamp(seconds: Int): Timestamp ->
+    let day = utc_day(seconds);
+    let clock = seconds - day * 86400;
+    Timestamp { #source: calendar(day).to_iso() + "T" + pair(clock div 3600) + ":"
+        + pair((clock div 60) rem 60) + ":" + pair(clock rem 60) + "Z" }.
+
+/** Draw timestamps with replacement. The same seed and position replay the same second. */
+pub (times: Times) sample(seed: Int): Factory[Timestamp] ->
+    times.#seconds.sample(seed).map((fake: Fake, seconds: Int) -> stamp(seconds)).

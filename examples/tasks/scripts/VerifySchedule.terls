@@ -1,0 +1,98 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Pool.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Environment, Process}.
+import postgres.Driver.connect.
+import tasks.Recurring.
+import tasks.Recurring.TaskDispatch.
+import turlo.scheduling.Scheduling.{AlreadyDispatched, Dispatched}.
+
+race(pool: Pool): Bool ->
+    when {
+        Ok(schedule) <- Recurring.schedule();
+        [item] <- schedule.run_at(60, TaskDispatch(pool = pool))
+    } else { _ -> false };
+    case item.result {
+        Ok(Dispatched) -> let _printed = println("won"); true;
+        Ok(AlreadyDispatched) -> let _printed = println("duplicate"); true;
+        Err(reason) -> let _printed = eprintln(reason.message); false
+    }.
+
+/** Hold both inserts before unique-key arbitration, even with uneven startup. */
+overlap(pool: Pool, compiler: String): Bool ->
+    let barrier = "CREATE SEQUENCE entrants; "
+        + "CREATE FUNCTION meet() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        + "PERFORM nextval('entrants'); FOR i IN 1..6000 LOOP "
+        + "IF (SELECT last_value FROM entrants) >= 2 THEN RETURN NEW; END IF; "
+        + "PERFORM pg_sleep(0.01); END LOOP; RAISE EXCEPTION 'missing competitor'; END $$; "
+        + "CREATE TRIGGER meet BEFORE INSERT ON task_schedule_runs FOR EACH ROW EXECUTE FUNCTION meet()";
+    let command = Process.command(compiler).with_arguments(["run", "scripts/VerifySchedule.terls", "--", "race"])
+        .with_timeout_ms(240_000);
+    when {
+        Ok(_) <- pool.batch_execute(barrier);
+        Ok(batch) <- Process.run_many(Process.batch([command, command], 2));
+        [first, second] <- batch.completions;
+        Some(a) <- first.output;
+        Some(b) <- second.output;
+        Ok(_) <- pool.execute("DROP TRIGGER meet ON task_schedule_runs", [])
+    } else { _ -> false };
+    if {
+        a.status != 0 or b.status != 0 -> let _printed = eprintln(a.stderr + b.stderr); false;
+        _ -> (a.stdout.trim() == "won" and b.stdout.trim() == "duplicate")
+            or (a.stdout.trim() == "duplicate" and b.stdout.trim() == "won")
+    }.
+
+counts(pool: Pool, expected: Int): Bool ->
+    let sql = "SELECT (SELECT count(*) FROM task_schedule_runs) AS runs, "
+        + "(SELECT count(*) FROM tasks WHERE project='operations') AS created, "
+        + "(SELECT count(*) FROM task_outbox o JOIN tasks t ON t.id=o.task_id "
+        + "WHERE t.project='operations' AND o.kind='task.created') AS events";
+    when {
+        Ok(Some(row)) <- pool.query_one(sql, []);
+        Ok(runs) <- row.int("runs");
+        Ok(created) <- row.int("created");
+        Ok(events) <- row.int("events")
+    } else { _ -> false };
+    runs == expected and created == expected and events == expected.
+
+verify(pool: Pool): Bool ->
+    let provider = TaskDispatch(pool = pool);
+    when {
+        Some(compiler) <- Environment.get("TERLC");
+        Ok(schedule) <- Recurring.schedule();
+        true <- overlap(pool, compiler);
+        true <- counts(pool, 1);
+        Ok(_) <- pool.execute("ALTER TABLE task_outbox ADD CONSTRAINT reject_schedule CHECK (false) NOT VALID", []);
+        [failed] <- schedule.run_at(120, provider);
+        Err(_) <- failed.result;
+        Ok(_) <- pool.execute("ALTER TABLE task_outbox DROP CONSTRAINT reject_schedule", []);
+        true <- counts(pool, 1);
+        [recovered] <- schedule.run_at(120, provider);
+        Ok(Dispatched) <- recovered.result;
+        [hour, day] <- schedule.run_at(1440, provider);
+        Ok(Dispatched) <- hour.result;
+        Ok(Dispatched) <- day.result;
+        [again, duplicate] <- schedule.run_at(1440, provider);
+        Ok(AlreadyDispatched) <- again.result;
+        Ok(AlreadyDispatched) <- duplicate.result;
+        true <- counts(pool, 4);
+        Ok(output) <- Process.command("../../bin/turlo").with_arguments(["schedule", "run"]).with_timeout_ms(180_000).run()
+    } else { _ -> false };
+    output.status == 0.
+
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url)
+    } else { _ -> false };
+    case Arguments.get(0) {
+        Some("race") -> race(pool);
+        None -> verify(pool);
+        _ -> false
+    }.
+
+assert(run());
+Unit.

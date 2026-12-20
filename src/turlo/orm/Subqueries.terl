@@ -1,0 +1,935 @@
+/** Typed, deferred PostgreSQL subqueries for generated scoped model filters. */
+module turlo.orm.Subqueries.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.Row.
+import turlo.database.Schema.
+import turlo.orm.Projections.Projection.
+
+/** A parameterized statement. Slot one is the outer scope. Remaining bindings
+ * include all preceding predicates followed by the inner selection's values.
+ */
+pub type Statement = {sql: String, params: List[Json]}.
+
+/** A single mapped column selected from zero or more rows. ScopeKey and Value
+ * describe the required project key and the underlying non-null SQL value.
+ */
+pub struct ValueSet[ScopeKey, Value] {
+    #plan: Deferred,
+    #read: (Row, String) -> Result[Value, Error],
+    #types: List[ScopeKey],
+}.
+
+/** A selection returning at most one value, with SQL NULL for absence. */
+pub struct ScalarQuery[ScopeKey, Value] { #source: ValueSet[ScopeKey, Value], #selection: Deferred }.
+
+/** A generated scalar plan and its position-aware column reader. */
+pub type ScalarInput[V] = {plan: Deferred, read: (Row, String) -> Result[V, Error]}.
+
+/** A fixed-column decoder cannot read a second value from the same row. */
+pub type FixedScalarColumn.
+
+/** Adapt a mapper generated for the original single-column projection. */
+pub fixed_reader[V](read: (Row) -> Result[V, Error]): (Row, String) -> Result[V, Error] ->
+    (row: Row, name: String) -> if {
+        name == "__scalar" -> read(row);
+        _ -> Err(Error(FixedScalarColumn, "Regenerate this mapper to select multiple scalar columns"))
+    }.
+
+/** Adapter entry point for trusted generated code. The builder must select a
+ * single column named __value, constrain scope with $1 and bind all user values.
+ * Applications normally call a generated field's values method.
+ */
+pub constructor ValueSet[ScopeKey, Value] {
+    /** Retain the deferred plan and position-aware scalar decoder. */
+    (input: ScalarInput[Value]): ValueSet[ScopeKey, Value] ->
+        ValueSet { #plan: input.plan, #read: input.read, #types: List[ScopeKey]() };
+    /** Accept older generated adapters that decode only the first scalar. */
+    (plan: Deferred, read: (Row) -> Result[Value, Error]): ValueSet[ScopeKey, Value] ->
+        ValueSet { #plan: plan, #read: fixed_reader[Value](read), #types: List[ScopeKey]() }
+}.
+
+/** A text selection for case-insensitive membership checks.
+ * Keep the underlying scope and its filters until the validation query runs. */
+pub struct FoldedValues[ScopeKey] { source: ValueSet[ScopeKey, String] }.
+
+/** Match exact text after PostgreSQL lower on both sides. Only validation
+ * rules accepting folded values can consume this selection. */
+pub (source: ValueSet[ScopeKey, String]) ignore_case(): FoldedValues[ScopeKey] ->
+    FoldedValues(source = source).
+
+/** Choose the smallest non-null member when the outer query executes. */
+pub (source: ValueSet[ScopeKey, Value]) minimum(): ScalarQuery[ScopeKey, Value] ->
+    ScalarQuery { #source: source, #selection: extreme(source.#plan, " ASC") }.
+
+/** Choose the largest non-null member when the outer query executes. */
+pub (source: ValueSet[ScopeKey, Value]) maximum(): ScalarQuery[ScopeKey, Value] ->
+    ScalarQuery { #source: source, #selection: extreme(source.#plan, " DESC") }.
+
+/** A generated renderer with an optional scalar ordering clause. */
+pub struct Deferred { #build: (List[Json]) -> Statement, #suffix: String }.
+
+/** Wrap a trusted model renderer without executing the selection. */
+pub constructor Deferred {
+    /** Defer SQL construction until parameters are available. */
+    (build: (List[Json]) -> Statement): Deferred ->
+        Deferred { #build: build, #suffix: "" }
+}.
+
+/** Render the mapped selection after any outer bindings. */
+pub (source: Deferred) statement(params: List[Json]): Statement ->
+    let build = source.#build;
+    let plan = build(params);
+    {sql: plan.sql + source.#suffix, params: plan.params}.
+
+/** Access the renderer after the generated predicate checks both types. */
+pub (source: ValueSet[ScopeKey, Value]) deferred_plan(): Deferred -> source.#plan.
+
+/** Prefer present values for minimum and maximum. */
+extreme(plan: Deferred, direction: String): Deferred ->
+    Deferred { #build: plan.#build, #suffix: " ORDER BY __value" + direction + " NULLS LAST LIMIT 1" }.
+
+/** A scalar expression enforces cardinality even inside a projection join. */
+single(plan: Deferred, params: List[Json]): Statement ->
+    let inner = plan.statement(params);
+    {sql: "SELECT (" + inner.sql + ") AS __value", params: inner.params}.
+
+/** Expect zero or one row. PostgreSQL raises a cardinality error for multiple
+ * rows, including equal values. No row and a selected SQL NULL both yield NULL. */
+pub (source: ValueSet[ScopeKey, Value]) scalar(): ScalarQuery[ScopeKey, Value] ->
+    let plan = source.#plan;
+    ScalarQuery { #source: source, #selection: Deferred((params: List[Json]) -> single(plan, params)) }.
+
+/** Render the selected scalar after the enclosing query's bindings. */
+pub (source: ScalarQuery[ScopeKey, Value]) deferred_plan(): Deferred -> source.#selection.
+
+/** A scoped selection or typed collection of candidate values for a column. */
+pub trait SetOperand[Source, ScopeKey, Value] {
+    /** Build the membership selection without executing the enclosing query. */
+    (source: Source) set_operand(): Deferred.
+}.
+
+/** Use a mapped column selection on the enclosing connection and scope. */
+pub impl SetOperand[ScopeKey, Value] for ValueSet[ScopeKey, Value] {
+    /** Preserve selected SQL NULL values and nested predicate bindings. */
+    (source: ValueSet[ScopeKey, Value]) set_operand(): Deferred -> source.deferred_plan().
+}.
+
+/** Bind the whole list in one slot. An empty array yields zero rows. Only
+ * the typed adapters below choose the SQL conversion and expansion function. */
+bound_set(values: Json, expression: String, expand: String): Deferred ->
+    let payload = Json.string(values.to_string());
+    let prefix = "SELECT " + expression + " FROM " + expand;
+    Deferred((params: List[Json]) -> set_statement(params, prefix, payload)).
+
+/** Allocate the array parameter after earlier filters in the enclosing selection. */
+set_statement(params: List[Json], prefix: String, payload: Json): Statement ->
+    let slot = "$" + (params.length() + 1).to_string();
+    {sql: prefix + "(" + slot + "::jsonb) AS candidates(item)", params: params.concat([payload])}.
+
+/** Match a Int column against values supplied by the caller. */
+pub impl SetOperand[ScopeKey, Int] for List[Int] {
+    /** Use the same SQL shape for empty, single and multiple values. */
+    (values: List[Int]) set_operand(): Deferred ->
+        bound_set(Json.encode(values), "item::bigint", "jsonb_array_elements_text").
+}.
+
+/** Match a Bool column against values supplied by the caller. */
+pub impl SetOperand[ScopeKey, Bool] for List[Bool] {
+    /** Use the same SQL shape for empty, single and multiple values. */
+    (values: List[Bool]) set_operand(): Deferred ->
+        bound_set(Json.encode(values), "item::boolean", "jsonb_array_elements_text").
+}.
+
+/** Match floating measurements using a single JSON array parameter. */
+pub impl SetOperand[ScopeKey, Float] for List[Float] {
+    /** Keep floating values in the double precision domain until the field chooses its storage width. */
+    (values: List[Float]) set_operand(): Deferred ->
+        bound_set(Json.encode(values), "item::double precision", "jsonb_array_elements_text").
+}.
+
+/** Bind validated decimal spellings without converting them to floating point. */
+pub decimal_set(values: List[String]): Deferred ->
+    bound_set(Json.encode(values), "item::numeric", "jsonb_array_elements_text").
+
+/** Match a String column against values supplied by the caller. */
+pub impl SetOperand[ScopeKey, String] for List[String] {
+    /** Use the same SQL shape for empty, single and multiple values. */
+    (values: List[String]) set_operand(): Deferred ->
+        bound_set(Json.encode(values), "item", "jsonb_array_elements_text").
+}.
+
+/** Match a Json column against values supplied by the caller. */
+pub impl SetOperand[ScopeKey, Json] for List[Json] {
+    /** Preserve JSON null as a document value during expansion. */
+    (values: List[Json]) set_operand(): Deferred ->
+        bound_set(Json.encode(values), "item", "jsonb_array_elements").
+}.
+
+/** A comparison operand has the column's non-null value type. A scalar query
+ * also carries the enclosing scope type. Direct column references are restricted to the same model.
+ * Bound values work in any scope. */
+pub trait ScalarOperand[Source, ScopeKey, Value, Model] {
+    /** Defer parameter numbering until the enclosing predicate is rendered. */
+    (source: Source) scalar_operand(): Deferred.
+}.
+
+/** Reserve one parameter after all preceding predicates, including the scope. */
+bound_scalar(value: Json): Deferred ->
+    Deferred((params: List[Json]) ->
+        {sql: "$" + (params.length() + 1).to_string(), params: params.concat([value])}).
+
+/** Preserve the scoped selection and its ordering until query execution. */
+pub impl ScalarOperand[ScopeKey, Value, Model] for ScalarQuery[ScopeKey, Value] {
+    /** An empty or all-null selection yields SQL NULL. */
+    (source: ScalarQuery[ScopeKey, Value]) scalar_operand(): Deferred ->
+        source.deferred_plan().
+}.
+
+/** Accept Int values on columns of the same type. */
+pub impl ScalarOperand[ScopeKey, Int, Model] for Int {
+    /** Keep the value separate from the SQL text. */
+    (value: Int) scalar_operand(): Deferred ->
+        bound_scalar(Json.encode(value)).
+}.
+
+/** Accept String values on columns of the same type. */
+pub impl ScalarOperand[ScopeKey, String, Model] for String {
+    /** Keep the value separate from the SQL text. */
+    (value: String) scalar_operand(): Deferred ->
+        bound_scalar(Json.encode(value)).
+}.
+
+/** Accept Bool values on columns of the same type. */
+pub impl ScalarOperand[ScopeKey, Bool, Model] for Bool {
+    /** Keep the value separate from the SQL text. */
+    (value: Bool) scalar_operand(): Deferred ->
+        bound_scalar(Json.encode(value)).
+}.
+
+/** Bind a floating operand using the comparison column's PostgreSQL type. */
+pub impl ScalarOperand[ScopeKey, Float, Model] for Float {
+    /** Defer parameter allocation until preceding filters have rendered. */
+    (value: Float) scalar_operand(): Deferred ->
+        bound_scalar(Json.encode(value)).
+}.
+
+/** Accept Json values on columns of the same type. */
+pub impl ScalarOperand[ScopeKey, Json, Model] for Json {
+    /** Bind serialized JSON so JSON null remains distinct from SQL NULL. */
+    (value: Json) scalar_operand(): Deferred ->
+        bound_scalar(Json.string(value.to_string())).
+}.
+
+/** Include the scalar once for each outer row. The null indicator distinguishes
+ * SQL NULL from a stored JSON null. Only generated mappers supply fields.
+ */
+pub projected(fields: String): String ->
+    fields + ", __single.__value AS __scalar, __single.__value IS NULL AS __absent".
+
+/** Preserve outer rows even if the scalar selection returns no rows. */
+pub scalar_join(source: Deferred, params: List[Json]): Statement ->
+    let inner = source.statement(params);
+    {sql: " LEFT JOIN LATERAL (" + inner.sql + ") AS __single ON true", params: inner.params}.
+
+/** Decode a scalar with its mapped accessor. Empty and all-null sets yield None. */
+scalar_value[ScopeKey, Value](source: ScalarQuery[ScopeKey, Value], row: Row): Result[Option[Value], Error] ->
+    when { Ok(absent) <- row.bool("__absent") } else { Err(reason) -> Err(reason) };
+    when { false <- absent } else { _ -> Ok(None) };
+    let read = source.#source.#read;
+    when { Ok(value) <- read(row, "__scalar") } else { Err(reason) -> Err(reason) };
+    Ok(Some(value)).
+
+/** Decode paired values in the requested order, stopping on the first driver error. */
+paired[Field, T, ScopeKey, Value](rows: List[Row], projection: Projection[Field, T], source: ScalarQuery[ScopeKey, Value], values: List[{T, Option[Value]}]): Result[List[{T, Option[Value]}], Error] ->
+    case rows {
+        [] -> Ok(values);
+        [row | rest] -> when {
+            Ok(item) <- projection.read(row);
+            Ok(value) <- scalar_value[ScopeKey, Value](source, row)
+        } else { Err(reason) -> Err(reason) };
+            paired[Field, T, ScopeKey, Value](rest, projection, source, [{item, value} | values])
+    }.
+
+/** Read a generated reverse-ordered projection with its optional scalar column. */
+pub read_pairs[Field, T, ScopeKey, Value](rows: List[Row], projection: Projection[Field, T], source: ScalarQuery[ScopeKey, Value]): Result[List[{T, Option[Value]}], Error] ->
+    paired[Field, T, ScopeKey, Value](rows, projection, source, []).
+
+/** A scalar SELECT already supplies its own projection. */
+pub type ScalarSelection.
+/** A numeric or double precision column is decoded from text. */
+pub type StoredNumber.
+/** A PostgreSQL real column also narrows floating candidates before comparison. */
+pub type StoredReal.
+/** Choose how a generated scalar is projected and compared. */
+pub type ScalarSource = ScalarSelection | StoredNumber | StoredReal.
+
+/** A scalar expression bound to one outer model and its filter type. */
+pub struct ScalarField[Filter, Scope, Value, Model] {
+    #left: ScalarQuery[Scope, Value],
+    #filter: (Deferred) -> Filter,
+    #types: List[{Scope, Value, Model}],
+    #source: ScalarSource,
+}.
+
+/** Generated adapter for a scalar selection or a correlated expression. */
+pub constructor ScalarField[Filter, Scope, Value, Model] {
+    /** Store the operand and filter constructor without issuing a query.
+     * Generated numeric fields project raw expressions as text for transport.
+     * Real columns also narrow list operands to the stored precision. */
+    (build: (Deferred) -> Filter, left: ScalarQuery[Scope, Value], source: ScalarSource = ScalarSelection): ScalarField[Filter, Scope, Value, Model] ->
+        ScalarField { #left: left, #filter: build, #types: List[{Scope, Value, Model}](), #source: source }
+}.
+
+/** Use a calculated or correlated value as the right operand on its own model. */
+pub impl ScalarOperand[S, V, M] for ScalarField[F, S, V, M] {
+    /** Retain the source selection until the outer query assigns parameters. */
+    (field: ScalarField[F, S, V, M]) scalar_operand(): Deferred ->
+        field.#left.deferred_plan().
+}.
+
+/** A generated row filter that can choose a scalar branch on its own model. */
+pub trait ScalarCondition[Filter, Model] {
+    /** Render the grouped predicate after preceding query bindings. */
+    (filter: Filter) scalar_condition(): Deferred.
+}.
+
+/** Keep matching values and yield SQL NULL for false or unknown conditions.
+ * Aggregates skip these absent inputs without removing rows from the group. */
+pub (field: ScalarField[F, S, V, M]) when_matching[Condition](condition: ScalarCondition[Condition, M]): ScalarField[F, S, V, M] ->
+    conditional(field, condition.scalar_condition(), fixed_fragment("NULL")).
+
+/** Select this value for matching rows and the alternative for false or
+ * unknown predicates. A selected SQL NULL stays absent. Only the chosen
+ * branch is evaluated by PostgreSQL for each row. */
+pub (field: ScalarField[F, S, V, M]) when_matching[Condition, Source](condition: ScalarCondition[Condition, M], otherwise: ScalarOperand[Source, S, V, M]): ScalarField[F, S, V, M] ->
+    conditional(field, condition.scalar_condition(), otherwise.scalar_operand()).
+
+/** Allocate parameter slots in predicate, matching value and fallback order. */
+conditional[F, S, V, M](field: ScalarField[F, S, V, M], predicate: Deferred, no: Deferred): ScalarField[F, S, V, M] ->
+    let yes = field.#left.deferred_plan();
+    let plan = Deferred((params: List[Json]) ->
+        let test = predicate.statement(params);
+        let a = yes.statement(test.params);
+        let b = no.statement(a.params);
+        {sql: "CASE WHEN (" + test.sql + ") THEN (" + a.sql + ") ELSE (" + b.sql + ") END", params: b.params});
+    let expression = ValueSet[S, V]({plan: plan, read: field.#left.#source.#read}).scalar();
+    ScalarField[F, S, V, M](field.#filter, expression, field.#source).
+
+/** Use the fallback only for SQL NULL, including a scalar selection with no row.
+ * Bind both operands in order on the caller's connection. A fallback that is
+ * also absent yields None. A stored JSON null remains a present value. */
+pub (field: ScalarField[F, S, V, M]) coalesce[Source](fallback: ScalarOperand[Source, S, V, M]): ScalarField[F, S, V, M] ->
+    null_expression(field, "COALESCE", fallback.scalar_operand()).
+
+/** Yield SQL NULL when the two values compare equal. An absent comparison
+ * operand leaves this value unchanged. Useful for guarding a zero divisor. */
+pub (field: ScalarField[F, S, V, M]) null_if[Source](other: ScalarOperand[Source, S, V, M]): ScalarField[F, S, V, M] ->
+    null_expression(field, "NULLIF", other.scalar_operand()).
+
+/** Render the two built-in null expressions with the original field decoder. */
+null_expression[F, S, V, M](field: ScalarField[F, S, V, M], name: String, right: Deferred): ScalarField[F, S, V, M] ->
+    let left = field.#left.deferred_plan();
+    let plan = Deferred((params: List[Json]) ->
+        let a = left.statement(params);
+        let b = right.statement(a.params);
+        {sql: name + "((" + a.sql + "), (" + b.sql + "))", params: b.params});
+    let expression = ValueSet[S, V]({plan: plan, read: field.#left.#source.#read}).scalar();
+    ScalarField[F, S, V, M](field.#filter, expression, field.#source).
+
+/** Keep the source's model and parameter order while changing its projected type. */
+text_calculation[F, S, M, T](field: ScalarField[F, S, String, M], render: (String) -> String, read: (Row, String) -> Result[T, Error]): ScalarField[F, S, T, M] ->
+    let source = field.#left.deferred_plan();
+    let plan = Deferred((params: List[Json]) ->
+        let value = source.statement(params);
+        {sql: render("(" + value.sql + ")::text"), params: value.params});
+    let expression = ValueSet[S, T]({plan: plan, read: read}).scalar();
+    ScalarField[F, S, T, M](field.#filter, expression).
+
+/** A trusted PostgreSQL scalar function taking one or two text arguments.
+ * Choose the function in application code. Only its arguments may come from
+ * requests. PostgreSQL resolves the overload and casts the result to text. */
+pub struct TextFunction { #name: String }.
+
+/** Declare a function once for reuse across mapped text expressions. */
+pub constructor TextFunction {
+    /** Default to pg_catalog. InvalidSchema rejects malformed identifiers.
+     * A missing function or incompatible signature fails at query execution. */
+    (name: String, schema: String = "pg_catalog"): Result[TextFunction, Error] ->
+        when { Ok(qualified) <- Schema.function_name(schema, name) }
+        else { Err(reason) -> Err(reason) };
+        Ok(TextFunction { #name: qualified })
+}.
+
+/** A trusted PostgreSQL scalar function over one or two bigint arguments.
+ * PostgreSQL must be able to cast the result to bigint. */
+pub struct IntegerFunction { #name: String }.
+
+/** Declare a reusable integer function in a trusted schema. */
+pub constructor IntegerFunction {
+    /** Reject malformed names with InvalidSchema. PostgreSQL checks the
+     * signature, permissions and range of the result at execution time. */
+    (name: String, schema: String = "pg_catalog"): Result[IntegerFunction, Error] ->
+        when { Ok(qualified) <- Schema.function_name(schema, name) }
+        else { Err(reason) -> Err(reason) };
+        Ok(IntegerFunction { #name: qualified })
+}.
+
+/** A PostgreSQL argument or result type with its matching Terlan decoder.
+ * The constructors below supply the only SQL casts available to callers. */
+pub struct SqlType[V] { #cast: String, #read: (Row, String) -> Result[V, Error] }.
+
+/** Adapt a generated mapper's typed operand to a scalar with this SQL type.
+ * The deferred operand retains all prior bindings, including the outer scope. */
+pub (kind: SqlType[V]) scalar_input(operand: Deferred): ScalarInput[V] ->
+    let plan = Deferred((params: List[Json]) ->
+        let value = operand.statement(params);
+        {sql: "(" + value.sql + ")::" + kind.#cast, params: value.params});
+    {plan: plan, read: kind.#read}.
+
+/** PostgreSQL text represented by a Terlan String. */
+pub type SqlText = SqlType[String].
+
+/** Declare a text argument or result. */
+pub constructor SqlText {
+    /** Preserve character data and decode SQL text as String. */
+    (): SqlText -> SqlType { #cast: "text", #read: (row: Row, name: String) -> row.string(name) }
+}.
+
+/** PostgreSQL jsonb represented by a Terlan Json value. */
+pub type SqlJsonb = SqlType[Json].
+
+/** Declare a jsonb argument or result for a function or operator. */
+pub constructor SqlJsonb {
+    /** Decode JSON null as a document value. SQL NULL is handled by the projection. */
+    (): SqlJsonb -> SqlType { #cast: "jsonb", #read: (row: Row, name: String) -> row.json(name) }
+}.
+
+/** PostgreSQL integer represented by a Terlan Int. */
+pub type SqlInteger = SqlType[Int].
+
+/** Declare a 32-bit PostgreSQL integer argument or result. */
+pub constructor SqlInteger {
+    /** PostgreSQL rejects values outside the signed 32-bit range at execution. */
+    (): SqlInteger -> SqlType { #cast: "integer", #read: (row: Row, name: String) -> row.int(name) }
+}.
+
+/** PostgreSQL bigint represented by a Terlan Int. */
+pub type SqlBigInt = SqlType[Int].
+
+/** Declare a 64-bit PostgreSQL integer argument or result. */
+pub constructor SqlBigInt {
+    /** Select a bigint overload without narrowing to a 32-bit integer. */
+    (): SqlBigInt -> SqlType { #cast: "bigint", #read: (row: Row, name: String) -> row.int(name) }
+}.
+
+/** PostgreSQL boolean represented by a Terlan Bool. */
+pub type SqlBoolean = SqlType[Bool].
+
+/** Declare a Boolean argument or result. */
+pub constructor SqlBoolean {
+    /** Decode false independently from SQL NULL. */
+    (): SqlBoolean -> SqlType { #cast: "boolean", #read: (row: Row, name: String) -> row.bool(name) }
+}.
+
+/** A PostgreSQL prefix operator with independent operand and result types. */
+pub struct UnaryOperator[A, R] { #name: String, #input: SqlType[A], #result: SqlType[R] }.
+
+/** Declare a reusable prefix operator chosen by the application. */
+pub constructor UnaryOperator[A, R] {
+    /** InvalidSchema rejects malformed names. PostgreSQL resolves the overload at execution. */
+    (symbol: String, input: SqlType[A], result: SqlType[R], schema: String = "pg_catalog"): Result[UnaryOperator[A, R], Error] ->
+        when { Ok(name) <- Schema.operator_name(schema, symbol) } else { Err(reason) -> Err(reason) };
+        Ok(UnaryOperator { #name: name, #input: input, #result: result })
+}.
+
+/** Apply a prefix operator to the entire expression, preserving the model,
+ * scope and placeholder order. The result type selects the row decoder. */
+pub (field: ScalarField[F, S, V, M]) apply_operator[R](operation: UnaryOperator[V, R]): ScalarField[F, S, R, M] ->
+    let input = field.#left.deferred_plan();
+    let plan = Deferred((params: List[Json]) ->
+        let value = input.statement(params);
+        let sql = "(" + operation.#name + " (" + value.sql + ")::" + operation.#input.#cast + ")::" + operation.#result.#cast;
+        {sql: sql, params: value.params});
+    let expression = ValueSet[S, R]({plan: plan, read: operation.#result.#read}).scalar();
+    ScalarField[F, S, R, M](field.#filter, expression).
+
+/** A schema-qualified infix operator with independent operand and result types.
+ * The signature determines the operand casts and the scalar result decoder. */
+pub struct BinaryOperator[A, B, R] { #name: String, #left: SqlType[A], #right: SqlType[B], #result: SqlType[R] }.
+
+/** Declare a reusable operator in application code. Only operand values may come from requests. */
+pub constructor BinaryOperator[A, B, R] {
+    /** Reject malformed names with InvalidSchema. PostgreSQL resolves the overload at execution. */
+    (symbol: String, left: SqlType[A], right: SqlType[B], result: SqlType[R], schema: String = "pg_catalog"): Result[BinaryOperator[A, B, R], Error] ->
+        when { Ok(name) <- Schema.operator_name(schema, symbol) } else { Err(reason) -> Err(reason) };
+        Ok(BinaryOperator { #name: name, #left: left, #right: right, #result: result })
+}.
+
+/** Combine this scalar with a bound value, another expression on this model
+ * or a scoped scalar query. Parentheses preserve the expression tree and
+ * parameters are allocated from left to right on the caller's connection. */
+pub (field: ScalarField[F, S, V, M]) apply_operator[B, R, Source](operation: BinaryOperator[V, B, R],
+    argument: ScalarOperand[Source, S, B, M]): ScalarField[F, S, R, M] ->
+    let left = field.#left.deferred_plan();
+    let right = argument.scalar_operand();
+    let plan = Deferred((params: List[Json]) ->
+        let a = left.statement(params);
+        let b = right.statement(a.params);
+        let sql = "((" + a.sql + ")::" + operation.#left.#cast + " " + operation.#name
+            + " (" + b.sql + ")::" + operation.#right.#cast + ")::" + operation.#result.#cast;
+        {sql: sql, params: b.params});
+    let expression = ValueSet[S, R]({plan: plan, read: operation.#result.#read}).scalar();
+    ScalarField[F, S, R, M](field.#filter, expression).
+
+/** A trusted one-argument PostgreSQL function with an independent result type. */
+pub struct UnaryFunction[A, R] { #name: String, #input: SqlType[A], #result: SqlType[R] }.
+
+/** Describe a unary function for reuse across mapped expressions. */
+pub constructor UnaryFunction[A, R] {
+    /** Validate and quote the schema and function identifiers. PostgreSQL
+     * resolves the declared overload and checks permissions at execution. */
+    (name: String, input: SqlType[A], result: SqlType[R], schema: String = "pg_catalog"): Result[UnaryFunction[A, R], Error] ->
+        when { Ok(qualified) <- Schema.function_name(schema, name) } else { Err(reason) -> Err(reason) };
+        Ok(UnaryFunction { #name: qualified, #input: input, #result: result })
+}.
+
+/** A trusted two-argument PostgreSQL function. Each type is independent. */
+pub struct BinaryFunction[A, B, R] { #name: String, #input: SqlType[A], #second: SqlType[B], #result: SqlType[R] }.
+
+/** Describe a binary function for reuse across mapped expressions. */
+pub constructor BinaryFunction[A, B, R] {
+    /** Use application-owned identifiers. Only values should come from a request.
+     * Invalid identifiers return InvalidSchema before any query runs. */
+    (name: String, input: SqlType[A], second: SqlType[B], result: SqlType[R], schema: String = "pg_catalog"): Result[BinaryFunction[A, B, R], Error] ->
+        when { Ok(qualified) <- Schema.function_name(schema, name) } else { Err(reason) -> Err(reason) };
+        Ok(BinaryFunction { #name: qualified, #input: input, #second: second, #result: result })
+}.
+
+/** A trusted PostgreSQL function with three independently typed inputs and a result. */
+pub struct TernaryFunction[A, B, C, R] {
+    #name: String, #input: SqlType[A], #second: SqlType[B], #third: SqlType[C], #result: SqlType[R]
+}.
+
+/** Describe a three-argument function once for use in mapped queries. */
+pub constructor TernaryFunction[A, B, C, R] {
+    /** Validate and quote trusted identifiers. PostgreSQL resolves the overload at execution. */
+    (name: String, input: SqlType[A], second: SqlType[B], third: SqlType[C], result: SqlType[R],
+        schema: String = "pg_catalog"): Result[TernaryFunction[A, B, C, R], Error] ->
+        when { Ok(qualified) <- Schema.function_name(schema, name) } else { Err(reason) -> Err(reason) };
+        Ok(TernaryFunction { #name: qualified, #input: input, #second: second, #third: third, #result: result })
+}.
+
+/** Only erase operand types after the receiver has checked the declared signature. */
+type Argument = {value: Deferred, cast: String}.
+
+/** A PostgreSQL function with a typed first operand and result. Each additional
+ * operand declares its SQL type at the call site. */
+pub struct VariadicFunction[A, R] { #name: String, #input: SqlType[A], #result: SqlType[R] }.
+
+/** Declare a function whose argument list can vary between calls. */
+pub constructor VariadicFunction[A, R] {
+    /** Validate the schema and function identifiers. PostgreSQL resolves the
+     * overload and checks the final argument count when the query runs. */
+    (name: String, input: SqlType[A], result: SqlType[R], schema: String = "pg_catalog"): Result[VariadicFunction[A, R], Error] ->
+        when { Ok(qualified) <- Schema.function_name(schema, name) } else { Err(reason) -> Err(reason) };
+        Ok(VariadicFunction { #name: qualified, #input: input, #result: result })
+}.
+
+/** An immutable call under construction. Finish it to obtain a scalar expression. */
+pub struct FunctionCall[F, S, V, M, R] {
+    #field: ScalarField[F, S, V, M],
+    #function: VariadicFunction[V, R],
+    #extra: List[Argument],
+}.
+
+/** Start a call with this expression as the first argument. */
+pub (field: ScalarField[F, S, V, M]) call[R](function: VariadicFunction[V, R]): FunctionCall[F, S, V, M, R] ->
+    FunctionCall { #field: field, #function: function, #extra: [] }.
+
+/** Append a bound value, a same-model expression or a scoped scalar selection.
+ * The supplied SQL type must agree with the operand's Terlan type. */
+pub (call: FunctionCall[F, S, V, M, R]) arg[T, Source](kind: SqlType[T], value: ScalarOperand[Source, S, T, M]): FunctionCall[F, S, V, M, R] ->
+    let extra = call.#extra.concat([{value: value.scalar_operand(), cast: kind.#cast}]);
+    FunctionCall { #field: call.#field, #function: call.#function, #extra: extra }.
+
+/** Return the typed scalar without executing the query. Arguments keep their binding order. */
+pub (call: FunctionCall[F, S, V, M, R]) finish(): ScalarField[F, S, R, M] ->
+    let function = call.#function;
+    function_call(call.#field, function.#name, function.#input.#cast, call.#extra, function.#result).
+
+/** Bind each argument after all placeholders used by the preceding expressions. */
+append_arguments(plan: Statement, remaining: List[Argument]): Statement ->
+    case remaining {
+        [] -> plan;
+        [arg | rest] ->
+            let term = arg.value.statement(plan.params);
+            append_arguments({sql: plan.sql + ", (" + term.sql + ")::" + arg.cast, params: term.params}, rest)
+    }.
+
+/** Assign parameters from left to right and carry the declared output decoder. */
+function_call[F, S, V, M, R](field: ScalarField[F, S, V, M], name: String, cast: String,
+    extra: List[Argument], result: SqlType[R]): ScalarField[F, S, R, M] ->
+    let left = field.#left.deferred_plan();
+    let output = result.#cast;
+    let plan = Deferred((params: List[Json]) ->
+        let a = left.statement(params);
+        let prefix = name + "((" + a.sql + ")::" + cast;
+        let call = append_arguments({sql: prefix, params: a.params}, extra);
+        {sql: call.sql + ")::" + output, params: call.params});
+    let expression = ValueSet[S, R]({plan: plan, read: result.#read}).scalar();
+    ScalarField[F, S, R, M](field.#filter, expression).
+
+/** Apply a unary function, keeping this expression's model and scope. */
+pub (field: ScalarField[F, S, V, M]) apply_unary[R](function: UnaryFunction[V, R]): ScalarField[F, S, R, M] ->
+    function_call(field, function.#name, function.#input.#cast, [], function.#result).
+
+/** Apply a binary function with a bound value, a same-model column or
+ * calculation, or a scoped scalar selection as its second argument. */
+pub (field: ScalarField[F, S, V, M]) apply_binary[B, R, Source](function: BinaryFunction[V, B, R], argument: ScalarOperand[Source, S, B, M]): ScalarField[F, S, R, M] ->
+    function_call(field, function.#name, function.#input.#cast,
+        [{value: argument.scalar_operand(), cast: function.#second.#cast}], function.#result).
+
+/** Supply the first input from this field. The other two operands may independently
+ * be literals, expressions on this model or scoped scalar queries. */
+pub (field: ScalarField[F, S, V, M]) apply_ternary[B, C, R, Left, Right](function: TernaryFunction[V, B, C, R],
+    second: ScalarOperand[Left, S, B, M], third: ScalarOperand[Right, S, C, M]): ScalarField[F, S, R, M] ->
+    function_call(field, function.#name, function.#input.#cast,
+        [{value: second.scalar_operand(), cast: function.#second.#cast},
+         {value: third.scalar_operand(), cast: function.#third.#cast}], function.#result).
+
+/** Invoke the function on this expression, preserving the model, scope and
+ * connection. PostgreSQL determines how the function handles SQL NULL. */
+pub (field: ScalarField[F, S, String, M]) apply_text(function: TextFunction): ScalarField[F, S, String, M] ->
+    function_call(field, function.#name, "text", [], SqlText()).
+
+/** Invoke a two-argument text function with a bound value, another expression
+ * from this model or a scoped scalar. Bind inputs from left to right. */
+pub (field: ScalarField[F, S, String, M]) apply_text_with[Source](function: TextFunction, argument: ScalarOperand[Source, S, String, M]): ScalarField[F, S, String, M] ->
+    function_call(field, function.#name, "text", [{value: argument.scalar_operand(), cast: "text"}], SqlText()).
+
+/** Apply a bigint function to a scoped integer expression. The function
+ * determines whether an absent input yields SQL NULL or a value. */
+pub (field: ScalarField[F, S, Int, M]) apply_integer(function: IntegerFunction): ScalarField[F, S, Int, M] ->
+    function_call(field, function.#name, "bigint", [], SqlBigInt()).
+
+/** Call a binary bigint function with a bound integer, another integer
+ * expression from this model or a scoped scalar. Bind left to right. */
+pub (field: ScalarField[F, S, Int, M]) apply_integer_with[Source](function: IntegerFunction, argument: ScalarOperand[Source, S, Int, M]): ScalarField[F, S, Int, M] ->
+    function_call(field, function.#name, "bigint", [{value: argument.scalar_operand(), cast: "bigint"}], SqlBigInt()).
+
+/** Lowercase a calculated text value using PostgreSQL's collation. SQL NULL stays absent. */
+pub (field: ScalarField[F, S, String, M]) lowercase(): ScalarField[F, S, String, M] ->
+    text_calculation(field, (value: String) -> "LOWER(" + value + ")", (row: Row, name: String) -> row.string(name)).
+
+/** Uppercase a calculated text value using PostgreSQL's collation. SQL NULL stays absent. */
+pub (field: ScalarField[F, S, String, M]) uppercase(): ScalarField[F, S, String, M] ->
+    text_calculation(field, (value: String) -> "UPPER(" + value + ")", (row: Row, name: String) -> row.string(name)).
+
+/** Remove surrounding spaces with PostgreSQL BTRIM. Empty text stays present. */
+pub (field: ScalarField[F, S, String, M]) trim(): ScalarField[F, S, String, M] ->
+    text_calculation(field, (value: String) -> "BTRIM(" + value + ")", (row: Row, name: String) -> row.string(name)).
+
+/** Count PostgreSQL characters in calculated text. SQL NULL stays absent. */
+pub (field: ScalarField[F, S, String, M]) length(): ScalarField[F, S, Int, M] ->
+    text_calculation(field, (value: String) -> "CHAR_LENGTH(" + value + ")::bigint", (row: Row, name: String) -> row.int(name)).
+
+/** Parenthesize each side independently. PostgreSQL checks signed integer
+ * overflow and propagates NULL when either operand has no value. */
+arithmetic[F, S, M](field: ScalarField[F, S, Int, M], operator: String, right: Deferred): ScalarField[F, S, Int, M] ->
+    let left = field.#left.deferred_plan();
+    let plan = Deferred((params: List[Json]) ->
+        let a = left.statement(params);
+        let b = right.statement(a.params);
+        {sql: "((" + a.sql + ")::bigint " + operator + " (" + b.sql + ")::bigint)", params: b.params});
+    let expression = ValueSet[S, Int]({plan: plan, read: field.#left.#source.#read}).scalar();
+    ScalarField[F, S, Int, M](field.#filter, expression).
+
+/** Add an integer, a column on this model or a scoped scalar to the running value. */
+pub (field: ScalarField[F, S, Int, M]) plus[Source](value: ScalarOperand[Source, S, Int, M]): ScalarField[F, S, Int, M] ->
+    arithmetic(field, "+", value.scalar_operand()).
+
+/** Subtract a typed integer operand, keeping earlier operations grouped. */
+pub (field: ScalarField[F, S, Int, M]) minus[Source](value: ScalarOperand[Source, S, Int, M]): ScalarField[F, S, Int, M] ->
+    arithmetic(field, "-", value.scalar_operand()).
+
+/** Multiply the running value by a typed integer operand. */
+pub (field: ScalarField[F, S, Int, M]) times[Source](value: ScalarOperand[Source, S, Int, M]): ScalarField[F, S, Int, M] ->
+    arithmetic(field, "*", value.scalar_operand()).
+
+/** Divide the running integer by a typed operand, truncating toward zero.
+ * A missing operand yields None. A zero divisor or bigint overflow fails the query. */
+pub (field: ScalarField[F, S, Int, M]) divided_by[Source](divisor: ScalarOperand[Source, S, Int, M]): ScalarField[F, S, Int, M] ->
+    arithmetic(field, "/", divisor.scalar_operand()).
+
+/** Return the signed integer remainder after division toward zero.
+ * A missing operand yields None. A zero divisor fails the query. */
+pub (field: ScalarField[F, S, Int, M]) remainder[Source](divisor: ScalarOperand[Source, S, Int, M]): ScalarField[F, S, Int, M] ->
+    arithmetic(field, "%", divisor.scalar_operand()).
+
+/** Render this model's related selection after preceding bindings. */
+pub (field: ScalarField[F, S, V, M]) projection_join(params: List[Json]): Statement ->
+    joined_scalar(field, params, "").
+
+/** Keep each lateral alias local to its projection slot. */
+joined_scalar[F, S, V, M](field: ScalarField[F, S, V, M], params: List[Json], suffix: String): Statement ->
+    let expression = field.#left.deferred_plan().statement(params);
+    let sql = if {
+        field.#source == ScalarSelection -> expression.sql;
+        _ -> "SELECT (" + expression.sql + ")::text AS __value"
+    };
+    {sql: " LEFT JOIN LATERAL (" + sql + ") AS __single" + suffix + " ON true", params: expression.params}.
+
+/** Decode the projected field without exposing its correlation to another model. */
+pub read_field_pairs[A, T, F, S, V, M](rows: List[Row], projection: Projection[A, T], field: ScalarField[F, S, V, M]): Result[List[{T, Option[V]}], Error] ->
+    read_pairs[A, T, S, V](rows, projection, field.#left).
+
+/** Allocate bindings from left to right, including nested selections. */
+test_plan(left: Deferred, operator: String, right: Option[Deferred], params: List[Json]): Statement ->
+    let inner = left.statement(params);
+    let prefix = "(" + inner.sql + ") " + operator;
+    case right {
+        None -> {sql: prefix, params: inner.params};
+        Some(other) -> let tail = other.statement(inner.params);
+            {sql: prefix + " (" + tail.sql + ")", params: tail.params}
+    }.
+
+/** Keep the outer model's grouping and binding order. */
+test_scalar[S, V, M, F](field: ScalarField[F, S, V, M], operator: String, right: Option[Deferred]): F ->
+    let build = field.#filter;
+    let left = field.#left.deferred_plan();
+    build(Deferred((params: List[Json]) -> test_plan(left, operator, right, params))).
+
+/** Match an absent result or a selected SQL NULL. */
+pub (field: ScalarField[F, S, V, M]) is_null(): F ->
+    test_scalar(field, "IS NULL", None).
+
+/** Cast candidates for a PostgreSQL real column before equality testing. */
+membership(source: Deferred, kind: ScalarSource): Deferred ->
+    if {
+        kind == StoredReal -> Deferred((params: List[Json]) ->
+            let plan = source.statement(params);
+            {sql: "SELECT candidate::real FROM (" + plan.sql + ") AS candidates(candidate)", params: plan.params});
+        _ -> source
+    }.
+
+/** Match a typed list or a scoped selection after evaluating the left operand. */
+pub (field: ScalarField[F, S, V, M]) in_set[Source](source: SetOperand[Source, S, V]): F ->
+    test_scalar(field, "IN", Some(membership(source.set_operand(), field.#source))).
+
+/** Exclude a typed list or selection. An empty set also retains absent values. */
+pub (field: ScalarField[F, S, V, M]) not_in_set[Source](source: SetOperand[Source, S, V]): F ->
+    test_scalar(field, "NOT IN", Some(membership(source.set_operand(), field.#source))).
+
+/** Match a present result, including stored JSON null. */
+pub (field: ScalarField[F, S, V, M]) is_not_null(): F ->
+    test_scalar(field, "IS NOT NULL", None).
+
+/** Match equal values. SQL NULL never matches. */
+pub (field: ScalarField[F, S, V, M]) equal_to[Source](source: ScalarOperand[Source, S, V, M]): F ->
+    test_scalar(field, "=", Some(source.scalar_operand())).
+
+/** Match unequal present values. */
+pub (field: ScalarField[F, S, V, M]) not_equal_to[Source](source: ScalarOperand[Source, S, V, M]): F ->
+    test_scalar(field, "<>", Some(source.scalar_operand())).
+
+/** Require the scalar to exceed the operand. */
+pub (field: ScalarField[F, S, V, M]) greater_than[Source](source: ScalarOperand[Source, S, V, M]): F ->
+    test_scalar(field, ">", Some(source.scalar_operand())).
+
+/** Require the scalar to reach or exceed the operand. */
+pub (field: ScalarField[F, S, V, M]) at_least[Source](source: ScalarOperand[Source, S, V, M]): F ->
+    test_scalar(field, ">=", Some(source.scalar_operand())).
+
+/** Require the scalar to be less than the operand. */
+pub (field: ScalarField[F, S, V, M]) less_than[Source](source: ScalarOperand[Source, S, V, M]): F ->
+    test_scalar(field, "<", Some(source.scalar_operand())).
+
+/** Require the scalar to be at most the operand. */
+pub (field: ScalarField[F, S, V, M]) at_most[Source](source: ScalarOperand[Source, S, V, M]): F ->
+    test_scalar(field, "<=", Some(source.scalar_operand())).
+
+/** Compare for inequality with SQL NULL treated as a value. */
+pub (field: ScalarField[F, S, V, M]) is_distinct_from[Source](source: ScalarOperand[Source, S, V, M]): F ->
+    test_scalar(field, "IS DISTINCT FROM", Some(source.scalar_operand())).
+
+/** Match equal values or two SQL NULLs. */
+pub (field: ScalarField[F, S, V, M]) is_not_distinct_from[Source](source: ScalarOperand[Source, S, V, M]): F ->
+    test_scalar(field, "IS NOT DISTINCT FROM", Some(source.scalar_operand())).
+
+/** Carry generated SQL with no additional bindings through the report planner. */
+pub fixed_fragment(sql: String): Deferred ->
+    Deferred((params: List[Json]) -> {sql: sql, params: params}).
+
+/** Append one typed operand to trusted extension syntax. Each branch retains
+ * its own bindings. The suffix is application SQL, never a request value. */
+pub (prefix: Deferred) append_operand(operand: Deferred, suffix: String): Deferred ->
+    Deferred((params: List[Json]) ->
+        let before = prefix.statement(params);
+        let value = operand.statement(before.params);
+        {sql: before.sql + value.sql + suffix, params: value.params}).
+
+/** Preserve the input's bindings when an aggregate occurs more than once in a report. */
+aggregate_input(source: Deferred, prefix: String): Deferred ->
+    Deferred((params: List[Json]) ->
+        let input = source.statement(params);
+        {sql: prefix + "(" + input.sql + "))", params: input.params}).
+
+/** Count each non-null result of this calculation, including duplicates. */
+pub (field: ScalarField[F, S, V, M]) count_plan(): Deferred ->
+    aggregate_input(field.#left.deferred_plan(), "count(").
+
+/** Count each distinct non-null result of this calculation once. */
+pub (field: ScalarField[F, S, V, M]) distinct_count_plan(): Deferred ->
+    aggregate_input(field.#left.deferred_plan(), "count(DISTINCT ").
+
+/** Render the least non-null input in each group. */
+pub (field: ScalarField[F, S, V, M]) minimum_plan(): Deferred ->
+    aggregate_input(field.#left.deferred_plan(), "min(").
+
+/** Render the greatest non-null input in each group. */
+pub (field: ScalarField[F, S, V, M]) maximum_plan(): Deferred ->
+    aggregate_input(field.#left.deferred_plan(), "max(").
+
+/** Sum a calculated input with PostgreSQL numeric precision, ignoring null rows. */
+pub (field: ScalarField[F, S, Int, M]) total_plan(): Deferred ->
+    let source = field.#left.deferred_plan();
+    Deferred((params: List[Json]) ->
+        let input = source.statement(params);
+        {sql: "sum((" + input.sql + ")::numeric)", params: input.params}).
+
+/** Average non-null calculated inputs before converting to the requested output type. */
+pub (field: ScalarField[F, S, Int, M]) mean_plan(): Deferred ->
+    let source = field.#left.deferred_plan();
+    Deferred((params: List[Json]) ->
+        let input = source.statement(params);
+        {sql: "avg((" + input.sql + ")::bigint)", params: input.params}).
+
+/** Append one aggregate before the deterministic key order. The summary
+ * decoder prepends rows, so SQL reverses the requested direction and nulls. */
+pub (prior: Deferred) then_metric(source: Deferred, descending: Bool): Deferred ->
+    let direction = if { descending -> " ASC NULLS FIRST, "; _ -> " DESC NULLS FIRST, " };
+    Deferred((params: List[Json]) ->
+        let prefix = prior.statement(params);
+        let term = source.statement(prefix.params);
+        {sql: prefix.sql + term.sql + direction, params: term.params}).
+
+/** One or more typed scalar expressions attached to the same outer row. */
+pub struct RowValues[F, S, V, M] {
+    #width: Int,
+    #columns: (Int) -> String,
+    #joins: (Int, List[Json]) -> Statement,
+    #decode: (Row, Int) -> Result[V, Error],
+    #types: List[{F, S, M}],
+}.
+
+/** Accept either one optional scalar or a composed row projection. */
+pub trait RowSource[Source, F, S, V, M] {
+    /** Retain the scope, outer model and decoded result type. */
+    (source: Source) row_values(): RowValues[F, S, V, M].
+}.
+
+/** Keep the original aliases for the first selected expression. */
+scalar_slot(index: Int): String ->
+    if { index == 0 -> ""; _ -> "_" + index.to_string() }.
+
+/** Emit a separate value and SQL null flag for each expression. */
+scalar_columns(index: Int): String ->
+    let suffix = scalar_slot(index);
+    let name = "__single" + suffix + ".__value";
+    let separator = if { index == 0 -> ""; _ -> ", " };
+    separator + name + " AS __scalar" + suffix + ", " + name + " IS NULL AS __absent" + suffix.
+
+/** Read an optional result with the mapped accessor at its assigned position. */
+decode_scalar[V](read: (Row, String) -> Result[V, Error], row: Row, index: Int): Result[Option[V], Error] ->
+    let suffix = scalar_slot(index);
+    when { Ok(absent) <- row.bool("__absent" + suffix) } else { Err(reason) -> Err(reason) };
+    when { false <- absent } else { _ -> Ok(None) };
+    when { Ok(value) <- read(row, "__scalar" + suffix) } else { Err(reason) -> Err(reason) };
+    Ok(Some(value)).
+
+/** A single calculated or correlated scalar preserves SQL NULL as None. */
+pub impl RowSource[F, S, Option[V], M] for ScalarField[F, S, V, M] {
+    /** Assign one lateral join, preserving the field's storage conversion. */
+    (field: ScalarField[F, S, V, M]) row_values(): RowValues[F, S, Option[V], M] ->
+        RowValues { #width: 1, #columns: scalar_columns, #types: List[{F, S, M}](),
+            #joins: (index: Int, params: List[Json]) ->
+                joined_scalar(field, params, scalar_slot(index)),
+            #decode: (row: Row, index: Int) -> decode_scalar[V](field.#left.#source.#read, row, index) }.
+}.
+
+/** A combined projection already has positions for each scalar. */
+pub impl RowSource[F, S, V, M] for RowValues[F, S, V, M] {
+    /** Preserve the composed result and its model. */
+    (values: RowValues[F, S, V, M]) row_values(): RowValues[F, S, V, M] -> values.
+}.
+
+/** Join two expressions on the same row without issuing a second query. */
+pub (left: ScalarField[F, S, V, M]) and_select[U](right: ScalarField[F, S, U, M]): RowValues[F, S, {Option[V], Option[U]}, M] ->
+    left.row_values().and_select(right).
+
+/** Append a scalar after all earlier values. Each expression retains its null flag. */
+pub (left: RowValues[F, S, V, M]) and_select[U](field: ScalarField[F, S, U, M]): RowValues[F, S, {V, Option[U]}, M] ->
+    let right = field.row_values();
+    let width = left.#width;
+    let columns = left.#columns;
+    let joins = left.#joins;
+    let next = right.#joins;
+    let a = left.#decode;
+    let b = right.#decode;
+    RowValues { #width: width + 1, #types: left.#types,
+        #columns: (index: Int) -> columns(index) + scalar_columns(index + width),
+        #joins: (index: Int, params: List[Json]) ->
+            let first = joins(index, params);
+            let second = next(index + width, first.params);
+            {sql: first.sql + second.sql, params: second.params},
+        #decode: (row: Row, index: Int) ->
+            when { Ok(x) <- a(row, index); Ok(y) <- b(row, index + width) } else { Err(reason) -> Err(reason) };
+            Ok({x, y}) }.
+
+/** Transform the successfully decoded values without changing SQL. */
+pub (values: RowValues[F, S, V, M]) map[U](transform: (V) -> U): RowValues[F, S, U, M] ->
+    let read = values.#decode;
+    RowValues { #width: values.#width, #types: values.#types, #columns: values.#columns, #joins: values.#joins,
+        #decode: (row: Row, index: Int) ->
+            when { Ok(value) <- read(row, index) } else { Err(reason) -> Err(reason) };
+            Ok(transform(value)) }.
+
+/** Emit calculated values alone or after the requested mapped columns. */
+pub (values: RowValues[F, S, V, M]) projected(fields: String): String ->
+    let columns = values.#columns;
+    if { fields.is_empty() -> columns(0); _ -> fields + ", " + columns(0) }.
+
+/** Allocate every calculation's bindings before rendering the outer filters. */
+pub (values: RowValues[F, S, V, M]) projection_join(params: List[Json]): Statement ->
+    let joins = values.#joins;
+    joins(0, params).
+
+/** Decode a reverse-ordered result set and retain the first driver failure. */
+read_values[A, T, V](rows: List[Row], projection: Projection[A, T], read: (Row, Int) -> Result[V, Error], result: List[{T, V}]): Result[List[{T, V}], Error] ->
+    case rows {
+        [] -> Ok(result);
+        [row | rest] -> when {
+            Ok(item) <- projection.read(row);
+            Ok(value) <- read(row, 0)
+        } else { Err(reason) -> Err(reason) };
+        read_values[A, T, V](rest, projection, read, [{item, value} | result])
+    }.
+
+/** Pair the requested mapped fields with each row's calculated values. */
+pub (values: RowValues[F, S, V, M]) read_projected[A, T](rows: List[Row], projection: Projection[A, T]): Result[List[{T, V}], Error] ->
+    read_values[A, T, V](rows, projection, values.#decode, []).
+
+/** Restore query order for a calculation-only projection and propagate driver errors. */
+pub (values: RowValues[F, S, V, M]) read_projected(rows: List[Row]): Result[List[V], Error] ->
+    read_calculations[V](rows, values.#decode, []).
+
+/** The generated statement returns rows in reverse order for list construction. */
+read_calculations[V](rows: List[Row], read: (Row, Int) -> Result[V, Error], result: List[V]): Result[List[V], Error] ->
+    when { [row | rest] <- rows } else { _ -> Ok(result) };
+    when { Ok(value) <- read(row, 0) } else { Err(reason) -> Err(reason) };
+    read_calculations[V](rest, read, [value | result]).

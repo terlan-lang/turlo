@@ -1,0 +1,19 @@
+/** A scoped stock display with caller-supplied defaults. */
+module inventory.Availability.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+
+/** Both display fields have a required fallback. */
+pub struct Display { label: String, units: Int }.
+
+/** Preserve empty descriptions and replace only missing labels. Use the
+ * supplied display quantity when the caller hides actual stock levels. */
+pub display(project: String, fallback: String, visible: Bool, hidden: Int): Result[List[Display], Error] ->
+    sql[Display] {
+        SELECT COALESCE(product_description, ${fallback}) AS label,
+               CASE WHEN ${visible} THEN quantity ELSE ${hidden} END AS units
+        FROM products
+        WHERE project = ${project}
+        ORDER BY code
+    }.

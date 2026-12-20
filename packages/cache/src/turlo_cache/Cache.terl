@@ -1,0 +1,70 @@
+/** Bounded typed cache snapshots for a request or a single owning actor. */
+module turlo_cache.Cache.
+
+import std.collections.List.
+import std.core.{Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.time.Clock.
+
+/** A clock shared by all operations on one cache. Test providers may use fixed samples. */
+pub trait TimeSource[Source] {
+    /** Supply nonnegative, nondecreasing milliseconds in one clock domain. */
+    (source: Source) now_ms(): Int.
+}.
+
+/** Read time from the local process monotonic clock. Never persist these timestamps. */
+pub type Monotonic.
+
+/** Supply the standard monotonic time source to cache operations. */
+pub impl TimeSource for Monotonic {
+    /** Truncate the current monotonic nanosecond sample to milliseconds. */
+    (clock: Monotonic) now_ms(): Int -> Clock.monotonic_time_ns() div 1_000_000.
+}.
+
+/** A key and value valid strictly before its deadline in milliseconds. */
+struct CacheItem[T] { key: String, value: T, deadline: Int }.
+
+/** Immutable cache state. Keep the returned snapshot after every write or removal. */
+pub struct Cache[T] { #capacity: Int, #entries: List[CacheItem[T]] }.
+
+/** A nonpositive capacity or lifetime, blank key or unrepresentable deadline. */
+pub type InvalidCacheInput.
+/** All slots contain live values for other keys. No value was evicted. */
+pub type CacheFull.
+/** Failures leave the caller's current cache unchanged. */
+pub type CacheError = InvalidCacheInput | CacheFull.
+
+/** Create an empty cache with a positive entry limit. */
+pub open[T](capacity: Int): Result[Cache[T], InvalidCacheInput] ->
+    if {
+        capacity < 1 -> Err(InvalidCacheInput);
+        _ -> Ok(Cache { #capacity: capacity, #entries: List[CacheItem[T]]() })
+    }.
+
+/** Return None on a miss or at and after expiry. This operation never extends a deadline. */
+pub (cache: Cache[T]) get(key: String, clock: TimeSource): Option[T] ->
+    let now = clock.now_ms();
+    case [item.value | item <- cache.#entries, item.key == key and now < item.deadline] {
+        [value | _] -> Some(value);
+        [] -> None
+    }.
+
+/** Drop this key if present. Other deadlines are unchanged. */
+pub (cache: Cache[T]) forget(key: String): Cache[T] ->
+    Cache { #capacity: cache.#capacity, #entries: [item | item <- cache.#entries, item.key != key] }.
+
+/** Replace a key or insert into a free slot after reclaiming expired entries. Use a
+ * positive lifetime in milliseconds. CacheFull leaves all live entries untouched.
+ */
+pub (cache: Cache[T]) put(key: String, value: T, ttl_ms: Int, clock: TimeSource): Result[Cache[T], CacheError] ->
+    let now = clock.now_ms();
+    if {
+        key.trim() == "" or ttl_ms < 1 or now < 0 or now > 9_223_372_036_854_775_807 - ttl_ms -> Err(InvalidCacheInput);
+        _ -> let live = [item | item <- cache.#entries, item.key != key and now < item.deadline];
+        if {
+            live.length() >= cache.#capacity -> Err(CacheFull);
+            _ -> let entry = CacheItem(key = key, value = value, deadline = now + ttl_ms);
+            Ok(Cache { #capacity: cache.#capacity, #entries: [entry | live] })
+        }
+    }.

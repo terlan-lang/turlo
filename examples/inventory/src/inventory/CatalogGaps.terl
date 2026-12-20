@@ -1,0 +1,21 @@
+/** Reconcile product codes with an external catalog within one project. */
+module inventory.CatalogGaps.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+
+/** A code present in exactly one of the two sources. */
+pub struct Gap { code: String }.
+
+/** Remove codes shared by both sources from the combined list of distinct codes. */
+pub gaps(project: String): Result[List[Gap], Error] ->
+    sql[Gap] {
+        WITH local_stock AS (SELECT code FROM products WHERE project = ${project}),
+             external_stock AS (SELECT code FROM catalog_aliases WHERE project = ${project})
+        SELECT code FROM local_stock
+        UNION
+        SELECT code AS external_code FROM external_stock
+        EXCEPT
+        (SELECT code FROM local_stock INTERSECT SELECT code FROM external_stock)
+        ORDER BY code
+    }.

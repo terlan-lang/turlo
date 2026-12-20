@@ -1,0 +1,14 @@
+/** Stock page on a generated PostgreSQL app. */
+module tickets.Tickets.
+
+import std.http.{Request, Router}.
+import tickets.turlo_views.Endpoints.
+import tickets.turlo_views.ProductCard.
+import tickets.turlo_views.StockList.
+import tickets.turlo_views.Inventory.
+
+/** Bind one server-selected record. */
+pub mount(router: Router): Router ->
+    Endpoints.mount(router)
+        .get("/inventory", (request: Request) -> Inventory.render(request, "shop", "A"))
+        .get("/stock", (request: Request) -> StockList.render(request, "shop")).get("/remote", (request: Request) -> StockList.render(request, "remote")).get("/product", (request: Request) -> ProductCard.render(request, "mug")).

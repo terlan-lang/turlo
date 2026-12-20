@@ -1,0 +1,25 @@
+#!/usr/bin/env -S terlc run
+/** Register diagnostics, deployment checks and offline commands on the shared bootstrap. */
+import __APP__.Http.
+import __APP__.Http.Services.
+import __APP__.Database.
+import std.core.{Error, Int, Result}.
+import turlo.console.Commands.{Input, Signature}.
+import turlo.console.Deployment.
+import turlo.observability.Diagnostics.
+import turlo.console.Discovery.
+
+/** Run the configured driver for the deployment readiness check. */
+preflight(_services: Services, input: Input): Result[Int, Error] ->
+    Deployment.postgres(Database.connect_default, input).
+
+/** Query the journal only when an operator requests an export. */
+trace(_services: Services, input: Input): Result[Int, Error] ->
+    Diagnostics.show(Database.connect_default, input).
+
+let report = Signature("Export diagnostics by request ID").argument("request");
+let signature = Signature("Check deployment settings").flag("database").flag("resources");
+let plan = Http.bootstrap().command("config:check", signature.handler(preflight))
+    .command("trace:show", report.handler(trace));
+Discovery.run(plan, Http.routes, Http.document,
+    ["TURLO_APP_NAME", "TURLO_PROJECT", "TURLO_TOKEN_SHA256", "TERLAN_DATABASE_URL"]).

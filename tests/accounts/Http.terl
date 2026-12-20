@@ -1,0 +1,36 @@
+/** Minimal PostgreSQL account routes in a generated application. */
+module members.Http.
+
+import turlo.auth.Browser.Web.
+import turlo.auth.PostgresAccounts.Accounts.
+import members.Database.
+import std.collections.Map.
+import std.core.Result.{Err, Ok}.
+import std.http.{Request, Response, Router}.
+import turlo.auth.Browser.
+import turlo.auth.AccountFlows.Flows.
+import turlo.auth.Identity.Guard.
+import turlo.database.PostgresSessions.Session.
+
+acceptable(password: String): Bool -> password.length() >= 16.
+
+/** Connect lazily, using the same session provider for login and verification. */
+pub configure_router(environment: Map[String, String]): Router ->
+    let web = Web();
+    let guard = Guard(realm = "members").using(web);
+    let storage = Session(environment.get("TERLAN_DATABASE_URL"));
+    when { Ok(accounts) <- Accounts(storage, Database.connect_default) }
+    else { _ -> Router() };
+    let flows = Flows(seconds = 600, accepts = acceptable);
+    let router = web.router()
+        .get("/session", Browser.challenge)
+        .post("/login", (request: Request) -> guard.login(request, accounts))
+        .get("/me", (request: Request) ->
+            case guard.user(request, accounts) {
+                Ok(member) -> Response().json({verified: member.verified});
+                Err(response) -> response
+            });
+    accounts.routes(guard, flows).mount(router).
+
+/** Describe the same routes offline without accessing credentials. */
+pub router(): Router -> configure_router(Map()).

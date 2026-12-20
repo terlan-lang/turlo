@@ -1,0 +1,18 @@
+/** A scoped report of units left after reserving whole cases. */
+module inventory.StockMargin.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+
+/** A product code and the number of unreserved units. */
+pub struct Margin { code: String, units: Int }.
+
+/** Return products with at least the requested case margin, ordered by code.
+ * PostgreSQL reports integer overflow as a query error. */
+pub margins(project: String, reserved: Int, per_case: Int, minimum: Int): Result[List[Margin], Error] ->
+    sql[Margin] {
+        SELECT code, (quantity - ${reserved}) * ${per_case} AS units
+        FROM products
+        WHERE project = ${project} AND quantity - ${reserved} >= ${minimum}
+        ORDER BY code
+    }.

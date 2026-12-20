@@ -1,0 +1,21 @@
+#!/usr/bin/env -S terlc run
+/** Generate the current workflow heads, immutable revisions and named step results. */
+import std.io.Console.println.
+
+println("-- +terlan Up\n"
+    + "CREATE TABLE public.turlo_runs (\n"
+    + "    id bigint PRIMARY KEY CHECK (id>0), workflow text NOT NULL CHECK (btrim(workflow)<>''), version bigint NOT NULL CHECK (version>0),\n"
+    + "    revision bigint NOT NULL CHECK (revision>0)\n"
+    + ");\n"
+    + "CREATE TABLE public.turlo_revisions (\n"
+    + "    id bigint REFERENCES public.turlo_runs(id), revision bigint,\n"
+    + "    state text NOT NULL CHECK (state IN ('waiting','sleeping','completed','cancelled')),\n"
+    + "    signal text NOT NULL, wake_ms bigint NOT NULL CHECK (wake_ms>=0), PRIMARY KEY (id,revision)\n"
+    + ");\n"
+    + "CREATE INDEX turlo_timers ON public.turlo_revisions(wake_ms,id) WHERE state='sleeping';\n"
+    + "CREATE TABLE public.turlo_steps (\n"
+    + "    id bigint, revision bigint, name text, attempts bigint NOT NULL DEFAULT 0,\n"
+    + "    state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','done','retry','failed')),\n"
+    + "    output text NOT NULL DEFAULT '', retry_ms bigint NOT NULL DEFAULT 0,\n"
+    + "    PRIMARY KEY (id,revision,name), FOREIGN KEY (id,revision) REFERENCES public.turlo_revisions(id,revision)\n"
+    + ");").

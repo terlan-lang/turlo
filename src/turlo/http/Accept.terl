@@ -1,0 +1,75 @@
+/** Choose a supported representation before invoking a typed action. */
+module turlo.http.Accept.
+
+import std.collections.List.
+import std.core.{Int, Option, String}.
+import std.core.Option.{None, Some}.
+import std.http.Request.
+
+/** Higher specificity takes precedence over quality within one offered media type. */
+type Score = {specificity: Int, weight: Int}.
+
+/** Parse thousandths exactly. Invalid weights never grant permission. */
+quality(value: String): Int ->
+    case value {
+        "0" -> 0;
+        "1" -> 1000;
+        _ -> when {
+            Some({whole, digits}) <- value.split_once(".");
+            true <- digits.byte_size() <= 3;
+            true <- digits.byte_size() == digits.length();
+            false <- digits.contains("+") or digits.contains("-") or digits.trim() != digits;
+            Some(n) <- Int.from_string((digits + "000").utf8_slice(0, 3))
+        } else { _ -> 0 };
+        if { whole == "0" -> n; whole == "1" and n == 0 -> 1000; _ -> 0 }
+    }.
+
+/** Turlo offers bare media types. Ignore ranges requiring unsupported parameters. */
+weight(parameters: List[String]): Int ->
+    case parameters {
+        [] -> 1000;
+        [one] -> when {
+            Some({key, value}) <- one.split_once("=");
+            true <- key.trim() == "q"
+        } else { _ -> -1 };
+        quality(value.trim());
+        _ -> -1
+    }.
+
+/** Select the most specific matching range, including explicit zero exclusions. */
+score(ranges: List[String], media: String, wildcard: String, best: Score): Score ->
+    case ranges {
+        [] -> best;
+        [range | rest] ->
+            when { [kind | parameters] <- range.split(";") } else { _ -> score(rest, media, wildcard, best) };
+            let name = kind.trim();
+            let rank = if { name == media -> 3; name == wildcard -> 2; name == "*/*" -> 1; _ -> 0 };
+            let q = weight(parameters);
+            if {
+                rank > 0 and q >= 0 and (rank > best.specificity or (rank == best.specificity and q > best.weight)) ->
+                    score(rest, media, wildcard, {specificity: rank, weight: q});
+                _ -> score(rest, media, wildcard, best)
+            }
+    }.
+
+/** Compare representations by quality, then specificity, then server declaration order. */
+choose(ranges: List[String], offers: List[String], current: Option[String], best: Score): Option[String] ->
+    case offers {
+        [] -> current;
+        [media | rest] ->
+            when { Some({kind, _}) <- media.split_once("/") } else { _ -> choose(ranges, rest, current, best) };
+            let candidate = score(ranges, media, kind + "/*", {specificity: 0, weight: 0});
+            if {
+                candidate.weight > 0 and (candidate.weight > best.weight or
+                    (candidate.weight == best.weight and candidate.specificity > best.specificity)) ->
+                    choose(ranges, rest, Some(media), candidate);
+                _ -> choose(ranges, rest, current, best)
+            }
+    }.
+
+/** Match lowercase media types against Accept, including type wildcards and q weights.
+ * Missing Accept selects the first offer. An empty or unacceptable list yields None.
+ */
+pub preferred(request: Request, offers: List[String]): Option[String] ->
+    let header = case request.header("accept") { None -> "*/*"; Some(value) -> value.lowercase() };
+    choose(header.split(","), offers, None, {specificity: 0, weight: 0}).

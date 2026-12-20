@@ -1,0 +1,268 @@
+#!/usr/bin/env -S terlc run
+/** Test compound cursor comparison and consumption while rows leave the selection. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{NewProduct, ProductChange, ProductDescending, ProductMapper, ProductRecord}.
+import inventory.Warehouse.{NewWarehouse, WarehouseRecord}.
+import inventory.Product.ProductVisitor.
+import inventory.Warehouse.WarehouseVisitor.
+import turlo.database.PostgresSessions.PooledSession.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Result, String, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Keysets.IncompatibleCursor.
+import turlo.orm.Pagination.ChunkConsumer.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+type FailedChange.
+
+/** The read trace excludes values and unrelated writes. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (trace: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(trace.path, event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** Mark each delivered product as processed before requesting another batch. */
+struct ProcessBatch { mapper: ProductMapper, path: String, more: Bool }.
+
+mark(mapper: ProductMapper, rows: List[ProductRecord]): Bool ->
+    case rows {
+        [] -> true;
+        [item | rest] -> when { Ok(_) <- item.update(ProductChange().set_quantity(1), mapper) }
+            else { _ -> false };
+            mark(mapper, rest)
+    }.
+
+impl ChunkConsumer[ProductRecord] for ProcessBatch {
+    (batch: ProcessBatch) consume(items: List[ProductRecord]): Result[Bool, Error] ->
+        let codes = String.concat([item.key.code | item <- items]);
+        when {
+            true <- mark(batch.mapper, items);
+            Ok(_) <- File.append_text(batch.path, "[" + codes + "]")
+        } else { _ -> Err(Error(FailedChange, "Could not process batch")) };
+        Ok(batch.more).
+}.
+
+codes(rows: List[ProductRecord]): String -> String.concat([item.key.code | item <- rows]).
+
+/** A null boundary can be followed by a concrete value or another null. */
+ordered(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let products = Product.bind(pool, "gamma").observing(events);
+    let all = products.query();
+    let sorted = all.order_by_description(true).order_by_quantity().order_by(ProductDescending);
+    let other = Product.bind(pool, "beta").observing(events).query()
+        .order_by_description(true).order_by_quantity().order_by(ProductDescending);
+    when {
+        Ok(first) <- sorted.keyset(1);
+        true <- codes(first.data) == "c";
+        Some(_) <- first.next;
+        Err(scope) <- other.keyset(2, first.next);
+        Err(order) <- all.keyset(2, first.next);
+        Err(_) <- sorted.keyset(0);
+        true <- scope.code == IncompatibleCursor and order.code == IncompatibleCursor;
+        Ok(second) <- sorted.keyset(2, first.next);
+        true <- codes(second.data) == "bd";
+        Some(_) <- second.next;
+        Ok(last) <- sorted.keyset(1, second.next);
+        true <- codes(last.data) == "a";
+        None <- last.next;
+        Ok(trace) <- File.read_text(path)
+    } else { _ -> false };
+    trace.split("\n").length() == 4 and not trace.contains(" OFFSET ") and not trace.contains("count(*)")
+        and trace.contains("description IS NOT NULL") and trace.contains("code < $").
+
+/** Keep sort and key columns hidden and share boundaries with full records. */
+projected(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma");
+    let query = products.observing(QueryEvents().listen(Capture(path = path))).query()
+        .order_by_description(true).order_by_quantity().order_by(ProductDescending);
+    let visible = Product.column_warehouse().and_select(Product.column_quantity());
+    let ranked = query.rank_by([Product.by_code("a")]);
+    when {
+        Err(_) <- query.keyset_projected(0, visible);
+        false <- File.exists(path);
+        Ok(first) <- query.keyset_projected(1, visible);
+        [{"main", 5}] <- first.data;
+        Some(_) <- first.next;
+        Ok(middle) <- query.keyset_projected(2, Product.column_code(), first.next);
+        ["b", "d"] <- middle.data;
+        Ok(back) <- query.keyset_before_projected(1, Product.column_code(), middle.previous);
+        ["c"] <- back.data;
+        Ok(rows) <- products.query().order_by_description(true).order_by_quantity().order_by(ProductDescending).keyset(2, middle.next);
+        true <- codes(rows.data) == "a";
+        Ok(again) <- query.keyset_before_projected(2, visible, rows.previous);
+        [{"main", 5}, {"west", 6}] <- again.data;
+        Ok(top) <- ranked.keyset_projected(1, Product.column_code());
+        ["a"] <- top.data;
+        Err(_) <- query.keyset_projected(2, visible, top.next);
+        Ok(rest) <- ranked.keyset_projected(3, Product.column_code(), top.next);
+        ["c", "b", "d"] <- rest.data;
+        Ok(head) <- ranked.keyset_before_projected(1, Product.column_code(), rest.previous);
+        ["a"] <- head.data;
+        Ok(trace) <- File.read_text(path)
+    } else { _ -> false };
+    trace.split("\n").length() == 8 and not trace.contains("revision") and not trace.contains("backup")
+        and not trace.contains(" OFFSET ") and trace.contains("product_description AS description").
+
+/** Traverse in both directions across nulls and ties without flipping visible rows. */
+backward(pool: Pool, path: String): Bool ->
+    let all = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path))).query();
+    let sorted = all.order_by_description(true).order_by_quantity().order_by(ProductDescending);
+    when {
+        Ok(last) <- sorted.keyset_before(1);
+        true <- codes(last.data) == "a";
+        None <- last.next;
+        Some(_) <- last.previous;
+        Err(order) <- all.keyset_before(1, last.previous);
+        true <- order.code == IncompatibleCursor;
+        Err(_) <- sorted.keyset_before(0);
+        Ok(middle) <- sorted.keyset_before(2, last.previous);
+        true <- codes(middle.data) == "bd";
+        Some(_) <- middle.next;
+        Some(_) <- middle.previous;
+        Ok(first) <- sorted.keyset_before(2, middle.previous);
+        true <- codes(first.data) == "c";
+        None <- first.previous;
+        Ok(again) <- sorted.keyset(2, first.next);
+        true <- codes(again.data) == "bd";
+        Ok(back) <- sorted.keyset_before(1, again.previous);
+        true <- codes(back.data) == "c";
+        Ok(trace) <- File.read_text(path)
+    } else { _ -> false };
+    trace.split("\n").length() == 6 and not trace.contains(" OFFSET ") and not trace.contains("count(*)")
+        and trace.contains("description ASC, quantity DESC, code ASC") and trace.contains("code > $").
+
+ascending(pool: Pool): Bool ->
+    let query = Product.bind(pool, "gamma").query().filter(Product.by_quantity(5)).order_by_description();
+    when {
+        Ok(first) <- query.keyset(1);
+        Ok(second) <- query.keyset(1, first.next);
+        Ok(last) <- query.keyset(1, second.next);
+        None <- last.next;
+        Ok(start) <- query.keyset_before(2, last.previous);
+        true <- codes(start.data) == "ab";
+        None <- start.previous;
+        Ok(empty) <- query.filter(Product.by_code("absent")).keyset_before(1);
+        [] <- empty.data;
+        None <- empty.previous;
+        None <- empty.next
+    } else { _ -> false };
+    codes(first.data) == "a" and codes(second.data) == "b" and codes(last.data) == "c".
+
+/** The continuation retains a quoted text key even after the boundary disappears. */
+deleted_boundary(mapper: ProductMapper, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let selected = mapper.observing(events).query().filter(Product.has_warehouse([Warehouse.by_label("Main")]))
+        .filter(Product.by_quantity(1)).order_by_quantity();
+    when {
+        Ok(first) <- selected.keyset(2);
+        [_, item] <- first.data;
+        true <- item.key.code == "b's";
+        Some(_) <- first.next;
+        Ok(_) <- item.delete(mapper);
+        Ok(last) <- selected.keyset(2, first.next);
+        None <- last.next;
+        Ok(before) <- selected.keyset_before(2, first.next);
+        true <- codes(before.data) == "a";
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    codes(last.data) == "cd" and sql.split("\n").length() == 4
+        and sql.contains("code > $5") and not sql.contains("b's") and not sql.contains(" OFFSET ").
+
+/** Updating earlier matches would shift an offset traversal past the remaining records. */
+changing(pool: Pool, root: String): Bool ->
+    let mapper = Product.bind(pool, "keysets");
+    let events = QueryEvents().listen(Capture(path = root + "/queries"));
+    let pending = mapper.observing(events).query().filter(Product.by_quantity(0));
+    let audit = root + "/processed";
+    let consume = ProcessBatch(mapper = mapper, path = audit, more = true);
+    let stop = ProcessBatch(mapper = mapper, path = audit, more = false);
+    when {
+        Ok(_) <- Warehouse.bind(pool, "keysets").create(NewWarehouse("main", "Main"));
+        Ok(_) <- mapper.create(NewProduct("a", "main"));
+        Ok(_) <- mapper.create(NewProduct("b's", "main"));
+        Ok(_) <- mapper.create(NewProduct("c", "main"));
+        Ok(_) <- mapper.create(NewProduct("d", "main"));
+        Ok(2) <- pending.order_by(ProductDescending).chunk_by_key(2, stop);
+        Ok(2) <- pending.chunk_by_key(1, consume);
+        Ok("[dc][a][b's]") <- File.read_text(audit);
+        Ok(4) <- mapper.query().filter(Product.by_quantity(1)).count();
+        Ok(sql) <- File.read_text(root + "/queries")
+    } else { _ -> false };
+    sql.split("\n").length() == 4 and sql.contains("code > $3") and not sql.contains(" OFFSET ")
+        and deleted_boundary(mapper, root + "/deleted").
+
+/** Record each callback, including the item requesting a stop. */
+record_code(path: String, code: String, more: Bool): Result[Bool, Error] ->
+    when { Ok(_) <- File.append_text(path, code) } else { _ -> Err(Error(FailedChange, "Could not trace row")) };
+    Ok(more).
+
+/** Share one visitor between a server cursor and an exclusive keyset query. */
+individual(pool: Pool, root: String): Bool ->
+    let trace = root + "/individual-sql";
+    let path = root + "/individual-rows";
+    let events = QueryEvents().listen(Capture(path = trace));
+    let query = Product.bind(pool, "gamma").observing(events).query().filter(Product.by_quantity(5));
+    let reverse = query.order_by(ProductDescending);
+    let visitor = ProductVisitor((row: ProductRecord) -> record_code(path, row.key.code, row.key.code != "b"));
+    let reject = ProductVisitor((_row: ProductRecord) -> Err(Error(FailedChange, "stop at first")));
+    let every = ProductVisitor((row: ProductRecord) -> record_code(path, row.key.code, true));
+    let sites = WarehouseVisitor((row: WarehouseRecord) -> record_code(path, row.key.depot, true));
+    when {
+        Err(_) <- query.each_by_key(0, visitor);
+        false <- File.exists(trace);
+        Ok(2) <- query.each_by_key(3, visitor);
+        Ok("ab") <- File.read_text(path);
+        Ok(2) <- reverse.each_by_key(1, visitor);
+        Ok("abcb") <- File.read_text(path);
+        Err(Error {code: FailedChange, message: _}) <- reverse.each_by_key(2, reject);
+        Ok(0) <- query.filter(Product.by_project("beta")).each_by_key(2, reject);
+        Ok(3) <- reverse.each_by_key(2, every);
+        Ok("abcbcba") <- File.read_text(path);
+        Ok(sql) <- File.read_text(trace);
+        true <- sql.split("\n").length() == 8 and sql.contains("code < $3") and not sql.contains(" OFFSET ");
+        Ok(2) <- Product.stream_in(PooledSession(pool), "gamma", visitor, size = 2, predicates = [Product.by_quantity(5)]);
+        Ok(2) <- Warehouse.bind(pool, "gamma").query().each_by_key(1, sites);
+        Ok("abcbcbaabmainwest") <- File.read_text(path)
+    } else { _ -> false };
+    true.
+
+/** Continue past an entire descending page even after each row leaves the selection. */
+descending(pool: Pool, root: String): Bool ->
+    let mapper = Product.bind(pool, "descending");
+    let path = root + "/descending";
+    let batches = ProcessBatch(mapper = mapper, path = path, more = true);
+    let pending = mapper.query().filter(Product.by_quantity(0)).order_by(ProductDescending);
+    when {
+        Ok(_) <- Warehouse.bind(pool, "descending").create(NewWarehouse("main", "Main"));
+        Ok(5) <- Product.insert_many_in(PooledSession(pool), "descending",
+            [NewProduct(code, "main") | code <- ["a", "b", "c", "d", "e"]]);
+        Ok(5) <- pending.chunk_by_key(2, batches);
+        Ok("[ed][cb][a]") <- File.read_text(path);
+        Ok(0) <- pending.count()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-keysets")
+    } else { _ -> false };
+    let passed = projected(pool, root + "/projection") and ordered(pool, root + "/trace") and backward(pool, root + "/reverse") and ascending(pool)
+        and changing(pool, root) and individual(pool, root) and descending(pool, root);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Bidirectional compound keysets, null placement, scoped continuations and mutable filtered batches passed").

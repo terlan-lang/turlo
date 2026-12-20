@@ -1,0 +1,24 @@
+#!/usr/bin/env -S terlc run
+/** Emit the standard PostgreSQL accounts and notification schema through migrate generate. */
+import std.io.Console.println.
+
+println("-- +terlan Up\n"
+    + "CREATE TABLE public.accounts (\n"
+    + "    email text PRIMARY KEY, verified boolean NOT NULL DEFAULT false, password_hash text NOT NULL,\n"
+    + "    session_epoch bigint NOT NULL DEFAULT 0, verify_digest text, verify_until timestamptz,\n"
+    + "    reset_digest text, reset_until timestamptz\n"
+    + ");\n"
+    + "CREATE FUNCTION public.turlo_invalidate_address() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+    + "BEGIN\n"
+    + "    NEW.verified := false; NEW.verify_digest := NULL; NEW.verify_until := NULL;\n"
+    + "    NEW.reset_digest := NULL; NEW.reset_until := NULL; NEW.session_epoch := OLD.session_epoch + 1;\n"
+    + "    RETURN NEW;\n"
+    + "END $$;\n"
+    + "CREATE TRIGGER address_changed BEFORE UPDATE OF email ON public.accounts\n"
+    + "    FOR EACH ROW WHEN (OLD.email IS DISTINCT FROM NEW.email) EXECUTE FUNCTION public.turlo_invalidate_address();\n"
+    + "CREATE TABLE public.turlo_account_notifications (\n"
+    + "    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, source text NOT NULL, email text NOT NULL,\n"
+    + "    verification boolean NOT NULL, lifetime bigint NOT NULL CHECK (lifetime > 0),\n"
+    + "    attempts integer NOT NULL DEFAULT 0, ready_at timestamptz NOT NULL DEFAULT clock_timestamp()\n"
+    + ");\n"
+    + "CREATE INDEX turlo_account_pending ON public.turlo_account_notifications (source,id) WHERE attempts < 3;").

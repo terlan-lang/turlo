@@ -1,0 +1,5 @@
+/** Shared typed SQL results for product and warehouse lookups. */
+module inventory.ReportRows.
+
+/** A local product code and one selected value. Use Option for a nullable value. */
+pub struct Entry[T] { code: String, value: T }.

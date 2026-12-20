@@ -1,0 +1,30 @@
+
+/** Append a bound exclusive key after the current scope and filters. */
+cursor_conditions(plan: Conditions, comparison: String, cursor: Cursor): Conditions ->
+    case cursor.boundary() {
+        None -> plan;
+        Some(id) -> {sql: plan.sql + " AND __KEY_COLUMN__" + comparison + (plan.params.length() + 1).to_string(),
+            params: plan.params.concat([Json.int(id)])}
+    }.
+
+/** Fetch one cursor window plus a lookahead row. The key must be a positive
+ * integer. The boundary row need not still exist. Pass the rows to Cursor.window
+ * after projecting them into the application's response type. Additional
+ * sort columns require a compound cursor and return InvalidPageResult.
+ */
+pub (builder: __MODEL__Query) seek(cursor: Cursor): Result[List[__MODEL__Record], Error] ->
+    when { true <- builder.#sorts.is_empty() }
+    else { _ -> Err(Error(InvalidPageResult, "Integer cursors require key ordering")) };
+    let selection = builder.#selection;
+    let mapper = selection.scope;
+    let plan = conditions(selection.predicates, {sql: "", params: [Json.encode(mapper.#scope)]});
+    let direction = case selection.order { __MODEL__Ascending -> " ASC"; __MODEL__Descending -> " DESC" };
+    let reverse = case selection.order { __MODEL__Ascending -> " DESC"; __MODEL__Descending -> " ASC" };
+    let comparison = case selection.order { __MODEL__Ascending -> " > $"; __MODEL__Descending -> " < $" };
+    let next = cursor_conditions(plan, comparison, cursor);
+    let statement = "SELECT windowed.*, true AS __present FROM (SELECT __RETURNING__ FROM public.__TABLE__ WHERE __SCOPE_COLUMN__ = $1"
+        + next.sql + " ORDER BY __KEY_COLUMN__" + direction + " LIMIT $" + (next.params.length() + 1).to_string()
+        + ") windowed ORDER BY __KEY__" + reverse;
+    when { Ok(rows) <- mapper.#events.rows(mapper.#target, statement, next.params.concat([Json.int(cursor.fetch_limit())])) }
+    else { Err(error) -> Err(error) };
+    page_rows(rows, []).

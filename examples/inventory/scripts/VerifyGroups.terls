@@ -1,0 +1,222 @@
+#!/usr/bin/env -S terlc run
+/** Exercise grouped summaries and inspect the single scoped PostgreSQL statement. */
+import inventory.{Product, Warehouse, Profile}.
+import inventory.Profile.NewProfile.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+import turlo.orm.Having.InvalidGroupKey.
+
+/** Retain statement shape and parameter count without recording bound values. */
+struct Trace { path: String }.
+
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** The count threshold must follow the scoped and related row filters. */
+statement(pool: Pool, path: String): Bool ->
+    let trace = QueryEvents().listen(Trace(path = path));
+    let query = Product.bind(pool, "gamma").observing(trace).query().order_by_quantity(true)
+        .filter(Product.by_quantity(5)).filter(Product.has_warehouse([Warehouse.by_label("Central")]));
+    let groups = query.group_by(Product.column_warehouse()).having_count_at_least(2);
+    when {
+        Ok([result]) <- groups.sum_quantity();
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    result.key == "main" and result.count == 2 and result.value == Some(10)
+        and sql.split("\n").length() == 2 and sql.starts_with("4 SELECT warehouse AS warehouse, count(*) AS __total")
+        and sql.contains("sum(quantity)::bigint AS __value")
+        and sql.contains(" GROUP BY warehouse HAVING count(*) >= $4 ORDER BY warehouse DESC")
+        and not sql.contains("Central") and not sql.contains("gamma") and not sql.contains("ORDER BY quantity").
+
+summaries(pool: Pool): Bool ->
+    let query = Product.bind(pool, "gamma").query();
+    let groups = query.group_by(Product.column_warehouse());
+    let filtered = query.filter(Product.by_quantity(5)).group_by(Product.column_warehouse());
+    when {
+        Ok([a, b]) <- groups.sum_quantity();
+        true <- a.key == "main" and a.value == Some(10) and a.count == 2;
+        true <- b.key == "west" and b.value == Some(11) and b.count == 2;
+        Ok([c, d]) <- groups.avg_quantity();
+        true <- c.value == Some(5.0) and d.value == Some(5.5);
+        Ok([e, f]) <- groups.min_description();
+        true <- e.value == None and e.count == 2 and f.value == Some("");
+        Ok([g]) <- filtered.having_count_at_least(2).count();
+        true <- g.key == "main" and g.count == 2;
+        Ok([_, _]) <- filtered.count();
+        Ok([]) <- filtered.having_count_at_least(3).max_quantity();
+        Ok([]) <- query.filter(Product.by_project("beta")).group_by(Product.column_warehouse()).count();
+        Ok([one, other]) <- query.group_by(Product.column_description()).count()
+    } else { _ -> false };
+    one.key == Some("") and one.count == 1 and other.key == None and other.count == 3.
+
+/** A key outside the projection fails before SQL. All remaining operands bind in order. */
+conditions(pool: Pool, path: String): Bool ->
+    let trace = QueryEvents().listen(Trace(path = path));
+    let base = Product.bind(pool, "gamma").observing(trace).query().filter(Product.by_quantity(5));
+    let groups = base.group_by(Product.column_warehouse()).having_count_at_least(2);
+    let quantity = Product.field_quantity();
+    let warehouse = Product.field_warehouse().group_key();
+    let enough = quantity.sum().at_least(10).and_having(warehouse.not_equal_to("west"));
+    let invalid = Product.field_description().group_key().is_null();
+    when {
+        Err(reason) <- groups.having(enough.or_having(invalid)).count();
+        true <- reason.code == InvalidGroupKey;
+        Ok([main]) <- groups.having(enough).or_having(warehouse.equal_to("west")).count();
+        true <- main.key == "main" and main.count == 2;
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.split("\n").length() == 2 and sql.starts_with("6 SELECT ")
+        and sql.contains("HAVING count(*) >= $3 AND ((sum((quantity)::numeric) >= $4::bigint AND warehouse <> $5) OR warehouse = $6)")
+        and not sql.contains("west") and not sql.contains("gamma").
+
+/** Filter on a different measure from the result, including nullable aggregate inputs. */
+measures(pool: Pool): Bool ->
+    let query = Product.bind(pool, "gamma").query();
+    let groups = query.group_by(Product.column_warehouse());
+    let quantity = Product.field_quantity();
+    let text = Product.field_description();
+    let two = Product.row_count().equal_to(2);
+    let larger = quantity.average().greater_than(5.25);
+    let repeated = quantity.count_distinct().less_than(2);
+    let extrema = quantity.minimum().at_most(5).and_having(quantity.maximum().equal_to(6));
+    when {
+        Ok([west]) <- groups.having(two).having(larger).sum_quantity();
+        true <- west.key == "west" and west.value == Some(11);
+        Ok([main]) <- groups.having(repeated).having(text.count().equal_to(0)).count();
+        true <- main.key == "main";
+        Ok([single]) <- groups.having(extrema).having(text.maximum().is_not_null()).count();
+        true <- single.key == "west";
+        Ok([empty]) <- groups.having(text.minimum().is_null()).count();
+        true <- empty.key == "main";
+        Ok([_, _]) <- groups.having(larger.or_having(repeated)).count();
+        Ok([]) <- groups.having(larger).having(repeated).count();
+        Ok([_, _]) <- groups.count();
+        Ok([alias]) <- Warehouse.bind(pool, "gamma").query().group_by(Warehouse.column_label())
+            .having(Warehouse.field_label().group_key().equal_to("Annex")).count();
+        true <- alias.key == "Annex";
+        Ok([pair]) <- query.group_by(Product.column_warehouse().and_select(Product.column_quantity()))
+            .having(quantity.group_key().equal_to(5)).having(two).count()
+    } else { _ -> false };
+    pair.key == {"main", 5}.
+
+label(pair: {String, Int}): String ->
+    let {place, quantity} = pair;
+    place + "-" + quantity.to_string().
+
+compound(pool: Pool): Bool ->
+    let key = Product.column_warehouse().and_select(Product.column_quantity()).map(label);
+    let query = Product.bind(pool, "gamma").query();
+    let repeated = Product.column_warehouse().and_select(Product.column_warehouse());
+    when {
+        Ok([a, b, c]) <- query.group_by(key).count();
+        Ok([d, e]) <- query.group_by(repeated).max_quantity();
+        Ok([alias, _]) <- Warehouse.bind(pool, "gamma").query().group_by(Warehouse.column_label()).count()
+    } else { _ -> false };
+    a.key == "main-5" and a.count == 2 and b.key == "west-5" and c.key == "west-6"
+        and d.key == {"main", "main"} and e.value == Some(6) and alias.key == "Annex".
+
+/** Keep the first occurrence in query order, even when the sort column is hidden. */
+unique_values(pool: Pool, path: String): Bool ->
+    let query = Product.bind(pool, "gamma").query();
+    let location = Product.column_warehouse();
+    let description = Product.column_description();
+    let pair = location.and_select(Product.column_quantity()).map(label);
+    let positive = Product.column_quantity().map((quantity: Int) -> quantity > 0);
+    let absent = query.filter(Product.by_project("beta"));
+    let trace = QueryEvents().listen(Trace(path = path));
+    let watched = Product.bind(pool, "gamma").observing(trace).query().order_by_warehouse()
+        .filter(Product.by_quantity(5));
+    when {
+        Ok(["west", "main"]) <- query.distinct(location);
+        Ok(["main", "west"]) <- query.order_by_warehouse().distinct(location);
+        Ok(["west-6", "west-5", "main-5"]) <- query.order_by_quantity(true).distinct(pair);
+        Ok(3) <- query.count_distinct(pair);
+        Ok([true, true]) <- query.distinct(positive);
+        Ok(2) <- query.count_distinct(positive);
+        Ok([{"west", "west"}, {"main", "main"}]) <- query.distinct(location.and_select(location));
+        Ok(2) <- query.count_distinct(location.and_select(location));
+        Ok([Some(""), None]) <- query.distinct(description);
+        Ok(1) <- query.count_distinct(description);
+        Ok(0) <- query.filter(Product.by_description(None)).count_distinct(description);
+        Ok(3) <- query.count_distinct(location.and_select(description));
+        Ok(3) <- query.count_distinct(description.and_select(Product.column_backup()));
+        Ok([]) <- absent.distinct(location);
+        Ok(0) <- absent.count_distinct(location);
+        Ok(["Central", "Annex"]) <- Warehouse.bind(pool, "gamma").query().distinct(Warehouse.column_label());
+        Ok([None, Some("")]) <- watched.distinct(description);
+        Ok(1) <- watched.count_distinct(description);
+        Ok(sql) <- File.read_text(path);
+        [selected, counted, ""] <- sql.split("\n")
+    } else { _ -> false };
+    selected.starts_with("2 SELECT description, __null_description FROM (SELECT product_description AS description")
+        and selected.contains("ORDER BY warehouse ASC, code ASC")
+        and selected.contains("GROUP BY description, __null_description")
+        and counted == "2 SELECT count(DISTINCT (product_description)) AS __value FROM public.products WHERE project = $1 AND quantity IS NOT DISTINCT FROM $2".
+
+/** Repeated child matches qualify each parent once before paging or projecting. */
+unique_parents(pool: Pool): Bool ->
+    let places = Product.field_warehouse().values([Product.by_quantity(5)]);
+    let matching = Warehouse.field_depot().in_set(places);
+    let query = Warehouse.bind(pool, "gamma").query().filter(matching);
+    when {
+        Ok(["main", "west"]) <- query.select(Warehouse.column_depot());
+        Ok(2) <- query.count();
+        Ok(0) <- Warehouse.bind(pool, "beta").query().filter(matching).count()
+    } else { _ -> false };
+    true.
+
+documents(pool: Pool): Bool ->
+    let profiles = Profile.bind(pool, "groups");
+    let groups = profiles.query().group_by(Profile.column_notes());
+    let notes = Profile.field_notes().group_key();
+    when {
+        Ok(_) <- profiles.create(NewProfile("a", Json.object()).with_notes(Some(Json.null())));
+        Ok(_) <- profiles.create(NewProfile("b", Json.object()).with_notes(None));
+        Ok(_) <- profiles.create(NewProfile("c", Json.object()).with_notes(Some(Json.null())));
+        Ok([Some(document), None]) <- profiles.query().distinct(Profile.column_notes());
+        true <- document.is_null();
+        Ok(1) <- profiles.query().count_distinct(Profile.column_notes());
+        Ok(1) <- profiles.query().count_distinct(Profile.column_settings());
+        Ok(["private"]) <- profiles.query().distinct(Profile.column_visibility());
+        Ok([json_null]) <- groups.having(notes.equal_to(Json.null())).count();
+        Some(item) <- json_null.key;
+        true <- item.is_null() and json_null.count == 2;
+        Ok([sql_null]) <- groups.having(notes.is_null()).count();
+        true <- sql_null.key == None and sql_null.count == 1;
+        Ok([private]) <- profiles.query().group_by(Profile.column_visibility())
+            .having(Profile.field_visibility().group_key().equal_to("private")).count();
+        true <- private.count == 3;
+        Ok([present, absent]) <- profiles.query().group_by(Profile.column_notes()).count();
+        Some(value) <- present.key;
+        None <- absent.key;
+        Ok([visibility]) <- profiles.query().group_by(Profile.column_visibility()).count()
+    } else { _ -> false };
+    value.is_null() and present.count == 2 and absent.count == 1
+        and visibility.key == "private" and visibility.count == 3.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-groups")
+    } else { _ -> false };
+    let passed = statement(pool, root + "/sql") and summaries(pool) and compound(pool) and documents(pool)
+        and unique_values(pool, root + "/distinct") and unique_parents(pool)
+        and conditions(pool, root + "/having") and measures(pool);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Distinct rows, counts, unique parents, scoped grouping, HAVING, compound keys, aliases and JSON null groups passed").

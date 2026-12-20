@@ -1,0 +1,132 @@
+/** Describe mounted Turlo routes and JSON contracts as an OpenAPI 3.1 document. */
+module turlo.http.OpenApi.
+
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.data.Json.
+import turlo.routing.Routes.{Route, RouteSet}.
+
+/** Insert the supplied operation fields into a fresh JSON builder. */
+copy_fields(source: Json, keys: List[String], target: Json): Json ->
+    case keys {
+        [] -> target;
+        [key | rest] -> case source.get(key) {
+            Ok(value) -> copy_fields(source, rest, target.put(key, value));
+            Err(_) -> copy_fields(source, rest, target)
+        }
+    }.
+
+/** Snapshot mutable operation metadata before a route adds its own response entries.
+ * A shared base operation can then be reused for another route.
+ */
+pub copy_operation(operation: Json): Json ->
+    case operation.keys() {
+        Ok(keys) -> copy_fields(operation, keys, Json.object());
+        Err(_) -> Json.object()
+    }.
+
+/** Convert colon captures and constrained parameters to OpenAPI templates, preserving
+ * literal suffixes.
+ */
+path_segments(segments: List[String]): List[String] ->
+    case segments {
+        [] -> [];
+        [part | rest] ->
+            let segment =
+                if {
+                    part.starts_with(":") ->
+                        let capture = part.utf8_slice(1, part.byte_size() - 1);
+                        case capture.split_once(".") {
+                            Some({name, suffix}) -> "{" + name + "}." + suffix;
+                            None -> "{" + capture + "}"
+                        };
+                    part.starts_with("{") and part.ends_with("}") ->
+                        case part.utf8_slice(1, part.byte_size() - 2).split(":") {
+                            [name, _] -> "{" + name + "}";
+                            _ -> part
+                        };
+                    _ -> part
+                };
+            [segment | path_segments(rest)]
+    }.
+
+/** Merge route descriptions into a Paths Object. Ordinary routes use path templates.
+ * Catch-all and fallback routes retain their patterns in Turlo extensions. A later operation
+ * replaces the same path and method.
+ */
+pub paths(paths: Json, routes: RouteSet): Json -> route_paths(paths, routes.entries).
+
+/** Append one nonstandard pattern, method, name and operation to the named extension array. */
+extended_route(paths: Json, key: String, route: Route): Json ->
+    let entries = case paths.get(key) { Ok(existing) -> existing; Err(_) -> Json.array() };
+    let describe = route.describe;
+    paths.put(key, entries.push({
+        pattern: route.path,
+        method: route.method_name().lowercase(),
+        name: route.name,
+        operation: describe(),
+    })).
+
+/** Traverse routes in declaration order. Merge ordinary methods by path and keep catch-all
+ * and fallback entries in separate extension arrays.
+ */
+route_paths(paths: Json, routes: List[Route]): Json ->
+    case routes {
+        [] -> paths;
+        [route | rest] ->
+            let next = if {
+                route.path == "*" -> extended_route(paths, "x-turlo-fallbacks", route);
+                route.path.ends_with("/*") or route.path.ends_with("/*/") ->
+                    extended_route(paths, "x-turlo-catch-all", route);
+                _ ->
+                    let path = String.join(path_segments(route.path.split("/")), "/");
+                    let item = case paths.get(path) {
+                        Ok(existing) -> existing;
+                        Err(_) -> Json.object()
+                    };
+                    let describe = route.describe;
+                    paths.put(path, item.put(route.method_name().lowercase(), describe()))
+            };
+            route_paths(next, rest)
+    }.
+
+/** Assemble an OpenAPI 3.1.0 document from application metadata, a Paths Object and reusable
+ * components. The version argument describes the application API.
+ */
+pub document(title: String, version: String, paths: Json, components: Json): Json ->
+    Json.encode(
+        {
+            openapi: "3.1.0",
+            info: {title: title, version: version},
+            paths: paths,
+            components: components,
+        },
+    ).
+
+/** Build a schema with the supplied OpenAPI type name. The caller chooses a valid schema
+ * type.
+ */
+pub typed(kind: String): Json ->
+    Json.object().put("type", kind).
+
+/** Describe an object with the supplied property schemas and required names. Extra
+ * properties remain allowed.
+ */
+pub object_schema(properties: Json, required: List[String]): Json ->
+    typed("object").put("properties", properties).put("required", required).
+
+/** Wrap a schema in the application/json media type entry for a request or response. */
+pub content(schema: Json): Json ->
+    Json.object().put("application/json", {schema: schema}).
+
+/** Describe a JSON response with a human-readable description and body schema. The caller
+ * supplies its status key.
+ */
+pub response(description: String, schema: Json): Json ->
+    Json.encode({description: description, content: content(schema)}).
+
+/** Constrain a string schema to the supplied values. Supply at least one permitted value. */
+pub string_enum(values: List[String]): Json ->
+    typed("string").put("enum", values).

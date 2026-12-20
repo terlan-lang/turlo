@@ -1,0 +1,19 @@
+/** Mark matching products without filtering the inventory list. */
+module inventory.StockFlags.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+
+/** A missing description never matches the pattern, even a wildcard. */
+pub struct Flags { code: String, stocked: Bool, matches: Bool, missing: Bool }.
+
+/** Return one set of display flags per product in the authorized project. */
+pub flags(project: String, threshold: Int, pattern: String, enabled: Bool): Result[List[Flags], Error] ->
+    sql[Flags] {
+        SELECT code, quantity >= ${threshold} AS stocked,
+               ${enabled} AND (product_description LIKE ${pattern}) IS TRUE AS matches,
+               product_description IS NULL AS missing
+        FROM products
+        WHERE project = ${project}
+        ORDER BY code
+    }.

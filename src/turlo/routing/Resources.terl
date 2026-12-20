@@ -1,0 +1,155 @@
+/** Build named JSON resource routes for dispatch, URL generation and OpenAPI. */
+module turlo.routing.Resources.
+
+import std.data.Json.
+import std.collections.List.
+import std.core.Result.{Err, Ok}.
+import std.core.Result.
+import std.http.{Request, Response, Router}.
+import std.http.Router.{Continue, Middleware, Respond}.
+import turlo.routing.Middleware.RequestFilter.
+import turlo.routing.Routes.UnknownRoute.
+import turlo.routing.Routes.{Route, RouteSet, Get, Post, Put, Patch, Delete}.
+
+/** One action-specific check in registration order. */
+type Admission = { name: String, inspect: Middleware }.
+
+/** A resource exposes only the actions explicitly added to it. Names have the
+ * form prefix.action. Each action keeps its own handler and deferred contract.
+ */
+pub struct Resource { #name: String, #member: String, #routes: RouteSet, #filters: List[Admission] }.
+
+/** Begin a collection with one path parameter for its members. */
+pub constructor Resource {
+    /** Supply the route name prefix and optionally the member parameter without a colon. */
+    (name: String, parameter: String = "id"): Resource ->
+        Resource { #name: name, #member: "/:" + parameter, #routes: RouteSet(), #filters: [] }
+}.
+
+/** Append a fully described route without changing previously composed resources. */
+append(resource: Resource, action: String, route: Route): Resource ->
+    Resource { #name: resource.#name, #member: resource.#member,
+        #filters: resource.#filters, #routes: resource.#routes.add(route.named(resource.#name + "." + action)) }.
+
+/** List the collection with GET. */
+pub (resource: Resource) index(handler: (Request) -> Response, describe: () -> Json): Resource ->
+    append(resource, "index", Route(Get, "/", handler, describe)).
+
+/** Create a member with POST on the collection. */
+pub (resource: Resource) store(handler: (Request) -> Response, describe: () -> Json): Resource ->
+    append(resource, "store", Route(Post, "/", handler, describe)).
+
+/** Fetch one member with GET. */
+pub (resource: Resource) show(handler: (Request) -> Response, describe: () -> Json): Resource ->
+    append(resource, "show", Route(Get, resource.#member, handler, describe)).
+
+/** Edit a member with PATCH. The optional action name preserves existing reverse URLs. */
+pub (resource: Resource) update(handler: (Request) -> Response, describe: () -> Json, action: String = "update"): Resource ->
+    append(resource, action, Route(Patch, resource.#member, handler, describe)).
+
+/** Replace a member with PUT. Distinct names allow both PUT and PATCH on the same path. */
+pub (resource: Resource) replace(handler: (Request) -> Response, describe: () -> Json): Resource ->
+    append(resource, "replace", Route(Put, resource.#member, handler, describe)).
+
+/** Remove one member with DELETE. */
+pub (resource: Resource) destroy(handler: (Request) -> Response, describe: () -> Json): Resource ->
+    append(resource, "destroy", Route(Delete, resource.#member, handler, describe)).
+
+/** Resolve an action without executing its handler. */
+matching(routes: RouteSet, name: String): List[Route] ->
+    [route | route <- routes.entries, route.name == name].
+
+/** Retain the original route set when no filters apply. */
+protected_routes(routes: RouteSet, filters: List[Admission]): RouteSet ->
+    when { false <- filters.is_empty() } else { _ -> routes };
+    RouteSet([protected_route(route, filters) | route <- routes.entries]).
+
+/** Restrict a declared action by its short name. An unknown action returns
+ * an error so a misspelling cannot silently expose an endpoint. */
+pub (resource: Resource) filter(action: String, guard: RequestFilter): Result[Resource, UnknownRoute] ->
+    let check = middleware(guard);
+    let name = resource.#name + "." + action;
+    let matches = matching(resource.#routes, name);
+    when { false <- matches.is_empty() } else { _ -> Err(UnknownRoute(name = name)) };
+    Ok(Resource { #name: resource.#name, #member: resource.#member, #routes: resource.#routes,
+        #filters: resource.#filters.concat([{name: name, inspect: check}]) }).
+
+/** Adapt a typed request filter to the standard middleware callback. */
+middleware(guard: RequestFilter): Middleware ->
+    (request: Request) -> guard.inspect(request).
+
+/** Only wrap the selected handlers. Keep their names and descriptions intact. */
+protected_route(route: Route, filters: List[Admission]): Route ->
+    let checks = [item.inspect | item <- filters, item.name == route.name];
+    when { false <- checks.is_empty() } else { _ -> route };
+    Route(route.method, route.path, filtered_handler(route.handler, checks), route.describe).named(route.name).
+
+/** Pass admitted requests to the original handler. */
+filtered_handler(handle: (Request) -> Response, checks: List[Middleware]): (Request) -> Response ->
+    (request: Request) -> case Router.run_request_pipeline(checks, request) {
+        Continue -> handle(request);
+        Respond(response) -> response
+    }.
+
+/** A resource identified by its parent, with no collection index or member key. */
+pub struct Singleton { #actions: Resource }.
+
+/** Begin a singleton with a route name prefix. */
+pub constructor Singleton {
+    /** Member operations share the mount path itself. */
+    (name: String): Singleton ->
+        Singleton { #actions: Resource { #name: name, #member: "/", #routes: RouteSet(), #filters: [] } }
+}.
+
+/** Display the creation form at GET /create relative to the singleton. */
+pub (item: Singleton) create(handler: (Request) -> Response, describe: () -> Json): Singleton ->
+    Singleton { #actions: append(item.#actions, "create", Route(Get, "/create", handler, describe)) }.
+
+/** Create the singleton with POST. */
+pub (item: Singleton) store(handler: (Request) -> Response, describe: () -> Json): Singleton ->
+    Singleton { #actions: item.#actions.store(handler, describe) }.
+
+/** Retrieve the current singleton with GET. */
+pub (item: Singleton) show(handler: (Request) -> Response, describe: () -> Json): Singleton ->
+    Singleton { #actions: item.#actions.show(handler, describe) }.
+
+/** Display the edit form at GET /edit relative to the singleton. */
+pub (item: Singleton) edit(handler: (Request) -> Response, describe: () -> Json): Singleton ->
+    Singleton { #actions: append(item.#actions, "edit", Route(Get, "/edit", handler, describe)) }.
+
+/** Apply partial changes with PATCH. */
+pub (item: Singleton) update(handler: (Request) -> Response, describe: () -> Json): Singleton ->
+    Singleton { #actions: item.#actions.update(handler, describe) }.
+
+/** Replace the singleton with PUT under its own reverse route name. */
+pub (item: Singleton) replace(handler: (Request) -> Response, describe: () -> Json): Singleton ->
+    Singleton { #actions: item.#actions.replace(handler, describe) }.
+
+/** Delete the current singleton with DELETE. */
+pub (item: Singleton) destroy(handler: (Request) -> Response, describe: () -> Json): Singleton ->
+    Singleton { #actions: item.#actions.destroy(handler, describe) }.
+
+/** Apply a request filter to an existing singleton action, in registration order. */
+pub (item: Singleton) filter(action: String, guard: RequestFilter): Result[Singleton, UnknownRoute] ->
+    case item.#actions.filter(action, guard) {
+        Err(error) -> Err(error);
+        Ok(actions) -> Ok(Singleton { #actions: actions })
+    }.
+
+/** Compose resource declarations with ordinary route groups. */
+pub trait ResourceRoutes[Routes] {
+    /** Append the declared actions under a collection path, retaining any parent parameters. */
+    (routes: Routes) resource(path: String, actions: Resource): Routes.
+    /** Append actions at a parent-scoped path without a member parameter. */
+    (routes: Routes) singleton(path: String, item: Singleton): Routes.
+}.
+
+/** Expand a resource into ordinary routes without invoking handlers or descriptions. */
+pub impl ResourceRoutes for RouteSet {
+    /** Prefix paths once and retain action order and fully qualified names. */
+    (routes: RouteSet) resource(path: String, actions: Resource): RouteSet ->
+        routes.group(path, protected_routes(actions.#routes, actions.#filters)).
+    /** Use the same dispatch and description pipeline as collections. */
+    (routes: RouteSet) singleton(path: String, item: Singleton): RouteSet ->
+        routes.resource(path, item.#actions).
+}.

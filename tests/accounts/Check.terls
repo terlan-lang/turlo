@@ -1,0 +1,189 @@
+#!/usr/bin/env -S terlc run
+import members.Database.
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Password.
+import std.data.Json.
+import std.db.Postgres.{Pool, Row, transaction}.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Environment, Process}.
+import std.vm.Message.
+import std.vm.Process.{current, receive, send}.
+import turlo.http.OpenApi.
+import turlo.auth.PostgresAccounts.{Accounts, LostNotification}.
+import turlo.database.PostgresSessions.PooledSession.
+import turlo.auth.AccountFlows.{Challenge, ChallengeQueue, Flows}.
+import turlo.orm.Locks.{RowLock, ForUpdate}.
+import turlo.orm.ReadModels.{Relation, ScopedUpdates}.
+import turlo.auth.Identity.Guard.
+import turlo.auth.Recovery.{Mailer, Purpose, EmailVerification, PasswordReset, Recovery}.
+
+type TestInbox.
+type NoDelivery.
+type Pending.
+
+/** Force the lease to expire without sleeping or altering any other queue. */
+release(pool: Pool, email: String, attempt: Int): Bool ->
+    let table = Relation[Pending]("turlo_account_notifications");
+    let current = table.scoped(table.text("email").equal_to(email)).filter(table.integer("attempts").equal_to(attempt));
+    current.update(pool, [table.timestamp("ready_at").schedule_after_seconds(-1)]) == Ok(1).
+
+/** Simulate a slow first delivery. Another worker takes over and fails to send. */
+struct SlowDelivery { pool: Pool, worker: Accounts }.
+impl Mailer for SlowDelivery {
+    (mail: SlowDelivery) deliver(email: String, purpose: Purpose, token: String): Result[Unit, Error] ->
+        when {
+            true <- release(mail.pool, email, 1);
+            Err(Error {code: NoDelivery, message: _}) <- mail.worker.deliver_next(NoDelivery)
+        } else { _ -> Err(Error(NoDelivery, "Second worker failed to take over")) };
+        Ok(Unit).
+}.
+
+impl Mailer for TestInbox {
+    (mail: TestInbox) deliver(email: String, purpose: Purpose, token: String): Result[Unit, Error] ->
+        assert(email == "ann@example.test");
+        let label = case purpose { EmailVerification -> "verify"; PasswordReset -> "reset" };
+        _ <- send[String](current[String](), Message.wrap[String](label + ":" + token));
+        Ok(Unit).
+}.
+
+impl Mailer for NoDelivery {
+    (mail: NoDelivery) deliver(email: String, purpose: Purpose, token: String): Result[Unit, Error] ->
+        Err(Error(NoDelivery, "private transport failure")).
+}.
+
+take(expected: String): String ->
+    let text = Message.unwrap[String](receive[String]());
+    when { Some({label, token}) <- text.split_once(":"); true <- label == expected }
+    else { _ -> "" };
+    token.
+
+/** A worker skips a locked row and cannot claim another provider's queue.
+ * The first worker cannot acknowledge a replacement delivery. */
+leases(store: Accounts, pool: Pool, url: String): Bool ->
+    let email = "ann@example.test";
+    let missing = "waiting@example.test";
+    let reset = Challenge(request = Recovery(email = email, seconds = 60), purpose = PasswordReset);
+    let table = Relation[Pending]("turlo_account_notifications");
+    let waiting = table.scoped(table.text("email").equal_to(missing));
+    when {
+        Ok(owner) <- Database.connect_default(url);
+        Ok(other) <- Accounts(PooledSession(owner), Database.connect_default, "other_accounts");
+        Ok(worker) <- Accounts(PooledSession(owner), Database.connect_default);
+        Ok(_) <- store.enqueue(Challenge(request = Recovery(email = missing, seconds = 60), purpose = PasswordReset));
+        Ok(_) <- store.enqueue(reset);
+        Ok(false) <- other.deliver_next(NoDelivery);
+        Ok(_) <- transaction[Unit](owner, (connection) ->
+            when {
+                Ok(Some(_)) <- table.fields(["id"]).first_locked(RowLock(connection, ForUpdate), waiting, (row: Row) -> row.int("id"));
+                Ok(true) <- store.deliver_next(TestInbox);
+                Ok(false) <- store.deliver_next(NoDelivery)
+            } else { Err(reason) -> Err(reason); _ -> Err(Error(NoDelivery, "Locked notification was not skipped")) };
+            Ok(Unit));
+        false <- take("reset").is_empty();
+        Ok(true) <- worker.deliver_next(NoDelivery);
+        Ok(_) <- store.enqueue(reset);
+        Err(Error {code: LostNotification, message: _}) <- store.deliver_next(SlowDelivery(pool = owner, worker = worker));
+        Ok(false) <- store.deliver_next(NoDelivery);
+        true <- release(pool, email, 2);
+        Err(Error {code: NoDelivery, message: _}) <- worker.deliver_next(NoDelivery);
+        true <- release(pool, email, 3);
+        Ok(false) <- store.deliver_next(NoDelivery);
+        true <- release(pool, email, 3)
+    } else { Err(reason) -> _ <- eprintln(reason.message); false; _ -> false };
+    true.
+
+struct Client { base: String, cookie: String, csrf: String }.
+struct Reply { code: String, data: String, cookie: String }.
+
+cookie(lines: List[String]): String ->
+    case lines {
+        [] -> "";
+        [line | rest] -> if {
+            line.lowercase().starts_with("set-cookie: terlan_session=") ->
+                when { Some({pair, _}) <- line.split_once(";"); Some({_, value}) <- pair.split_once(": ") }
+                else { _ -> "" };
+                value;
+            _ -> cookie(rest)
+        }
+    }.
+
+fetch(client: Client, path: String, body: String): Reply ->
+    let method = if { body == "" -> "GET"; _ -> "POST" };
+    when {
+        Ok(output) <- Process.command("curl").with_arguments([
+            "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "20",
+            "-X", method, "-H", "Cookie: " + client.cookie, "-H", "X-CSRF-Token: " + client.csrf,
+            "-H", "Content-Type: application/json", "--dump-header", "-", "--data-raw", body,
+            "--write-out", "\nHTTP %{http_code}", client.base + path
+        ]).with_timeout_ms(25000).run();
+        0 <- output.status;
+        Some({headers, payload}) <- output.stdout.split_once("\r\n\r\n");
+        Some({data, status}) <- payload.split_once("\nHTTP ")
+    } else { _ -> Reply(code = "failed", data = "", cookie = "") };
+    _ <- eprintln(path + " " + status);
+    Reply(code = status, data = data, cookie = cookie(headers.split("\r\n"))).
+
+session(base: String, reply: Reply): Option[Client] ->
+    when {
+        "200" <- reply.code;
+        false <- reply.cookie.is_empty();
+        Ok(body) <- Json.parse(reply.data);
+        Ok(field) <- body.get("csrf");
+        Ok(csrf) <- field.as_string()
+    } else { _ -> None };
+    Some(Client(base = base, cookie = reply.cookie, csrf = csrf)).
+
+login(guest: Client, password: String): Reply ->
+    fetch(guest, "/login", Json.encode({login: "ann@example.test", password: password}).to_string()).
+
+run(): Bool ->
+    let email = "ann@example.test";
+    let original = "first fixture password";
+    let replacement = "second fixture password";
+    let known = Json.encode({email: email}).to_string();
+    let missing = Json.encode({email: "absent@example.test"}).to_string();
+    when {
+        Some(base) <- Arguments.get(0);
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- Database.connect_default(url);
+        Ok(store) <- Accounts(PooledSession(pool), Database.connect_default);
+        Ok(1) <- pool.execute("INSERT INTO accounts (email,password_hash) VALUES ($1,$2)", [Json.encode(email), Json.encode(Password.hash(original))]);
+        Some(guest) <- session(base, fetch(Client(base = base, cookie = "", csrf = ""), "/session", ""));
+        "401" <- fetch(guest, "/email/verification-notification", "{}").code;
+        Some(user) <- session(base, login(guest, original));
+        "202" <- fetch(user, "/email/verification-notification", missing).code;
+        Ok(true) <- store.deliver_next(TestInbox);
+        code <- take("verify");
+        "204" <- fetch(user, "/email/verify", Json.encode({token: code}).to_string()).code;
+        "422" <- fetch(user, "/email/verify", Json.encode({token: code}).to_string()).code;
+        "{\"verified\":true}" <- fetch(user, "/me", "").data;
+        absent <- fetch(user, "/forgot-password", missing);
+        queued <- fetch(user, "/forgot-password", known);
+        "202" <- queued.code;
+        true <- absent.code == queued.code and absent.data == queued.data and queued.data == "{\"accepted\":true}";
+        Ok(true) <- store.deliver_next(NoDelivery);
+        Err(_) <- store.deliver_next(NoDelivery);
+        Ok(Some(_)) <- pool.query_one("SELECT email FROM accounts WHERE reset_digest IS NULL", []);
+        true <- release(pool, email, 1);
+        Ok(true) <- store.deliver_next(TestInbox);
+        token <- take("reset");
+        Ok(false) <- store.deliver_next(TestInbox);
+        "422" <- fetch(user, "/reset-password", Json.encode({email: email, token: token, password: "short"}).to_string()).code;
+        reset <- Json.encode({email: email, token: token, password: replacement}).to_string();
+        "204" <- fetch(user, "/reset-password", reset).code;
+        "422" <- fetch(user, "/reset-password", reset).code;
+        "401" <- fetch(user, "/me", "").code;
+        "401" <- login(user, original).code;
+        "200" <- login(user, replacement).code;
+        true <- leases(store, pool, url)
+    } else { _ -> false };
+    let routes = store.routes(Guard(realm = "members"), Flows(seconds = 60, accepts = (password: String) -> true));
+    let paths = OpenApi.paths(Json.object(), routes).to_string();
+    paths.contains("requestPasswordReset") and paths.contains("verifyEmail") and paths.contains("password").
+
+assert(run());
+println("Generated PostgreSQL verification, uniform reset requests, session revocation, source isolation, locked rows, stale delivery, exhausted retries and OpenAPI passed").

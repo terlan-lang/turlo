@@ -1,0 +1,75 @@
+/** Typed PostgreSQL pgvector values and cosine comparisons. */
+module turlo.orm.Vectors.
+
+import std.collections.List.
+import std.core.{Error, Result, String}.
+import std.core.Float.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.Row.
+import turlo.orm.Rankings.{Ranking, RankDouble}.
+import turlo.orm.Subqueries.Statement.
+
+/** An embedding in coordinate order. PostgreSQL enforces the column dimension
+ * and stores components at single precision. */
+pub struct Vector { components: List[Float] }.
+
+/** Construct a vector from the ordered output of an embedding model. */
+pub constructor Vector {
+    /** Supply all coordinates. PostgreSQL rejects empty vectors. */
+    (components: List[Float]): Vector -> Vector { components: components }
+}.
+
+/** Encode a single pgvector text parameter, never a SQL expression. */
+pub (vector: Vector) text(): String ->
+    "[" + String.join([value.to_string() | value <- vector.components], ",") + "]".
+
+/** OpenAPI 3.1 representation of a mapped embedding. PostgreSQL enforces
+ * the column-specific dimension when storing the vector. */
+pub schema(nullable: Bool): Json ->
+    if {
+        nullable -> Json.encode({"type": ["array", "null"], items: {"type": "number"}, minItems: 1});
+        _ -> Json.encode({"type": "array", items: {"type": "number"}, minItems: 1})
+    }.
+
+/** A returned value was not a nonempty vector of numeric coordinates. */
+pub type InvalidVector.
+
+/** Decode from the last component so prepending retains the original order. */
+components(data: Json, remaining: Int, values: List[Float]): Result[Vector, Error] ->
+    when { true <- remaining > 0 } else { _ -> Ok(Vector(values)) };
+    when {
+        Ok(item) <- data.at(remaining - 1);
+        Some(value) <- Float.from_string(item.to_string())
+    } else { _ -> Err(Error(InvalidVector, "Invalid vector coordinate")) };
+    components(data, remaining - 1, [value | values]).
+
+/** Decode a PostgreSQL vector projected as text. */
+pub parse(text: String): Result[Vector, Error] ->
+    when { Ok(data) <- Json.parse(text); Ok(size) <- data.length(); true <- size > 0 }
+    else { _ -> Err(Error(InvalidVector, "Expected a nonempty vector")) };
+    components(data, size, []).
+
+/** Read one vector from the driver without treating a decode failure as NULL. */
+pub read(row: Row, name: String): Result[Vector, Error] ->
+    when { Ok(text) <- row.string(name) } else { Err(reason) -> Err(reason) };
+    parse(text).
+
+/** Decode the bound or projected text inside a batch result. */
+pub decode(value: Json): Result[Vector, Error] ->
+    when { Ok(text) <- value.as_string() } else { _ -> Err(Error(InvalidVector, "Expected vector text")) };
+    parse(text).
+
+/** Bind a query vector once and compare cosine distance to an inclusive
+ * threshold. Only generated column identifiers belong in column. */
+pub (vector: Vector) compare(column: String, minimum: Float, plan: Statement): Statement ->
+    let value = "$" + (plan.params.length() + 1).to_string() + "::text::public.vector";
+    let bound = "$" + (plan.params.length() + 2).to_string() + "::text::double precision";
+    let sql = plan.sql + "(" + column + " <=> " + value + ") <= (1.0 - " + bound + ")";
+    {sql: sql, params: plan.params.concat([Json.string(vector.text()), Json.string(minimum.to_string())])}.
+
+/** Produce the ascending distance expression for a generated physical column. */
+pub (vector: Vector) distance(column: String, scope: Json): Ranking ->
+    let plan = {sql: "(" + column + " <=> $2::text::public.vector)", params: [scope, Json.string(vector.text())]};
+    Ranking(plan = plan, descending = false, kind = RankDouble).

@@ -1,0 +1,210 @@
+/** Assemble ordered PostgreSQL results for relationship loaders. */
+module turlo.orm.PostgresRelationships.
+
+import std.collections.List.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Row.
+import std.data.Json.
+import turlo.orm.Pagination.{Page, PageResult, InvalidPageResult}.
+import turlo.database.PostgresSessions.Session.
+
+/** A stored child no longer refers to the selected parent, or an insert
+ * did not preserve the one-to-one correspondence between drafts and rows. */
+pub type ParentMismatch.
+
+/** Configure a nested creation callback from the selected parent snapshot.
+ * The returned callback receives the borrowed session and the stored child. */
+pub type FactoryBranch[P, T] = (P) -> (Session, T) -> Result[Unit, Error].
+
+/** Bind each child draft to the parent inserted at the same sequence position.
+ * A missing or extra row aborts the surrounding creation transaction. */
+pub bind_drafts[P, D, I](parents: List[P], drafts: List[D], bind: (P, D) -> I): Result[List[I], Error] ->
+    when { [parent | tail] <- parents; [draft | rest] <- drafts }
+    else { _ -> if {
+        parents.is_empty() and drafts.is_empty() -> Ok([]);
+        _ -> Err(Error(ParentMismatch, "Expected one new parent per child draft"))
+    } };
+    let input = bind(parent, draft);
+    when { Ok(rows) <- bind_drafts[P, D, I](tail, rest, bind) } else { Err(reason) -> Err(reason) };
+    Ok([input | rows]).
+
+/** Invoke sibling callbacks in order for the same selected parent. */
+run_branches[P, T](storage: Session, parent: P, row: T, branches: List[FactoryBranch[P, T]]): Result[Unit, Error] ->
+    when { [branch | rest] <- branches } else { _ -> Ok(Unit) };
+    let invoke = branch(parent);
+    when { Ok(_) <- invoke(storage, row) } else { Err(reason) -> Err(reason) };
+    run_branches[P, T](storage, parent, row, rest).
+
+/** Pair snapshots by insertion order. Validate the stored reference before
+ * passing a parent to any branch. No parent lookup or global state is needed.
+ * Propagate failures through the enclosing creation transaction. */
+pub share_parents[P, T](storage: Session, parents: List[P], rows: List[T],
+    matches: (P, T) -> Bool, branches: List[FactoryBranch[P, T]]): Result[Unit, Error] ->
+    when { [parent | remaining] <- parents; [row | rest] <- rows; true <- matches(parent, row) }
+    else { _ -> if {
+        parents.is_empty() and rows.is_empty() -> Ok(Unit);
+        _ -> Err(Error(ParentMismatch, "Stored child does not match the selected parent"))
+    } };
+    when { Ok(_) <- run_branches[P, T](storage, parent, row, branches) }
+    else { Err(reason) -> Err(reason) };
+    share_parents[P, T](storage, remaining, rest, matches, branches).
+
+/** Insert missing keys without removing any rows. */
+pub type AddLinks.
+/** Remove listed keys without inserting any rows. */
+pub type RemoveLinks.
+/** Remove unlisted keys and add missing keys. */
+pub type ReplaceLinks.
+/** Remove listed keys and insert only those that were absent. */
+pub type ToggleLinks.
+/** Select the insert and delete sets for a key-only operation. */
+pub type LinkOperation = AddLinks | RemoveLinks | ReplaceLinks | ToggleLinks.
+
+/** Bind a scoped set change in the same order for scalar and tagged keys.
+ * The final parameters enable insertion, removal and complement selection. */
+pub link_parameters(operation: LinkOperation, scope: Json, owner: Json, keys: Json): List[Json] ->
+    [scope, owner, Json.string(keys.to_string()), Json.bool(operation != RemoveLinks),
+        Json.bool(operation != AddLinks), Json.bool(operation == ReplaceLinks)].
+
+/** The query returned a slot outside the input range or out of descending order. */
+pub type InvalidRelationshipSlot.
+
+/** A child insert used a parent key from outside the bound mapper scope. */
+pub type InvalidParentScope.
+
+/** Return one list per input key, including empty and repeated keys. Select a
+ * one-based bigint column named __slot from WITH ORDINALITY. Order by descending
+ * slot and the reverse of the desired child order. Propagate decoding failures.
+ */
+pub grouped[Value](rows: List[Row], count: Int, decode: (Row) -> Result[Value, Error]): Result[List[List[Value]], Error] ->
+    if {
+        count < 0 -> Err(Error(InvalidRelationshipSlot, "Negative relationship key count"));
+        _ -> collect(rows, count, decode, [], [])
+    }.
+
+/** Prepend children and complete skipped slots without indexing by application keys. */
+collect[Value](rows: List[Row], position: Int, decode: (Row) -> Result[Value, Error],
+    current: List[Value], completed: List[List[Value]]): Result[List[List[Value]], Error] ->
+    case rows {
+        [] -> if {
+            position == 0 -> Ok(completed);
+            _ -> collect([], position - 1, decode, [], [current | completed])
+        };
+        [row | rest] -> when { Ok(slot) <- row.int("__slot") } else { Err(error) -> Err(error) };
+            if {
+                slot < 1 or slot > position -> Err(Error(InvalidRelationshipSlot, "Invalid relationship slot order"));
+                slot < position -> collect(rows, position - 1, decode, [], [current | completed]);
+                _ -> when { Ok(value) <- decode(row) } else { Err(error) -> Err(error) };
+                    collect(rest, position, decode, [value | current], completed)
+            }
+    }.
+
+/** Decode the reverse-ordered window, skipping the sentinel for an empty page. */
+joined_rows[Value](rows: List[Row], decode: (Row) -> Result[Value, Error], items: List[Value]): Result[List[Value], Error] ->
+    case rows {
+        [] -> Ok(items);
+        [row | rest] -> case row.bool("__present") {
+            Err(reason) -> Err(reason);
+            Ok(false) -> joined_rows[Value](rest, decode, items);
+            Ok(true) -> when { Ok(item) <- decode(row) } else { Err(reason) -> Err(reason) };
+                joined_rows[Value](rest, decode, [item | items])
+        }
+    }.
+
+/** Assemble a counted page from a generated join. The count covers all matches
+ * before offset and limit. Missing totals and inconsistent windows fail the read.
+ */
+pub joined_page[Value](page: Page, rows: List[Row], decode: (Row) -> Result[Value, Error]): Result[PageResult[Value], Error] ->
+    when {
+        [first | _] <- rows;
+        Ok(total) <- first.int("__total");
+        Ok(items) <- joined_rows[Value](rows, decode, [])
+    } else {
+        Err(reason) -> Err(reason);
+        _ -> Err(Error(InvalidPageResult, "Missing join count"))
+    };
+    case page.result(items, total) {
+        Ok(result) -> Ok(result);
+        Err(_) -> Err(Error(InvalidPageResult, "Inconsistent join count"))
+    }.
+
+/** Decode a descending row per requested key. Reject skipped or duplicated
+ * positions, negative counts and missing values instead of shifting results.
+ */
+pub counts_by_slot(rows: List[Row], count: Int): Result[List[Int], Error] ->
+    collect_counts(rows, count, []).
+
+/** Restore input order while checking one count per original key. */
+collect_counts(rows: List[Row], position: Int, counts: List[Int]): Result[List[Int], Error] ->
+    case rows {
+        [] -> if {
+            position == 0 -> Ok(counts);
+            _ -> Err(Error(InvalidRelationshipSlot, "Missing relationship counts"))
+        };
+        [row | rest] -> when {
+            Ok(slot) <- row.int("__slot");
+            Ok(total) <- row.int("__total");
+            true <- slot == position and slot > 0 and total >= 0
+        } else {
+            Err(reason) -> Err(reason);
+            _ -> Err(Error(InvalidRelationshipSlot, "Invalid relationship count position"))
+        };
+            collect_counts(rest, position - 1, [total | counts])
+    }.
+
+/** A single batch and the sizes needed to restore its original groups.
+ * Both are reversed so regrouping can prepend values and complete groups.
+ */
+pub type RelationshipBatch[T] = {items: List[T], sizes: List[Int]}.
+
+/** Prepend one group without concatenating the growing batch. */
+prepend_group[T](group: List[T], items: List[T]): List[T] ->
+    case group {
+        [] -> items;
+        [item | rest] -> prepend_group[T](rest, [item | items])
+    }.
+
+/** Retain zero lengths so later slots never move across an empty group. */
+flatten_groups[T](groups: List[List[T]], items: List[T], sizes: List[Int]): RelationshipBatch[T] ->
+    case groups {
+        [] -> {items: items, sizes: sizes};
+        [group | rest] -> flatten_groups[T](rest, prepend_group[T](group, items), [group.length() | sizes])
+    }.
+
+/** Prepare inverse groups for one eager load per selected link across all parents. */
+pub constructor RelationshipBatch[T] {
+    /** Flatten groups and preserve their boundaries. */
+    (groups: List[List[T]]): RelationshipBatch[T] ->
+        flatten_groups[T](groups, [], [])
+}.
+
+/** Rebuild groups while requiring exactly one result per batch item. */
+restore_groups[T](sizes: List[Int], items: List[T], current: List[T], completed: List[List[T]]): Result[List[List[T]], Error] ->
+    case {sizes, items} {
+        {[], []} -> Ok(completed);
+        {[0 | rest], _} -> restore_groups[T](rest, items, [], [current | completed]);
+        {[size | rest], [item | tail]} ->
+            when { true <- size > 0 } else { _ -> Err(Error(InvalidRelationshipSlot, "Negative relationship group size")) };
+            restore_groups[T]([size - 1 | rest], tail, [item | current], completed);
+        _ -> Err(Error(InvalidRelationshipSlot, "Nested relationship result length mismatch"))
+    }.
+
+/** Restore input key and child order after loading a RelationshipBatch. */
+pub regroup[T](sizes: List[Int], items: List[T]): Result[List[List[T]], Error] ->
+    restore_groups[T](sizes, items, [], []).
+
+/** A unique inverse relationship returned several rows for one key. */
+pub type MultipleRelatedRecords.
+
+/** Preserve each inverse slot as an optional value. Fail if the database
+ * contradicts the unique constraint recorded when the mapper was generated. */
+pub singular[Value](groups: List[List[Value]]): Result[List[Option[Value]], Error] ->
+    when { [group | rest] <- groups } else { _ -> Ok([]) };
+    when { Ok(tail) <- singular(rest) } else { Err(error) -> Err(error) };
+    case group {
+        [] -> Ok([None | tail]);
+        [item] -> Ok([Some(item) | tail]);
+        _ -> Err(Error(MultipleRelatedRecords, "Expected at most one related record per key"))
+    }.

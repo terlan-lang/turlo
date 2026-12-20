@@ -1,0 +1,104 @@
+/** Owner-local service handles retain the declaration across process replacement. */
+module turlo.foundation.Services.
+
+import std.core.{Option, Result, Unit}.
+import std.collections.List.
+import turlo.observability.Tracing.
+import turlo.observability.Tracing.Origin.
+import std.core.Result.{Err, Ok}.
+import std.vm.{Message, Process, Supervisor}.
+import std.vm.Process.{ActorMessage, Entry, Process}.
+import std.vm.Supervisor.{ChildSpec, Recovery, RestartEvent, Supervisor, SupervisorError}.
+import turlo.runtime.Work.
+import turlo.runtime.Work.Budget.
+
+/** A handle to a supervisor and typed child specification. Resolve it for each use so
+ * replacement processes can receive future work.
+ */
+pub struct Service[T] {
+    #owner: Supervisor,
+    #child: ChildSpec[Entry[T]],
+}.
+
+/** Start the declared child and return a reusable service handle. Propagate supervisor
+ * admission or startup errors.
+ */
+pub start[T](owner: Supervisor, child: ChildSpec[Entry[T]]): Result[Service[T], SupervisorError] ->
+    when { Ok(_) <- Supervisor.start_child[T](owner, child) } else { Err(error) -> Err(error) };
+    Ok(Service { #owner: owner, #child: child }).
+
+/** Start a supervised child with the supplied recovery entry. The entry owns decoding and
+ * replay of stored state. Startup errors come from the supervisor.
+ */
+pub start_persistent[T](
+    owner: Supervisor, child: ChildSpec[Entry[T]], recovery: Recovery[T],
+): Result[Service[T], SupervisorError] ->
+    when { Ok(_) <- Supervisor.start_persistent_child[T](owner, child, recovery) }
+        else { Err(error) -> Err(error) };
+    Ok(Service { #owner: owner, #child: child }).
+
+/** Resolve the process currently serving this declaration. The returned process may change
+ * after a restart.
+ */
+pub (service: Service[T]) current(): Result[Process[T], SupervisorError] ->
+    Supervisor.current_child[T](service.#owner, service.#child).
+
+/** Return the VM's retained restart decisions for this child, in snapshot order.
+ * The declaration ID survives replacement. Sibling events are excluded and
+ * repeated reads do not consume events. Propagate supervisor inspection errors.
+ */
+pub (service: Service[T]) restart_history(): Result[List[RestartEvent], SupervisorError] ->
+    when { Ok(snapshot) <- Supervisor.snapshot(service.#owner) } else { Err(error) -> Err(error) };
+    let id = case service.#child { ChildSpec(value, _, _, _, _, _, _) -> value };
+    Ok([event | event <- snapshot.restart_history, event.child_id == id]).
+
+/** Resolve the current child and send a typed message. A successful send does not
+ * acknowledge processing. Propagate lookup failures.
+ */
+pub (service: Service[T]) send(value: T): Result[Unit, SupervisorError] ->
+    when { Ok(child) <- service.current() } else { Err(error) -> Err(error) };
+    _ <- Process.send[T](child, Message.wrap[T](value));
+    Ok(Unit).
+
+/** Ask the owning supervisor to stop the declared child and return its result. */
+pub (service: Service[T]) stop(): Result[Unit, SupervisorError] ->
+    Supervisor.stop_child[T](service.#owner, service.#child).
+
+/** A job exceeded its local budget or its request was cancelled before delivery or use. */
+pub type Expired.
+/** A submission can fail because its budget expired or because the supervisor could not
+ * resolve the child.
+ */
+pub type SubmitError = Expired | SupervisorError.
+
+/** A local actor message carrying the value, monotonic budget and sampled sender
+ * identity. Read origin for correlation even if the recipient serves many callers.
+ * The deadline is process-local and must never be persisted.
+ */
+pub struct Job[T] { budget: Budget, origin: Option[Origin], #value: T }.
+
+/** Return the payload only if the budget is still active after mailbox delay. Otherwise
+ * return Expired.
+ */
+pub (job: Job[T]) take(): Result[T, Expired] ->
+    if { job.budget.active() -> Ok(job.#value); _ -> Err(Expired) }.
+
+/** Capture the current trace and wrap a value with the earlier of the supplied budget
+ * and the host deadline. Reject expired or cancelled work immediately.
+ */
+pub job[T](value: T, budget: Budget): Result[Job[T], Expired] ->
+    let bounded = Budget(budget.deadline());
+    if {
+        not bounded.active() -> Err(Expired);
+        _ -> Ok(Job { budget: bounded, origin: Tracing.current(), #value: value })
+    }.
+
+/** Bound the job by the active deadline and send it to the current child. The receiver must
+ * still call take after dequeueing.
+ */
+pub (service: Service[Job[T]]) submit(value: T, budget: Budget): Result[Unit, SubmitError] ->
+    when { Ok(message) <- job(value, budget) } else { Err(Expired) -> Err(Expired) };
+    case service.send(message) {
+        Ok(_) -> Ok(Unit);
+        Err(error) -> Err(error)
+    }.

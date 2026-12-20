@@ -1,0 +1,256 @@
+#!/usr/bin/env -S terlc run
+/** Check the conflict domains and the application command and route boundaries. */
+import turlo.foundation.Application.Bootstrap.
+import std.collections.{Map, List}.
+import std.core.{Int, String, Error, Result, Unit}.
+import turlo.database.PostgresSessions.Session.
+import std.core.Option.
+import std.core.Option.Some.
+import turlo.events.Broadcast.{Protocol, Topic}.
+import turlo.events.Channels.InvalidChannel.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.template.Template.
+import turlo.http.PackageWeb.{Asset, AssetFile, Stylesheet, Png}.
+import std.http.{Request, Response, Router}.
+import std.http.Router.{Continue, Respond, MiddlewareResult}.
+import turlo.routing.Middleware.{RequestFilter, ResponseFilter}.
+import turlo.routing.RouterFilters.RouterFilters.
+import std.io.Console.println.
+import turlo.foundation.Application.
+import turlo.foundation.Application.InvalidCommand.
+import turlo.foundation.Extensions.{Extension, Package, Packages, RegistrationError, UnknownMigration}.
+import turlo.routing.Routes.{Get, Route, RouteSet}.
+import turlo.database.Schema.
+import turlo.database.Schema.Table.
+import turlo.testing.TestClient.TestClient.
+
+struct Demo { value: Package }.
+impl Extension for Demo {
+    (demo: Demo) contribute(): Package -> demo.value.
+}.
+
+configure(_environment: Map[String, String]): Result[Int, Error] -> Ok(0).
+provide(value: Int): Result[Int, Error] -> Ok(value).
+empty(_value: Int): RouteSet -> RouteSet().
+command(_value: Int, _args: List[String]): Result[Int, Error] -> Ok(7).
+probe(settings: Map[String, String], _args: List[String]): Result[Int, Error] ->
+    assert(settings.size() == 1);
+    assert(settings.get("MODE") == Some("local"));
+    Ok(19).
+describe(): Json -> Json.object().
+ok(_request: Request): Response -> Response.text("ok").
+routes(_settings: Map[String, String]): RouteSet -> RouteSet().add(Route(Get, "/test", ok, describe).named("test")).
+other(_settings: Map[String, String]): RouteSet -> RouteSet().add(Route(Get, "/test", ok, describe).named("other")).
+extension(): Package -> Package("first").setting("MODE", "local").routes(routes).command("inspect", probe)
+    .migration("sample", [Table("sample").identity()]).
+
+rejects(extra: Package, message: String): Bool ->
+    let packages = Packages().add(Demo(value = extension())).add(Demo(value = extra));
+    case packages.resolve(Map[String, String]()) {
+        Err(error) -> error == Error(RegistrationError, message);
+        Ok(_) -> false
+    }.
+
+/** Record the first rejecting filter and the order of response transformations. */
+struct Gate { name: String }.
+
+impl RequestFilter for Gate {
+    (gate: Gate) inspect(request: Request): MiddlewareResult ->
+        if {
+            request.header(gate.name) == Some("yes") -> Continue;
+            _ -> Respond(Response.text(gate.name, 403))
+        }.
+}.
+
+impl ResponseFilter for Gate {
+    (gate: Gate) transform(_request: Request, response: Response): Response ->
+        response.with_header("X-Order", gate.name).
+}.
+
+/** An application route declared independently of the installed extensions. */
+local(_value: Int): RouteSet -> RouteSet().add(Route(Get, "/local", ok, describe)).
+
+/** Install two packages and compare their router with an unmodified boot. */
+middleware(): Bool ->
+    let first = Gate(name = "x-first");
+    let second = Gate(name = "x-second");
+    let plugins = Packages()
+        .add(Demo(value = extension().filter(first).response_filter(first)))
+        .add(Demo(value = Package("second").response_filter(second).filter(second)));
+    let environment = Map[String, String]();
+    let base = Bootstrap(configure, provide, local);
+    when {
+        Ok(registry) <- plugins.resolve(environment);
+        Ok(routes) <- registry.mount(local(0));
+        Ok(app) <- registry.install(Bootstrap(configure, provide, (_value: Int) -> routes)).boot(environment);
+        Ok(plain) <- base.boot(environment)
+    } else { _ -> false };
+    let client = TestClient(app.router());
+    let denied = client.send(Request(path = "/local"));
+    let partial = client.send(Request(path = "/test", headers = [{"x-first", "yes"}]));
+    let allowed = client.send(Request(path = "/test", headers = [{"x-first", "yes"}, {"x-second", "yes"}]));
+    let untouched = TestClient(plain.router()).send(Request(path = "/local"));
+    assert(denied.status_code() == 403 and denied.body_text() == Some("x-first"));
+    assert(partial.status_code() == 403 and partial.body_text() == Some("x-second"));
+    assert(allowed.body_text() == Some("ok"));
+    assert(denied.header_values("x-order") == ["x-second", "x-first"]);
+    assert(allowed.header_values("x-order") == ["x-second", "x-first"]);
+    untouched.body_text() == Some("ok") and untouched.header_values("x-order").is_empty().
+
+/** Resolution must never execute a seed step. */
+unreachable(_settings: Map[String, String], _storage: Session): Result[Unit, Error] ->
+    Err(Error(RegistrationError, "Unexpected seed execution")).
+
+/** Package seed names share a namespace but never leak into a second registry. */
+seeders(): Bool ->
+    let env = Map[String, String]();
+    let first = Demo(value = Package("one").seeder("catalog", unreachable));
+    let second = Demo(value = Package("two").seeder("catalog", unreachable));
+    let base = Packages().add(first);
+    when {
+        Err(reason) <- base.add(second).resolve(env);
+        true <- reason == Error(RegistrationError, "Duplicate package seeder catalog");
+        Ok(registered) <- base.resolve(env);
+        Ok(_) <- registered.seeder("catalog");
+        Ok(empty) <- Packages().resolve(env);
+        Err(_) <- empty.seeder("catalog")
+    } else { _ -> false };
+    rejects(Package("second").seeder(" ", unreachable), "Invalid package seeder name").
+
+/** Two distinct extension types make up one typed application dependency graph. */
+struct Catalog { count: Int }.
+struct Region { code: String }.
+struct Services { catalog: Catalog, region: Region }.
+
+impl Extension for Catalog {
+    (catalog: Catalog) contribute(): Package -> extension().
+}.
+
+impl Extension for Region {
+    (region: Region) contribute(): Package -> Package("region").
+}.
+
+/** Give the application named fields while preserving both package declarations. */
+combine(pair: {Catalog, Region}): Services ->
+    let {catalog, region} = pair;
+    Services(catalog = catalog, region = region).
+
+/** Reject collisions before boot, preserve unrelated routes and expose typed fields. */
+typed_services(): Bool ->
+    let env = Map[String, String]();
+    let base = Packages().service(Catalog(count = 3));
+    let graph = base.service(Region(code = "lv")).map(combine);
+    when {
+        Err(duplicate) <- base.service(Catalog(count = 4)).bootstrap(env);
+        true <- duplicate == Error(RegistrationError, "Duplicate package first");
+        Err(collision) <- graph.bootstrap(env, other(env));
+        true <- collision == Error(RegistrationError, "Duplicate endpoint GET /test");
+        Ok(plan) <- graph.bootstrap(env, local(0));
+        Ok(app) <- plan.boot(env);
+        true <- app.services.value.catalog.count == 3;
+        true <- app.services.value.region.code == "lv";
+        Ok(19) <- app.dispatch("inspect")
+    } else { _ -> false };
+    let client = TestClient(app.router());
+    client.send(Request(path = "/local")).status_code() == 200
+        and client.send(Request(path = "/test")).status_code() == 200.
+
+/** A custom application route colliding with a public package asset. */
+asset_collision(): RouteSet ->
+    RouteSet().add(Route(Get, "/vendor/theme/style.css", ok, describe)).
+
+/** Asset paths are fixed at declaration time. No renderer or file is needed for resolution. */
+package_web(): Bool ->
+    let style = Asset("style.css", Stylesheet, "body {}");
+    let theme = Package("theme").asset(style);
+    let env = Map[String, String]();
+    let image = AssetFile("images/logo.png", Png, "not-opened-at-registration.png");
+    when {
+        true <- theme.asset_url(image) == "/vendor/theme/images/logo.png";
+        true <- rejects(theme.asset(style), "Duplicate endpoint GET /vendor/theme/style.css");
+        true <- rejects(theme.view("/test", (_request: Request) -> Template.empty()), "Duplicate endpoint GET /test");
+        true <- rejects(theme.view("relative", (_request: Request) -> Template.empty()), "Invalid view or asset path in package theme");
+        true <- rejects(Package("a/b").asset(style), "Invalid view or asset path in package a/b");
+        true <- rejects(theme.asset(Asset("../style.css", Stylesheet, "")), "Invalid view or asset path in package theme");
+        true <- rejects(theme.asset(Asset("styles//a.css", Stylesheet, "")), "Invalid view or asset path in package theme");
+        true <- rejects(theme.asset(Asset("styles/:id", Stylesheet, "")), "Invalid view or asset path in package theme");
+        true <- rejects(theme.asset(Asset("styles/%2e%2e/a", Stylesheet, "")), "Invalid view or asset path in package theme");
+        Ok(registry) <- Packages().add(Demo(value = theme.asset(image))).add(Demo(value = Package("other").asset(style))).resolve(env);
+        Err(conflict) <- registry.mount(asset_collision());
+        true <- conflict == Error(RegistrationError, "Duplicate endpoint GET /vendor/theme/style.css");
+        Ok(all) <- registry.mount(RouteSet());
+        [css, logo, other_css] <- all.entries
+    } else { _ -> false };
+    css.path == "/vendor/theme/style.css" and logo.path == "/vendor/theme/images/logo.png"
+        and other_css.path == "/vendor/other/style.css".
+
+type Echo.
+impl Protocol[String] for Echo {
+    (codec: Echo) decode(frame: String): Option[String] -> Some(frame).
+    (codec: Echo) encode(event: String): String -> event.
+}.
+
+channel_routes(_value: Int): RouteSet ->
+    RouteSet().add(Route(Get, "/updates/socket", ok, describe)).
+
+channels(): Bool ->
+    let env = Map[String, String]();
+    let topic = Topic(name = "a", capacity = 2, pending = 2, max_bytes = 512);
+    let other = Topic(name = "b", capacity = 1, pending = 1, max_bytes = 512);
+    let bad = Topic(name = "invalid", capacity = 0, pending = 1, max_bytes = 512);
+    let gate = Gate(name = "x-project");
+    let base = Packages().add(Demo(value = Package("alpha").channel("/updates", topic, gate, Echo).setting("KEY", "")));
+    let beta = Package("beta");
+    let conflict = RouteSet().add(Route(Get, "/updates/events", ok, describe));
+    when {
+        Err(Error {code: InvalidChannel}) <- base.add(Demo(value = beta.channel("/second", topic, gate, Echo))).resolve(env);
+        Err(Error {code: InvalidChannel}) <- base.add(Demo(value = beta.channel("/updates", other, gate, Echo))).resolve(env);
+        Err(Error {code: InvalidChannel}) <- base.add(Demo(value = beta.channel("/second", bad, gate, Echo))).resolve(env);
+        Err(Error {code: InvalidChannel}) <- base.add(Demo(value = beta.channel("/:id", other, gate, Echo))).resolve(env);
+        Ok(registry) <- base.resolve(env);
+        Err(Error {code: InvalidChannel}) <- registry.mount(conflict);
+        Err(Error {code: InvalidChannel}) <- registry.install(Bootstrap(configure, provide, channel_routes)).boot(env);
+        Ok(app) <- registry.install(Bootstrap(configure, provide, empty)).boot(env);
+        Ok(isolated) <- Bootstrap(configure, provide, empty).boot(env);
+        true <- app.router().routes().length() == 2;
+        true <- isolated.router().routes().is_empty();
+        Ok(_) <- app.shutdown();
+        Ok(_) <- isolated.shutdown()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    assert(channels());
+    assert(package_web());
+    assert(typed_services());
+    assert(seeders());
+    assert(middleware());
+    assert(rejects(Package("first"), "Duplicate package first"));
+    assert(rejects(Package("second").setting("MODE", "x"), "Duplicate setting MODE"));
+    assert(rejects(Package("second").routes(routes), "Duplicate route test"));
+    assert(rejects(Package("second").routes(other), "Duplicate endpoint GET /test"));
+    assert(rejects(Package("second").command("inspect", probe), "Duplicate command inspect"));
+    assert(rejects(Package("second").command("package:migration", probe), "Duplicate command package:migration"));
+    assert(rejects(Package("second").migration("sample", []), "Duplicate migration sample"));
+    let environment = Map({"PRIVATE", "hidden"});
+    let plan = Bootstrap(configure, provide, empty);
+    when {
+        Ok(registry) <- Packages().add(Demo(value = extension())).resolve(environment);
+        Ok(app) <- registry.commands(plan).boot(environment);
+        Err(conflict) <- registry.commands(plan.command("inspect", command)).boot(environment);
+        Ok(mounted) <- registry.mount(RouteSet());
+        Err(collision) <- registry.mount(other(environment));
+        Ok(sql) <- registry.migration("sample");
+        Err(missing) <- registry.migration("absent")
+    } else { _ -> false };
+    assert(conflict == Error(InvalidCommand, "Duplicate command inspect"));
+    assert(collision == Error(RegistrationError, "Duplicate endpoint GET /test"));
+    assert(app.dispatch("inspect") == Ok(19));
+    assert(sql.starts_with("-- +terlan Up") and sql.contains("CREATE TABLE"));
+    assert(missing == Error(UnknownMigration, "Unknown package migration absent"));
+    let client = TestClient(mounted.mount(Router()));
+    client.send(Request(path = "/test")).body_text() == Some("ok").
+
+assert(run());
+println("Package registration, validation, route, command and migration passed").

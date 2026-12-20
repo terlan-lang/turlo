@@ -1,0 +1,19 @@
+/** Compare PostgreSQL's variable-length calls with mapped stock calculations. */
+module inventory.StockPacking.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+
+/** A packing label is always present. A missing backup separator yields no alternate label. */
+pub struct Packing { code: String, label: String, route: String, alternate: Option[String], populated: Int, absent: Int }.
+
+/** Use a bound separator and preserve NULL semantics across mixed text, numeric and Boolean inputs. */
+pub packing(project: String, separator: String): Result[List[Packing], Error] ->
+    sql[Packing] {
+        SELECT code, pg_catalog.concat(code, ':', warehouse, '/', quantity + 1) AS label,
+               concat_ws(${separator}, code, backup, quantity) AS route,
+               concat_ws(backup, code, quantity) AS alternate,
+               num_nonnulls(code, backup, NULL, false) AS populated,
+               num_nulls(code, backup, NULL, false) AS absent
+        FROM products WHERE project = ${project} ORDER BY code
+    }.

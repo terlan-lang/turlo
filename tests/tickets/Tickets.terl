@@ -1,0 +1,14 @@
+/** Inline endpoint fixture with independent sessions and a shared seat. */
+module tickets.Tickets.
+
+import std.http.{Request, Response, Router}.
+import tickets.turlo_views.TicketCard.
+import tickets.turlo_views.Endpoints.
+import tickets.turlo_views.TicketCard.Ticket.
+
+show(request: Request): Response ->
+    TicketCard.render(request, Ticket(code = "evening", title = "Music & Dance")).
+
+/** Add the view to the generated application's existing router. */
+pub mount(router: Router): Router ->
+    Endpoints.mount(router).get("/tickets", show).

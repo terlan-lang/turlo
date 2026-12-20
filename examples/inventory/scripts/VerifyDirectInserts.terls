@@ -1,0 +1,103 @@
+#!/usr/bin/env -S terlc run
+/** Verify ordered, bounded draft inserts with no record callbacks or decoding. */
+import inventory.Warehouse.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, transaction, batch_execute}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{Session, PooledSession, TransactionSession}.
+import turlo.orm.Factories.{Factory, Fake, IncompleteBatch}.
+import turlo.orm.Inserts.{InsertValues, insert_batches}.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryListener}.
+
+struct Trace { path: String }.
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(event.sql.starts_with("INSERT INTO public.warehouses"));
+        assert(not event.sql.contains("RETURNING") and not event.sql.contains("depot"));
+        assert(File.append_text(trace.path, event.parameter_count.to_string() + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** 999 full rows plus 29 assignments use exactly 29,999 slots plus scope.
+ * A second run adds one assignment and forces a split before row 1,000. */
+budget(): Bool ->
+    let names = Factory((fake: Fake) -> fake.numbered("c"));
+    when { Ok(columns) <- names.drafts(30); [_ | rest] <- columns } else { _ -> false };
+    let full = [{name: name, value: Json.encode(name)} | name <- columns];
+    let sparse = [{name: name, value: Json.encode(name)} | name <- rest];
+    let rows = Factory((fake: Fake) -> if { fake.sequence == 1000 -> sparse; _ -> full });
+    when {
+        Ok(exact) <- rows.drafts(1000);
+        Ok(1000) <- insert_batches(Json.encode("scope"), columns, exact, (values: InsertValues) ->
+            assert(values.params.length() == 30000 and values.sql.contains("DEFAULT"));
+            Ok(1000));
+        Ok(1000) <- insert_batches(Json.encode("scope"), columns, [full | _row <- exact], (values: InsertValues) ->
+            case values.params.length() {
+                29971 -> Ok(999);
+                31 -> Ok(1);
+                _ -> Err(Error(IncompleteBatch, "Unexpected parameter count"))
+            })
+    } else { _ -> false };
+    true.
+
+/** A late duplicate and a late trigger suppression must undo the first
+ * statement while preserving the caller's earlier and later writes. */
+recover(connection: Connection, rows: List[NewWarehouse]): Result[Unit, Error] ->
+    let session = TransactionSession(connection);
+    let sites = Warehouse.bind(connection, "recover");
+    let original = NewWarehouse("original", "Before");
+    when {
+        Ok(1) <- Warehouse.insert_many_in(session, "recover", [original]);
+        Err(_) <- Warehouse.insert_many_in(session, "recover", rows.concat([original]));
+        Ok(1) <- sites.query().count();
+        Ok(_) <- batch_execute(connection,
+            "CREATE FUNCTION skip_depot() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'; "
+            + "CREATE TRIGGER skip_depot BEFORE INSERT ON warehouses FOR EACH ROW "
+            + "WHEN (NEW.code = 'skip') EXECUTE FUNCTION skip_depot()");
+        Err(Error {code: IncompleteBatch, message: _}) <- Warehouse.insert_many_in(session, "recover",
+            rows.concat([NewWarehouse("skip", "Suppressed")]));
+        Ok(1) <- sites.query().count();
+        Ok(_) <- batch_execute(connection, "DROP TRIGGER skip_depot ON warehouses; DROP FUNCTION skip_depot()");
+        Ok(1) <- Warehouse.insert_many_in(session, "recover", [NewWarehouse("last", "After")])
+    } else { _ -> Err(Error(IncompleteBatch, "Failed to recover the batch savepoint")) };
+    Ok(Unit).
+
+verify(pool: Pool, path: String): Bool ->
+    let session = PooledSession(pool).listen(Trace(path = path));
+    let sites = Factory((fake: Fake) -> NewWarehouse(fake.numbered("depot"), fake.numbered("Site ")));
+    let stored = Warehouse.bind(pool, "direct");
+    when {
+        Ok(0) <- Warehouse.insert_many_in(Session(None), "empty", []);
+        Ok(rows) <- sites.drafts(1000);
+        Ok(1001) <- Warehouse.insert_many_in(session, "direct", rows.concat([NewWarehouse("end", "Last")]));
+        Ok("2001\n3\n") <- File.read_text(path);
+        Ok(1001) <- stored.query().count();
+        Ok(Some(first)) <- stored.find("depot1");
+        Ok(Some(last)) <- stored.find("end");
+        true <- first.value.label == "Site 1" and last.value.label == "Last";
+        Ok(Unit) <- transaction[Unit](pool, (connection) -> recover(connection, rows));
+        Ok(2) <- Warehouse.bind(pool, "recover").query().count()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-insert")
+    } else { _ -> false };
+    let passed = verify(pool, root + "/trace");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(budget());
+assert(run());
+println("Direct draft inserts, parameter and row boundaries, SQL trace and late rollback passed").

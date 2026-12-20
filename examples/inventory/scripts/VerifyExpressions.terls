@@ -1,0 +1,120 @@
+#!/usr/bin/env -S terlc run
+/** Exercise trusted SQL extensions in scoped row, grouped and union queries. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.ProductExpression.
+import inventory.Warehouse.WarehouseExpression.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{QueryEvents, QueryListener, ExecutedQuery}.
+import turlo.orm.Subqueries.{SqlText, SqlBigInt, SqlInteger, SqlBoolean, SqlJsonb}.
+
+type Unexpected.
+struct Trace { path: String }.
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(File.append_text(trace.path, event.parameter_count.to_string() + " " + event.sql + "\n") == Ok(Unit));
+        Unit.
+}.
+
+/** POSITION has keyword syntax. A caller supplies only the search term. */
+position(term: String): ProductExpression ->
+    ProductExpression("position(").arg(SqlText(), term, " in ").arg(SqlText(), Product.field_warehouse(), ")").
+
+rows(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma").query();
+    let code = Product.column_code();
+    let pos = position("es").value(SqlInteger());
+    let prefix = ProductExpression("").arg(SqlText(), Product.field_code(), " IS NOT DISTINCT FROM ");
+    let exact = prefix.arg(SqlText(), "d").predicate();
+    let first = prefix.arg(SqlText(), "a").predicate();
+    let attempt = "x' OR true -- $1";
+    let injected = prefix.arg(SqlText(), attempt).predicate();
+    let highest = Product.field_quantity().values([Product.by_code("d")]).maximum();
+    let top = ProductExpression("").arg(SqlBigInt(), Product.field_quantity(), " >= ").arg(SqlBigInt(), highest).predicate();
+    when {
+        Ok(["d"]) <- products.filter(top).select(code);
+        Ok(["a", "d"]) <- products.filter(first.or_where(exact)).select(code);
+        Ok(["a", "d"]) <- products.filter(pos.greater_than(0)).select(code);
+        Ok(["b", "c", "a", "d"]) <- products.order_by(pos).select(code);
+        Ok([{"d", Some(2)}]) <- Product.bind(pool, "gamma").observing(QueryEvents().listen(Trace(path = path)))
+            .query().filter(injected.or_where(exact)).order_by(pos).select(code, pos);
+        Ok(log) <- File.read_text(path);
+        true <- log.starts_with("5 SELECT ") and log.contains("$5") and log.split("\n").length() == 2
+            and not log.contains(attempt) and not log.contains("gamma");
+        Ok([]) <- Product.bind(pool, "missing").query().filter(injected.or_where(first)).select(code);
+        Ok(["a", "d", "b", "c"]) <- products.filter(first.or_where(exact)).union(products)
+            .order_by(pos, descending = true).select(code)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Compare bound expressions across cursor boundaries, including ties. */
+ranks(pool: Pool): Bool ->
+    let rows = Product.bind(pool, "gamma").query();
+    let code = Product.column_code();
+    let test = ProductExpression("").arg(SqlText(), Product.field_warehouse(), " = ");
+    let west = test.arg(SqlText(), "west").value(SqlBoolean());
+    let main = test.arg(SqlText(), "main").value(SqlBoolean());
+    let doc = ProductExpression("jsonb_build_array(").arg(SqlBigInt(), Product.field_quantity(), ")").value(SqlJsonb());
+    when {
+        Ok(["b", "c", "a", "d"]) <- rows.order_by(west).select(code);
+        Ok(first) <- rows.order_by(west).keyset(2);
+        Ok(last) <- rows.order_by(west).keyset(2, first.next);
+        [a, d] <- last.data;
+        true <- a.key.code == "a" and d.key.code == "d";
+        Err(_) <- rows.order_by(main).keyset(2, first.next);
+        Ok(["d", "a", "b", "c"]) <- rows.order_by(doc, descending = true).select(code);
+        Ok(page) <- rows.order_by(doc, descending = true).keyset(2);
+        Ok(tail) <- rows.order_by(doc, descending = true).keyset(2, page.next);
+        [b, c] <- tail.data;
+        true <- b.key.code == "b" and c.key.code == "c"
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Ordered aggregate syntax, filtered nulls and an independent HAVING condition. */
+groups(pool: Pool): Bool ->
+    let code = Product.field_code();
+    let quantity = Product.field_quantity();
+    let groups = Product.bind(pool, "gamma").query().group_by(Product.column_warehouse());
+    let codes = ProductExpression("string_agg(").arg(SqlText(), code, ", ").arg(SqlText(), "|", " ORDER BY ")
+        .arg(SqlText(), code, " DESC)").metric(SqlText());
+    let large = ProductExpression("max(").arg(SqlBigInt(), quantity, ") FILTER (WHERE ")
+        .arg(SqlBigInt(), quantity, " > ").arg(SqlBigInt(), 5, ")").metric(SqlBigInt());
+    let having = ProductExpression("bool_or(").arg(SqlBigInt(), quantity, " > ").arg(SqlBigInt(), 5, ")").having();
+    when {
+        Ok([west, main]) <- groups.order_by(codes, descending = true).select(codes.and_select(large));
+        true <- west.key == "west" and west.value == {Some("d|a"), Some(6)};
+        true <- main.key == "main" and main.value == {Some("c|b"), None};
+        Ok([winner]) <- groups.having_count_at_least(2).having(having).select(codes);
+        true <- winner.key == "west" and winner.value == Some("d|a");
+        Ok([]) <- groups.having_count_at_least(3).having(having).select(codes)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** A borrowed transaction can use a separate generated model and nullable Boolean projections. */
+borrowed(connection: Connection): Result[Unit, Error] ->
+    let test = WarehouseExpression("").arg(SqlText(), Warehouse.field_label(), " IS NOT NULL");
+    when {
+        Ok([Some(true), Some(true)]) <- Warehouse.bind(connection, "gamma").query()
+            .filter(test.predicate()).select_values(test.value(SqlBoolean()))
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Missing warehouse results")) };
+    Ok(Unit).
+
+verify(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-expressions")
+    } else { _ -> false };
+    let passed = rows(pool, root + "/trace") and ranks(pool) and groups(pool) and transaction[Unit](pool, borrowed) == Ok(Unit);
+    assert(Directory.remove_all(root) == Ok(Unit));
+    passed.
+
+assert(verify());
+println("Typed extension operands, filters, projections, ordering, unions, groups and transactions passed").

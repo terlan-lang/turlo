@@ -1,0 +1,181 @@
+#!/usr/bin/env -S terlc run
+/** Follow a host request through a scheduled enqueue, retry and quarantine. */
+import turlo.http.Failures.FailurePolicy.
+import orders.Database.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, execute}.
+import std.http.{Request, Response}.
+import std.io.Console.println.
+import std.service.Context.{RequestContext, Source, Trace}.
+import std.system.Environment.
+import turlo.http.Failures.
+import turlo.queue.{PostgresJobs, Queue}.
+import turlo.runtime.Work.
+import turlo.observability.Diagnostics.{Journal, Scope}.
+import turlo.queue.PostgresJobs.{JobHandler, QueuedJob, Destination}.
+import turlo.scheduling.PostgresSchedules.{Runner, Completed, ScheduleHandler}.
+import turlo.orm.QueryEvents.QueryEvents.
+import turlo.queue.Queue.{Quarantined, Processed}.
+import turlo.scheduling.Scheduling.Occurrence.
+import turlo.runtime.Work.Budget.
+
+type Rejected.
+struct Send { scope: Scope, dest: Destination }.
+struct Delivery { reject: Bool }.
+
+impl ScheduleHandler for Send {
+    (target: Send) perform(connection: Connection, item: Occurrence): Result[String, Error] ->
+        when { Ok(_) <- target.scope.dispatch_in(connection, target.dest, {secret: "private-payload"}) }
+        else { Err(reason) -> Err(reason) };
+        Ok("private-output").
+    (target: Send) succeeded(item: Occurrence, output: String): Unit -> Unit.
+    (target: Send) failed(item: Occurrence, reason: Error): Unit -> Unit.
+}.
+
+impl JobHandler for Delivery {
+    (target: Delivery) perform(connection: Connection, job: QueuedJob, budget: Budget): Result[Unit, Error] ->
+        when {
+            Ok(value) <- job.payload.get("secret");
+            Ok("private-payload") <- value.as_string()
+        } else { _ -> Err(Error(Rejected, "private-codec")) };
+        if {
+            target.reject -> when { Ok(_) <- execute(connection, "SELECT 1/0", []) } else { Err(reason) -> Err(reason) };
+                Err(Error(Rejected, "private-worker"));
+            _ -> Ok(Unit)
+        }.
+}.
+
+request(sampled: Bool): Request ->
+    let identity = RequestContext(request_id = "request-42", connection_id = "private-connection",
+        route_id = "private-route", handler_id = "private-handler", release_id = "test", actor_id = None,
+        source = Source(module_name = "orders", function_name = "handler", file = "private-file", line = 1),
+        trace = Some(Trace(trace_id = "11111111111111111111111111111111", parent_span_id = "2222222222222222", sampled = sampled)));
+    Request(path = "/private-path", headers = [{"authorization", "private-token"}], body = "private-body").with_context(identity).
+
+event(events: Json, index: Int, expected: String): Bool ->
+    when {
+        Ok(entry) <- events.at(index);
+        Ok(kind) <- entry.get("event");
+        Ok(value) <- kind.as_string();
+        Ok(trace) <- entry.get("trace_id");
+        Ok("11111111111111111111111111111111") <- trace.as_string()
+    } else { _ -> false };
+    value == expected.
+
+inspect(journal: Journal, id: Int): Bool ->
+    when {
+        Err(_) <- journal.inspect("");
+        Ok(other) <- journal.inspect("another");
+        Ok(empty) <- other.get("events");
+        Ok(0) <- empty.length();
+        Ok(report) <- journal.inspect("request-42");
+        false <- report.to_string().contains("private-");
+        Ok(events) <- report.get("events");
+        Ok(8) <- events.length();
+        Ok(first) <- events.at(0);
+        Ok(unlinked) <- first.get("job_id");
+        true <- unlinked.is_null();
+        Ok(stamp) <- first.get("recorded_at");
+        Ok(recorded) <- stamp.as_string();
+        true <- recorded != "";
+        true <- event(events, 0, "log.info");
+        true <- event(events, 1, "http.exception");
+        true <- event(events, 2, "http.response");
+        true <- event(events, 3, "db.query");
+        true <- event(events, 4, "job.queued");
+        true <- event(events, 5, "schedule.completed");
+        true <- event(events, 6, "job.retry");
+        true <- event(events, 7, "job.failed");
+        Ok(query) <- events.at(3);
+        Ok(fields) <- query.get("fields");
+        Ok(time) <- fields.get("duration_ns");
+        Ok(duration) <- time.as_int();
+        true <- duration >= 0;
+        Ok(failed) <- events.at(7);
+        Ok(key) <- failed.get("job_id");
+        Ok(job) <- key.as_int();
+        true <- job == id;
+        Ok(details) <- failed.get("fields");
+        Ok(attempt) <- details.get("attempt");
+        Ok(2) <- attempt.as_int()
+    } else { _ -> false };
+    true.
+
+bounded(journal: Journal, dest: Destination): Bool ->
+    when {
+        Some(scope) <- journal.scope("bulk");
+        Ok(_) <- execute(journal.pool, "INSERT INTO public.turlo_diagnostics(request_id,trace_id,parent_span_id,event,fields) "
+            + "SELECT 'bulk','','','log.info',jsonb_build_object('position',n) FROM generate_series(1,200) n ORDER BY n", []);
+        Ok(full) <- journal.inspect("bulk");
+        Ok(complete) <- full.get("truncated");
+        true <- complete.to_string() == "false";
+        Ok(all) <- full.get("events");
+        Ok(200) <- all.length();
+        Ok(id) <- scope.dispatch(dest, {secret: "private-payload"});
+        Ok(report) <- journal.inspect("bulk");
+        Ok(flag) <- report.get("truncated");
+        true <- flag.to_string() == "true";
+        Ok(events) <- report.get("events");
+        Ok(200) <- events.length();
+        Ok(first) <- events.at(0);
+        Ok(fields) <- first.get("fields");
+        Ok(position) <- fields.get("position");
+        Ok(2) <- position.as_int();
+        Ok(last) <- events.at(199);
+        Ok(value) <- last.get("job_id");
+        Ok(key) <- value.as_int()
+    } else { _ -> false };
+    key == id.
+
+check(pool: Pool): Bool ->
+    let journal = Journal(pool = pool);
+    let req = request(true);
+    when {
+        None <- journal.request(Request(path = "/"));
+        Some(local) <- journal.request(request(false));
+        true <- local.trace_id == "";
+        Some(scope) <- journal.request(req);
+        Ok(_) <- scope.info("orders.create")
+    } else { _ -> false };
+    let policy = FailurePolicy[Error]().report_to(scope);
+    let response = scope.http(req, (input: Request) -> policy.respond(input, "private-operation", Error(Rejected, "private-exception")));
+    let item = Occurrence(name = "private-schedule", minute = 42);
+    let runner = Runner(pool = pool, scope = "orders");
+    when {
+        true <- response.status_code() == 500;
+        Ok(Some(_)) <- QueryEvents().listen(scope).one(pool, "SELECT $1::text AS value /* private-sql */", [Json.encode("private-binding")]);
+        Ok(jobs) <- PostgresJobs.named(pool, "private-queue");
+        Ok(dest) <- jobs.destination("private-kind", 1, 0);
+        Ok(Completed(_)) <- scope.schedule(runner, item, Send(scope = scope, dest = dest));
+        Ok(worker) <- Queue.worker(1, 0);
+        Ok(retry) <- Queue.retry_policy(2, 0);
+        Ok(budget) <- Work.within_ms(30000)
+    } else { _ -> false };
+    let consumer = jobs.consumer(Delivery(reject = true), retry).observe(journal);
+    when {
+        Err(_) <- worker.once(consumer, budget);
+        Ok(Quarantined) <- worker.once(consumer, budget);
+        Ok(Some(job)) <- jobs.failed_after(0);
+        true <- inspect(journal, job.id);
+        Ok(true) <- jobs.replay(job.id);
+        Ok(Processed) <- worker.once(jobs.consumer(Delivery(reject = false), retry).observe(journal), budget);
+        Ok(report) <- journal.inspect("request-42");
+        Ok(events) <- report.get("events");
+        true <- event(events, 8, "job.processed");
+        true <- bounded(journal, dest)
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- Database.connect_default(url)
+    } else { _ -> false };
+    check(pool).
+
+assert(run());
+println("Redacted HTTP, SQL, scheduler and worker diagnostics passed").

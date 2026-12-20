@@ -1,0 +1,111 @@
+/** Shared authorization and response contracts for generated bearer-protected collection and detail routes. */
+module turlo.auth.Members.
+
+import std.core.{Option, Result, String}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import turlo.auth.Auth.
+import turlo.auth.Auth.BearerCredential.
+import turlo.http.Output.JsonSuccess.
+import turlo.orm.Pagination.Pagination.
+import turlo.http.Problems.JsonProblem.
+
+/** A policy authenticates the request and returns its authorized parent scope.
+ * Return the bearer challenge, a denial or an unavailable response on failure.
+ */
+pub trait ScopePolicy[Guard] {
+    /** Resolve the scope from trusted identity data before parsing a member key. */
+    (guard: Guard) authorize_scope(request: Request): Result[String, Response].
+}.
+
+/** A single configured bearer credential grants access to one scope.
+ * An absent or invalid configuration disables access.
+ */
+pub struct BearerScope { #scope: Option[String], #credential: Option[BearerCredential] }.
+
+/** Validate a token digest once. Missing or invalid settings fail closed at dispatch. */
+pub constructor BearerScope {
+    /** Validate the optional credential once. */
+    (scope: Option[String], digest: Option[String]): BearerScope ->
+        when { Some(text) <- digest; Ok(credential) <- Auth.credential(text) }
+        else { _ -> BearerScope { #scope: scope, #credential: None } };
+        BearerScope { #scope: scope, #credential: Some(credential) }
+}.
+
+/** Report a service failure without exposing provider diagnostics. */
+pub unavailable(code: String): JsonProblem ->
+    JsonProblem(status = 503, description = "Service unavailable", code = code, headers = []).
+
+/** Authenticate a fixed-scope caller. The generated handler also verifies the path scope. */
+pub impl ScopePolicy for BearerScope {
+    /** Return the trusted scope or reject the request before opening storage. */
+    (guard: BearerScope) authorize_scope(request: Request): Result[String, Response] ->
+        when { Some(scope) <- guard.#scope; true <- not scope.trim().is_empty(); Some(credential) <- guard.#credential }
+        else { _ -> Err(unavailable("auth_unavailable").respond()) };
+        if {
+            credential.verifies(request.header("authorization")) -> Ok(scope);
+            _ -> Err(Auth.unauthenticated())
+        }.
+}.
+
+/** Resolve the parent and reject missing or mismatched route parameters independently of the policy. */
+pub authorized_scope[Guard](guard: ScopePolicy[Guard], request: Request, parameter: String): Result[String, Response] ->
+    when { Ok(scope) <- guard.authorize_scope(request) } else { Err(response) -> Err(response) };
+    if {
+        request.param(parameter) == Some(scope) -> Ok(scope);
+        _ -> Err(Auth.forbidden())
+    }.
+
+/** The record does not exist in the authorized scope. */
+pub missing(label: String): JsonProblem ->
+    JsonProblem(status = 404, description = label + " not found", code = label.lowercase() + "_not_found", headers = []).
+
+/** The member path parameter does not match the model's key type. */
+pub invalid(label: String, key: String): JsonProblem ->
+    JsonProblem(status = 422, description = "Invalid " + label.lowercase() + " " + key,
+        code = "invalid_" + label.lowercase() + "_" + key, headers = []).
+
+/** Return a generic storage error for connection, query and decoding failures. */
+pub storage_failure(): Response -> unavailable("storage_unavailable").respond().
+
+/** Add the shared bearer, path and response metadata to a member operation. */
+pub operation(label: String, id: String, scope: String, key: String, key_schema: Json, schema: Json, errors: Json): Json ->
+    let success = JsonSuccess(status = 200, description = label + " and current revision");
+    let found = missing(label).document(success.document(errors, schema));
+    let denied = Auth.access_denied().document(Auth.bearer_required().document(found));
+    Json.encode({operationId: id, security: [{bearer: Json.array()}], parameters: [
+        Json.encode({name: scope, required: true, schema: {"type": "string"}}).put("in", "path"),
+        Json.encode({name: key, required: true, schema: key_schema}).put("in", "path")
+    ], responses: unavailable("auth_unavailable").document(denied, ["storage_unavailable"])}).
+
+/** Document a counted collection using the same public item schema as its detail route. */
+pub page_schema(pagination: Pagination, item: Json): Json ->
+    Json.encode({"type": "object", required: ["data", "page", "per_page", "total", "last_page", "has_more"],
+        properties: {
+            data: {"type": "array", items: item},
+            page: {"type": "integer", minimum: 1},
+            per_page: {"type": "integer", minimum: 1, maximum: pagination.max_size},
+            total: {"type": "integer", minimum: 0}, last_page: {"type": "integer", minimum: 1},
+            has_more: {"type": "boolean"}
+        }}).
+
+/** Describe the authenticated collection, including its paging limits and validation errors. */
+pub collection_operation(label: String, scope: String, item: Json): Json ->
+    let pagination = Pagination();
+    let success = JsonSuccess(status = 200, description = label + " collection ordered by key");
+    let errors = Json.encode({"422": {description: "Invalid page", content: {"application/json": {schema: {
+        "type": "object", required: ["error", "field"], properties: {
+            error: {"type": "string", "const": "invalid_pagination"},
+            field: {"type": "string", "enum": ["page", "per_page"]}
+        }
+    }}}}});
+    let responses = success.document(errors, page_schema(pagination, item));
+    let denied = Auth.access_denied().document(Auth.bearer_required().document(responses));
+    Json.encode({operationId: "index" + label, security: [{bearer: Json.array()}], parameters: [
+        Json.encode({name: scope, required: true, schema: {"type": "string"}}).put("in", "path"),
+        Json.encode({name: "page", schema: {"type": "integer", minimum: 1, "default": 1}}).put("in", "query"),
+        Json.encode({name: "per_page", schema: {"type": "integer", minimum: 1,
+            maximum: pagination.max_size, "default": pagination.default_size}}).put("in", "query")
+    ], responses: unavailable("auth_unavailable").document(denied, ["storage_unavailable"])}).

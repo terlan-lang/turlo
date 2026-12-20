@@ -1,0 +1,18 @@
+#!/usr/bin/env -S terlc run
+/** Register one optional package and the built-in offline commands. */
+import std.collections.Map.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.io.Console.eprintln.
+import std.system.Environment.
+import providers.Startup.
+import turlo.console.Discovery.
+
+let environment = case Environment.get("STATUS_LABEL") {
+    Some(value) -> Map({"STATUS_LABEL", value});
+    _ -> Map[String, String]()
+};
+case Startup.application(environment) {
+    Ok(plan) -> Discovery.run(plan, Startup.routes, Startup.document, []);
+    Err(error) -> eprintln(error.message)
+}.

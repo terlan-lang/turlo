@@ -1,0 +1,23 @@
+#!/bin/sh
+# Restore the exact locked provider from the release mirror. No lockfile rewrite.
+set -eu
+framework=$1
+compiler=$2
+framework=$(CDPATH= cd -- "$framework" && pwd -P)
+[ -f terlan.lock ] && [ -f terlan.toml ] || { echo 'turlo install: expected terlan.toml and terlan.lock' >&2; exit 1; }
+if [ -d vendor/turlo ]; then
+    [ -s vendor/turlo.sha256 ] || { echo "turlo install: missing vendor/turlo.sha256" >&2; exit 1; }
+    (cd vendor/turlo && "$framework/bin/fingerprint") | cmp -s - vendor/turlo.sha256 || {
+        echo 'turlo install: framework snapshot changed. Restore vendor/turlo and vendor/turlo.sha256 together.' >&2
+        exit 1
+    }
+fi
+url=https://github.com/terlan-lang/terlan-postgres.git
+revision=$(sed -n 's/^terlan-postgres = { git = "https:\/\/github\.com\/terlan-lang\/terlan-postgres\.git", rev = "\([a-f0-9]*\)" }$/\1/p' terlan.toml)
+if [ -n "$revision" ]; then
+    cache=${TERLAN_PACKAGE_CACHE_DIR:-"$PWD/.terlan/packages"}
+    if [ ! -e "$cache/git/$revision" ]; then
+        "$framework/bin/seed-package" "$framework/distribution/terlan-postgres.bundle" "$url" "$revision" "$cache"
+    fi
+fi
+exec "$compiler" check .

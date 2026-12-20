@@ -1,0 +1,68 @@
+/** Example package contributing an operational label and a schema change. */
+module status_extension.Status.
+
+import std.collections.{List, Map}.
+import std.core.{Error, Int, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import std.io.Console.println.
+import turlo.foundation.Extensions.{Extension, Package}.
+import turlo.foundation.Lifecycle.Configured.
+import turlo.routing.RouterFilters.RouterFilters.
+import turlo.routing.Middleware.ResponseFilter.
+import turlo.routing.Routes.{Get, Route, RouteSet}.
+import turlo.database.Schema.
+import turlo.database.Schema.Table.
+
+/** Explicitly enable this package on an application's package list. */
+pub type StatusPage.
+
+/** Read the same package-scoped label for the CLI and the HTTP endpoint. */
+label(settings: Map[String, String]): String ->
+    case settings.get("STATUS_LABEL") { Some(value) -> value; None -> "unknown" }.
+
+type InvalidLabel.
+
+/** This example prints one status line. Check that contract before startup. */
+check_label(settings: Map[String, String]): Result[Unit, Error] ->
+    let value = label(settings);
+    if {
+        value.contains("\n") or value.contains("\r") -> Err(Error(InvalidLabel, "STATUS_LABEL must fit on one line"));
+        _ -> Ok(Unit)
+    }.
+
+/** Describe a single read-only JSON response. */
+describe(): Json ->
+    Json.encode({operationId: "readStatus", responses: {"200": {description: "Application status"}}}).
+
+/** Capture only the resolved public label. */
+route(value: String): Route ->
+    Route(Get, "/status", (_request: Request) -> Response().json({status: value}), describe).named("status.show").
+
+/** Register the endpoint without opening storage. */
+routes(settings: Map[String, String]): RouteSet -> RouteSet().add(route(label(settings))).
+
+/** Emit the same value from an application command. */
+show(settings: Map[String, String], args: List[String]): Result[Int, Error] ->
+    when { true <- args.is_empty() } else { _ -> Ok(2) };
+    let _printed = println(label(settings));
+    Ok(0).
+
+/** Keep status responses out of shared caches while leaving other paths alone. */
+type FreshStatus.
+
+impl ResponseFilter for FreshStatus {
+    (filter: FreshStatus) transform(request: Request, response: Response): Response ->
+        if { request.path() == "/status" -> response.with_header("Cache-Control", "no-store"); _ -> response }.
+}.
+
+/** Declare the complete package surface together. */
+pub impl Extension for StatusPage {
+    /** Installing a package only declares its schema. Publication is explicit. */
+    (_page: StatusPage) contribute(): Package ->
+        Package("status").setting("STATUS_LABEL", "ready").routes(routes).command("status:show", show)
+            .response_filter(FreshStatus).on(Configured, check_label)
+            .migration("status_history", [Table("status_history").identity().text("label")]).
+}.

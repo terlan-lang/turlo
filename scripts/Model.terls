@@ -1,0 +1,1862 @@
+#!/usr/bin/env -S terlc run
+/** Generate scoped PostgreSQL row mappings from an application's catalog. */
+import std.collections.List.
+import std.core.{Int, Option, String}.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.io.Console.eprintln.
+import std.io.File.
+import std.system.Arguments.
+
+/** A selected column and its checked driver accessor. */
+struct Column { name: String, kind: String, accessor: String, nullable: Bool, instant: Bool, labels: String }.
+
+/** Report a generator failure without writing a partial module. */
+failure(reason: String): Bool ->
+    let _printed = eprintln("turlo model: " + reason);
+    false.
+
+/** Read a catalog string. Missing metadata fails the subsequent exact match. */
+text(value: Json, name: String): String ->
+    when { Ok(field) <- value.get(name); Ok(content) <- field.as_string() } else { _ -> "" };
+    content.
+
+/** Look up a column, table or constraint by an exact metadata property. */
+lookup(items: Json, field: String, value: String, index: Int, table: Bool): Option[Json] ->
+    when { Ok(item) <- items.at(index) } else { _ -> None };
+    if {
+        text(item, field) == value and (not table or text(item, "schema") == "public") -> Some(item);
+        _ -> lookup(items, field, value, index + 1, table)
+    }.
+
+/** Resolve an application field against the validated physical column list. */
+resolve_column(name: String, mappings: List[String]): String ->
+    case mappings {
+        [] -> name;
+        [entry | rest] -> case entry.split_once("=") {
+            Some({field, actual}) -> if { field == name -> actual; _ -> resolve_column(name, rest) };
+            _ -> resolve_column(name, rest)
+        }
+    }.
+
+/** Identity is the default for every column without an explicit mapping. */
+physical(name: String): String ->
+    when { Some(config) <- Arguments.get(17); true <- config != "" } else { _ -> name };
+    resolve_column(name, config.split(",")).
+
+/** Normalize instants independently of the connection time zone and DateStyle. */
+expression(field: Column): String ->
+    let actual = physical(field.name);
+    if {
+        field.labels != "" or field.kind == "Vector" -> actual + "::text";
+        field.instant -> "(replace(to_char(timezone('UTC', " + actual + "), 'YYYY-MM-DD HH24:MI:SS.US'), ' ', 'T') || 'Z')";
+        _ -> actual
+    }.
+
+/** PostgreSQL evaluates these columns numerically. Cast only final results for the driver. */
+numeric_field(field: Column): Bool ->
+    field.accessor == "decimal" or field.accessor == "floating".
+
+/** Alias the projected value once for every driver decoder and outer query. */
+select_column(field: Column): String ->
+    let value = expression(field);
+    if { numeric_field(field) -> value + "::text AS " + field.name;
+        value == field.name -> value; _ -> value + " AS " + field.name }.
+
+/** Translate only mapped assignments. Constructor and request names stay logical. */
+write_aliases(names: List[String]): String ->
+    let pairs = [{name: name, actual: physical(name)} | name <- names];
+    let arms = ["        \"" + pair.name + "\" -> \"" + pair.actual + "\";" | pair <- pairs, pair.actual != pair.name];
+    if {
+        arms.is_empty() -> "";
+        _ -> "\n/** Resolve a generated assignment to the corresponding PostgreSQL column. */\n"
+            + "write_column(name: String): String ->\n    case name {\n" + String.join(arms, "\n")
+            + "\n        _ -> name\n    }.\n"
+    }.
+
+/** Advance an explicitly selected updated_at instant on successful optimistic edits. */
+touch(columns: Catalog): String ->
+    when {
+        Some(fields) <- Arguments.get(6);
+        true <- ("," + fields + ",").contains(",updated_at,");
+        Some(item) <- lookup(columns.items, "name", physical("updated_at"), 0, false);
+        true <- text(item, "userTypeName") == "timestamptz";
+        Ok(flag) <- item.get("generated"); Ok(false) <- flag.as_bool()
+    } else { _ -> "" };
+    ", " + physical("updated_at") + " = statement_timestamp()".
+
+/** Pair each relation with its snapshot's schema-qualified enum definitions. */
+struct Catalog { items: Json, enums: Json }.
+
+/** Keep compatibility with snapshots that contain no custom types. */
+catalog(relation: Json, snapshot: Json): Option[Catalog] ->
+    when { Ok(items) <- relation.get("columns") } else { _ -> None };
+    let enums = case snapshot.get("enums") { Ok(values) -> values; _ -> Json.array() };
+    Some(Catalog(items = items, enums = enums)).
+
+/** Require an array of strings and escape template names and interpolation in source literals. */
+label_source(labels: Json, index: Int, result: String): Option[String] ->
+    when { Ok(value) <- labels.at(index) } else { _ ->
+        if { index == 0 -> None; _ -> Some("[" + result + "]") }
+    };
+    when { Ok(_) <- value.as_string() } else { _ -> None };
+    let literal = value.to_string().replace("$", "$\" + \"").replace("__", "_\" + \"_");
+    let separator = if { index == 0 -> ""; _ -> ", " };
+    label_source(labels, index + 1, result + separator + literal).
+
+/** Match the exact PostgreSQL type namespace, retaining the catalog's label order. */
+enum_labels(enums: Json, schema: String, kind: String, index: Int): Option[String] ->
+    when { Ok(item) <- enums.at(index) } else { _ -> None };
+    if {
+        text(item, "schema") != schema or text(item, "name") != kind -> enum_labels(enums, schema, kind, index + 1);
+        _ -> when { Ok(labels) <- item.get("labels") } else { _ -> None };
+            label_source(labels, 0, "")
+    }.
+
+/** Require checked values for enum and timestamp assignments. */
+input_kind(field: Column): String ->
+    if {
+        field.instant -> "Timestamp";
+        field.labels == "" -> field.kind;
+        _ -> "__MODEL__" + field.name.utf8_slice(0, 1).uppercase() + field.name.utf8_slice(1, field.name.byte_size() - 1) + "Label"
+    }.
+
+/** Emit a single source of enum choices for constructors, HTTP input and public schemas. */
+choice_source(field: Column): String ->
+    when { true <- field.labels != "" } else { _ -> "" };
+    let name = field.name;
+    let kind = input_kind(field);
+    "\n/** PostgreSQL labels in snapshot order for " + name + ". */\n"
+        + "pub " + name + "_choices(): Choices -> Choices(labels = " + field.labels + ").\n"
+        + "\n/** A checked " + name + " label for typed inserts and changes. */\n"
+        + "pub struct " + kind + " { #label: String }.\n"
+        + "\n/** Return None if the supplied label does not match the snapshot exactly. */\n"
+        + "pub " + name + "(value: String): Option[" + kind + "] ->\n"
+        + "    if { " + name + "_choices().accepts_label(value) -> Some(" + kind + " { #label: value }); _ -> None }.\n".
+
+/** Read the database representation before applying an application codec. */
+storage_column(columns: Catalog, name: String): Option[Column] ->
+    when {
+        Some(item) <- lookup(columns.items, "name", physical(name), 0, false);
+        Ok(flag) <- item.get("nullable");
+        Ok(nullable) <- flag.as_bool()
+    } else { _ -> None };
+    let kind = text(item, "userTypeName");
+    let schema = text(item, "userTypeSchema");
+    if {
+        schema == "public" and kind == "vector" -> Some(Column(name = name, kind = "Vector", accessor = "vector", nullable = nullable, instant = false, labels = ""));
+        schema != "pg_catalog" -> when { Some(labels) <- enum_labels(columns.enums, schema, kind, 0) } else { _ -> None };
+            Some(Column(name = name, kind = "String", accessor = "string", nullable = nullable, instant = false, labels = labels));
+        kind == "json" or kind == "jsonb" -> Some(Column(name = name, kind = "Json", accessor = "json", nullable = nullable, instant = false, labels = ""));
+        kind == "timestamptz" -> Some(Column(name = name, kind = "String", accessor = "string", nullable = nullable, instant = true, labels = ""));
+        kind == "text" or kind == "varchar" -> Some(Column(name = name, kind = "String", accessor = "string", nullable = nullable, instant = false, labels = ""));
+        kind == "int8" or kind == "int4" or kind == "int2" -> Some(Column(name = name, kind = "Int", accessor = "int", nullable = nullable, instant = false, labels = ""));
+        kind == "numeric" -> Some(Column(name = name, kind = "Numeric", accessor = "decimal", nullable = nullable, instant = false, labels = ""));
+        kind == "float4" or kind == "float8" -> Some(Column(name = name, kind = "Float", accessor = "floating", nullable = nullable, instant = false, labels = ""));
+        kind == "bool" -> Some(Column(name = name, kind = "Bool", accessor = "bool", nullable = nullable, instant = false, labels = ""));
+        _ -> None
+    }.
+
+/** Resolve a text codec from the mapping. Encrypted fields have distinct
+ * generated types so their ciphertext cannot be interchanged by a setter. */
+column(columns: Catalog, name: String): Option[Column] ->
+    when { Some(field) <- storage_column(columns, name) } else { _ -> None };
+    when { Some(spec) <- Arguments.get(26); true <- spec != "" } else { _ -> Some(field) };
+    let codec = resolve_column(name, spec.split(","));
+    when { true <- codec != name } else { _ -> Some(field) };
+    let kind = if { codec == "Encrypted" -> "__MODEL__" + link_label(name); _ -> codec + "Value" };
+    Some(Column(name = name, kind = kind, accessor = "codec", nullable = field.nullable, instant = false, labels = "")).
+
+/** Vector and codec values cross the driver boundary as text. */
+driver_read(field: Column): String ->
+    if {
+        field.accessor == "codec" -> "read_codec_" + field.name + "(row)";
+        numeric_field(field) -> "Numerics." + field.accessor + "(row, \"" + field.name + "\")";
+        field.kind == "Vector" -> "Vectors.read(row, \"" + field.name + "\")";
+        _ -> "row." + field.accessor + "(\"" + field.name + "\")"
+    }.
+
+/** Decode a projected JSON value or the text of a pgvector coordinate list. */
+batch_read(field: Column, source: String): String ->
+    if {
+        field.accessor == "codec" -> "batch_codec_" + field.name + "(" + source + ")";
+        numeric_field(field) -> "Numerics." + field.accessor + "_value(" + source + ")";
+        field.kind == "Vector" -> "Vectors.decode(" + source + ")";
+        _ -> source + ".as_" + field.accessor + "()"
+    }.
+
+/** Generate null detection separately so driver failures never become absent values. */
+optional(field: Column): String ->
+    let name = field.name;
+    "\n/** Decode " + name + " without conflating SQL NULL and a failed read. */\n"
+        + "read_" + name + "(row: Row): Result[Option[" + field.kind + "], Error] ->\n"
+        + "    when { Ok(empty) <- row.bool(\"__null_" + name + "\") } else { Err(error) -> Err(error) };\n"
+        + "    if {\n        empty -> Ok(None);\n"
+        + "        _ -> when { Ok(value) <- " + driver_read(field) + " } else { Err(error) -> Err(error) };\n"
+        + "            Ok(Some(value))\n    }.\n\n".
+
+/** Serialize documents as text parameters so only an absent option binds SQL NULL. */
+bound_value(field: Column): String ->
+    if {
+        field.accessor == "codec" and field.nullable -> "case value { None -> Json.null(); Some(item) -> encode_codec_" + field.name + "(item) }";
+        field.accessor == "codec" -> "encode_codec_" + field.name + "(value)";
+        (field.kind == "Vector" or field.kind == "Numeric") and field.nullable -> "case value { None -> Json.null(); Some(item) -> Json.string(item.text()) }";
+        field.kind == "Vector" or field.kind == "Numeric" -> "Json.string(value.text())";
+        field.kind == "Json" and field.nullable -> "case value { None -> Json.null(); Some(item) -> Json.string(item.to_string()) }";
+        field.kind == "Json" -> "Json.string(value.to_string())";
+        field.nullable -> "case value { None -> Json.null(); Some(item) -> Json.encode(item) }";
+        _ -> "Json.encode(value)"
+    }.
+
+/** Expose JSON path predicates only on document columns. */
+document_source(field: Column): String ->
+    when { true <- field.kind == "Json" } else { _ -> "" };
+    "\n/** Test a path in " + field.name + ". Omit segments to match the entire document. */\n"
+        + "pub " + field.name + "_path(parts: List[String] = []): JsonPath[__MODEL__Filter, __SCOPE_TYPE__, __MODEL__] ->\n"
+        + "    JsonPath[__MODEL__Filter, __SCOPE_TYPE__, __MODEL__](parts, calculation(field_" + field.name + "()), scalar_filter).\n".
+
+/** Match the local calendar day of an instant. Bind both the day and the
+ * zone, leaving time zone rules and daylight saving transitions to PostgreSQL.
+ */
+calendar_source(field: Column): String ->
+    when { true <- field.instant } else { _ -> "" };
+    "\n/** Compare " + field.name + " with an instant or select its local date. SQL NULL never matches. */\n"
+        + "pub " + field.name + "(): TimeField[__MODEL__Filter, Timestamp] ->\n"
+        + "    TimeField[__MODEL__Filter, Timestamp]((test: TimeTest) -> operand((plan: Conditions) -> test.append_time(plan, \"" + physical(field.name) + "\"))).\n"
+        + "\n/** Match " + field.name + " on a calendar date. PostgreSQL resolves the supplied zone. */\n"
+        + "pub " + field.name + "_on(day: Date, zone: String = \"UTC\"): __MODEL__Filter ->\n"
+        + "    " + field.name + "().date(zone).equal_to(day).\n".
+
+/** PostgreSQL real requires single precision for both list and cursor operands. */
+real_column(field: Column, columns: Catalog): Bool ->
+    when { true <- field.kind == "Float"; Some(item) <- lookup(columns.items, "name", physical(field.name), 0, false) }
+    else { _ -> false };
+    text(item, "userTypeName") == "float4".
+
+/** Emit equality for every scalar and literal substring search for text columns. */
+predicate_source(field: Column, kind: String, columns: Catalog): String ->
+    when { false <- field.kind == "Vector" } else { _ ->
+        "\n/** Select " + field.name + " for cosine search. */\n"
+            + "pub field_" + field.name + "(): __MODEL__VectorColumn -> __MODEL__VectorColumn { #column: \"" + physical(field.name) + "\" }.\n"
+    };
+    let value = bound_value(field);
+    let target = if { field.kind == "Json" -> physical(field.name) + "::jsonb"; _ -> expression(field) };
+    when { false <- numeric_field(field) } else { _ ->
+        let storage = if { real_column(field, columns) -> "StoredReal"; _ -> "StoredNumber" };
+        let scalar = "ScalarField[__MODEL__Filter, __SCOPE_TYPE__, " + field.kind + ", __MODEL__]";
+        "\n/** Match a stored number using PostgreSQL numeric equality. */\n"
+            + "pub by_" + field.name + "(value: " + kind + "): __MODEL__Filter ->\n"
+            + "    comparison(\"" + target + "\", " + value + ", false).\n"
+            + "\n/** Compare the stored number before its text projection. */\n"
+            + "pub field_" + field.name + "(): " + scalar + " ->\n"
+            + "    let input = ValueSet[__SCOPE_TYPE__, " + field.kind + "]({plan: Subqueries.fixed_fragment(\"" + target + "\"),\n"
+            + "        read: (row: Row, name: String) -> Numerics." + field.accessor + "(row, name)});\n"
+            + "    " + scalar + "(scalar_filter, input.scalar(), " + storage + ").\n"
+    };
+    let search = if {
+        field.kind != "String" or field.instant or field.labels != "" -> "";
+        _ -> "\n/** Match literal text within " + field.name + ". Percent and underscore are literal. Set insensitive to fold both sides with PostgreSQL lower. */\n"
+            + "pub contains_" + field.name + "(text: String, insensitive: Bool = false): __MODEL__Filter ->\n"
+            + "    comparison(\"" + target + "\", Json.string(text), true, insensitive).\n"
+    };
+    "\n/** Match " + field.name + " using a bound parameter. */\n"
+        + "pub by_" + field.name + "(value: " + kind + "): __MODEL__Filter ->\n"
+        + "    let encoded = " + value + ";\n"
+        + "    comparison(\"" + target + "\", encoded, false).\n" + search + calendar_source(field) + document_source(field)
+        + "\n/** Refer to the mapped " + field.name + " column in a typed subquery. */\n"
+        + "pub field_" + field.name + "(): __MODEL__Column[" + field.kind + "] ->\n"
+        + "    mapped_column[" + field.kind + "](\"" + target + "\", Rank" + field.kind + ", (row: Row, name: String) -> row." + field.accessor + "(name)).\n".
+
+/** Order only by selected, validated scalar aliases. The key is always the final tie-breaker. */
+order_source(field: Column, columns: Catalog): String ->
+    let cast = if {
+        field.kind == "Numeric" -> ", \"::numeric\"";
+        real_column(field, columns) -> ", \"::real\"";
+        field.kind == "Float" -> ", \"::double precision\"";
+        _ -> ""
+    };
+    "\n/** Append " + field.name + " to the sort order. Pass true for descending order. */\n"
+        + "pub (builder: __MODEL__Query) order_by_" + field.name + "(descending: Bool = false): __MODEL__Query ->\n"
+        + "    sort_column(builder, \"" + field.name + "\", \"" + expression(field) + "\", descending,\n"
+        + "        column_" + field.name + "().fields(), position_" + field.name + cast + ").\n"
+        + "\n/** Order the locking selection by " + field.name + " before its key tie-breaker. */\n"
+        + "pub (locks: __MODEL__Locks) order_by_" + field.name + "(descending: Bool = false): __MODEL__Locks ->\n"
+        + "    __MODEL__Locks { #query: locks.#query.order_by_" + field.name + "(descending), #lock: locks.#lock }.\n"
+        + "\n/** Bind the mapped " + field.name + " value at a keyset boundary. */\n"
+        + "position_" + field.name + "(row: Row): Result[Json, Error] ->\n"
+        + "    when { Ok(value) <- column_" + field.name + "().read(row) } else { Err(reason) -> Err(reason) };\n    Ok(" + bound_value(field) + ").\n".
+
+/** Generate an aggregate over a fixed, validated column expression. */
+measure_source(field: Column, operation: String, cast: String, kind: String, decoder: String): String ->
+    let sql = operation + "(" + expression(field) + ")" + cast;
+    let aggregate = if { kind == "Numeric" -> "Numerics.summary"; _ -> "Aggregates." + decoder };
+    let derived = if { kind == "Numeric" -> "Numerics.derived"; _ -> "Derived." + decoder };
+    "\n/** Compute " + operation + " over " + field.name + " in scope. Returns None without non-null inputs. */\n"
+        + "pub (builder: __MODEL__Query) " + operation + "_" + field.name + "(): Result[Option[" + kind + "], Error] ->\n"
+        + "    when { Ok(row) <- measure(builder, \"" + sql + "\") } else { Err(reason) -> Err(reason) };\n"
+        + "    " + aggregate + "(row).\n"
+        + "\n/** Compute " + operation + " over " + field.name + " per group. All-null groups retain their count and return None. */\n"
+        + "pub (groups: __MODEL__Groups[K]) " + operation + "_" + field.name
+        + "(): Result[List[Summary[K, Option[" + kind + "]]], Error] ->\n"
+        + "    grouped_measure[K, Option[" + kind + "]](groups, \"" + sql + "\", " + aggregate + ").\n"
+        + "\n/** Join the " + operation + " of " + field.name + " per key with its row count. All-null inputs yield None. */\n"
+        + "pub (source: __MODEL__Derived[K]) " + operation + "_" + field.name
+        + "(): Target[__SCOPE_TYPE__, K, Summary[Option[K], Option[" + kind + "]]] ->\n"
+        + "    Derived.summaries[__SCOPE_TYPE__, K, " + kind + "](derived_plan(source, \"" + sql + "\"), source.#read, " + derived
+        + (if { kind == "String" -> ""; _ -> ", true" }) + ").\n".
+
+/** Integer sums are range checked by PostgreSQL. Averages use its numeric text output. */
+aggregates(field: Column): String ->
+    when { false <- numeric_field(field) } else { _ ->
+        String.concat([measure_source(field, operation, "::text", field.kind, "average") | operation <- ["min", "max", "sum", "avg"]])
+    };
+    when { true <- field.kind == "Int" or field.kind == "String" } else { _ -> "" };
+    let decoder = if { field.kind == "Int" -> "integer"; _ -> "text" };
+    let extrema = measure_source(field, "min", "", field.kind, decoder)
+        + measure_source(field, "max", "", field.kind, decoder);
+    when { true <- field.kind == "Int" } else { _ -> extrema };
+    extrema + measure_source(field, "sum", "::bigint", "Int", "integer")
+        + measure_source(field, "avg", "::text", "Float", "average").
+
+/** Reuse the full record's expression and null marker for a single typed projection. */
+projection_source(field: Column, kind: String, selected: String, read: String): String ->
+    let key = if { field.kind == "Json" -> physical(field.name) + "::jsonb"; _ -> expression(field) };
+    let marker = if { field.nullable -> ", " + key + " IS NULL AS __null_" + field.name; _ -> "" };
+    let output = if { numeric_field(field) -> selected; _ -> key + " AS " + field.name + marker };
+    let names = field.name + if { field.nullable -> ", __null_" + field.name; _ -> "" };
+    "\n/** Select " + field.name + " as " + kind + " without decoding an entire record. */\n"
+        + "pub column_" + field.name + "(): Projection[__MODEL__Field, " + kind + "] ->\n"
+        + "    Projection[__MODEL__Field, " + kind + "](__MODEL__Field { #sql: \"" + selected
+        + "\", #group_key: \"" + key + "\", #group_output: \"" + output + "\", #output: \"" + names + "\" }, (row: Row) -> " + read + ",\n"
+        + "        (row: Json) -> when {\n" + batch_decode(field)
+        + "\n        } else { _ -> Err(Error(InvalidSnapshot, \"Invalid projected " + field.name + "\")) };\n"
+        + "        Ok(col_" + field.name + ")).\n".
+
+/** Accumulate source fragments in declaration order. */
+struct Parts { selection: String, scalar_names: String, scalar_fields: String, fields: String, decode: String, batch: String, values: String, helpers: String, nulls: String, flags: String, batch_helpers: String, filters: String }.
+
+/** Give both the null branch and the scalar branch an explicit result type. */
+batch_optional(field: Column): String ->
+    when { false <- field.kind == "Json" } else { _ ->
+        "\n/** SQL null and JSON null have the same JSON representation. Read the SQL marker. */\n"
+            + "batch_" + field.name + "(row: Json): Result[Option[Json], Error] ->\n"
+            + "    when { Ok(marker) <- row.get(\"__null_" + field.name + "\"); Ok(empty) <- marker.as_bool();\n"
+            + "        Ok(value) <- row.get(\"" + field.name + "\") }\n"
+            + "    else { _ -> Err(Error(InvalidSnapshot, \"Invalid mapped document\")) };\n"
+            + "    if { empty -> Ok(None); _ -> Ok(Some(value)) }.\n"
+    };
+    "\n/** Decode a nullable " + field.name + " in a mapped snapshot. */\n"
+        + "batch_" + field.name + "(value: Json): Result[Option[" + field.kind + "], Error] ->\n"
+        + "    when { false <- value.is_null() } else { _ -> Ok(None) };\n"
+        + "    when { Ok(item) <- " + batch_read(field, "value") + " }\n"
+        + "    else { _ -> Err(Error(InvalidSnapshot, \"Invalid mapped " + field.name + "\")) };\n"
+        + "    Ok(Some(item)).\n".
+
+/** Decode one field of a bulk result locally, retaining explicit SQL nulls. */
+batch_decode(field: Column): String ->
+    let name = field.name;
+    when { false <- field.kind == "Json" } else { _ ->
+        let read_json = if { field.nullable -> "batch_" + name + "(row)"; _ -> "row.get(\"" + name + "\")" };
+        "        Ok(col_" + name + ") <- " + read_json
+    };
+    let read = batch_read(field, "raw_" + name);
+    let decoder = if {
+        field.nullable -> "batch_" + name + "(raw_" + name + ")";
+        _ -> read
+    };
+    "        Ok(raw_" + name + ") <- row.get(\"" + name + "\");\n        Ok(col_" + name + ") <- " + decoder.
+
+/** Add a driver decoder and a named constructor argument for one projected column. */
+append(parts: Parts, field: Column, columns: Catalog): Parts ->
+    let name = field.name;
+    let kind = if { field.nullable -> "Option[" + field.kind + "]"; _ -> field.kind };
+    let read = if {
+        field.nullable -> "read_" + name + "(row)";
+        _ -> driver_read(field)
+    };
+    let separator = if { parts.values == "" -> ""; _ -> ", " };
+    let next = if { parts.decode == "" -> ""; _ -> ";\n" };
+    let helper = if { field.nullable -> optional(field); _ -> "" };
+    let flag = if { field.nullable -> ", " + physical(name) + " IS NULL AS __null_" + name; _ -> "" };
+    let extra = if { field.nullable -> "    __null_" + name + ": Bool,\n"; _ -> "" };
+    let declaration = "    " + name + ": " + kind + ",\n";
+    let selected = select_column(field);
+    Parts(selection = parts.selection + separator + selected,
+        scalar_names = if { field.instant or field.labels != "" or field.kind == "Vector" or numeric_field(field) -> parts.scalar_names; _ -> parts.scalar_names + separator + selected },
+        scalar_fields = if { field.instant or field.labels != "" or field.kind == "Vector" or numeric_field(field) -> parts.scalar_fields; _ -> parts.scalar_fields + declaration },
+        fields = parts.fields + declaration,
+        decode = parts.decode + next + "        Ok(col_" + name + ") <- " + read,
+        batch = parts.batch + next + batch_decode(field),
+        batch_helpers = parts.batch_helpers + (if { field.nullable -> batch_optional(field); _ -> "" }),
+        values = parts.values + separator + name + " = col_" + name,
+        helpers = parts.helpers + helper + choice_source(field), nulls = parts.nulls + flag, flags = parts.flags + extra,
+        filters = parts.filters + source_column(field) + (if { field.accessor == "codec" -> ""; _ -> predicate_source(field, kind, columns) }) + projection_source(field, kind, selected + flag, read)
+            + aggregates(field)).
+
+/** Reject missing and unsupported columns before generating code. */
+project(columns: Catalog, names: List[String], parts: Parts): Option[Parts] ->
+    case names {
+        [] -> Some(parts);
+        [name | rest] -> case column(columns, name) {
+            None -> let _reported = failure("missing or unsupported column " + name); None;
+            Some(field) -> project(columns, rest, append(parts, field, columns))
+        }
+    }.
+
+/** Fragments for required inputs and typed optional setters. */
+struct Writes { required: String, initial: String, setters: String,
+    inputs: String, columns: String, overrides: String }.
+
+/** Preserve the storage type without any projection decoder or formatting. */
+source_type(field: Column): String ->
+    let value = input_kind(field);
+    if { field.nullable -> "Option[" + value + "]"; _ -> value }.
+
+source_column(field: Column): String ->
+    let source_signature = "SourceColumn[__MODEL__Source, " + source_type(field) + "]";
+    "\n/** Select the physical " + field.name + " column for a database-side insert. */\n"
+        + "pub source_" + field.name + "(): " + source_signature + " ->\n"
+        + "    " + source_signature + "(__MODEL__Source { #name: \"" + physical(field.name) + "\" }).\n".
+
+/** Preserve the source model while assigning only generated destinations. */
+source_pair(name: String, value: String): String ->
+    "{name: \"" + physical(name) + "\", source: " + value + ".descriptor()}".
+
+source_setter(field: Column): String ->
+    "\n/** Supply the " + field.name + " column from the same source model. */\n"
+        + "pub (mapping: __MODEL__From[Field]) with_" + field.name
+        + "(value: SourceColumn[Field, " + source_type(field) + "]): __MODEL__From[Field] ->\n"
+        + "    let rest = [item | item <- mapping.#columns, item.name != \"" + physical(field.name) + "\"];\n"
+        + "    __MODEL__From { #columns: [" + source_pair(field.name, "value") + " | rest] }.\n".
+
+/** Require all non-defaulted values and reject managed fields in the write list. */
+validate_writes(columns: Catalog, index: Int, scope: String, key: String, allowed: String): Bool ->
+    when { Ok(item) <- columns.items.at(index) } else { _ -> true };
+    let name = text(item, "name");
+    when {
+        Ok(gen) <- item.get("generated"); Ok(generated) <- gen.as_bool();
+        Ok(id) <- item.get("identity"); Ok(identity) <- id.as_bool();
+        Ok(flag) <- item.get("nullable"); Ok(nullable) <- flag.as_bool();
+        Ok(default_value) <- item.get("default")
+    } else { _ -> failure("missing column metadata for " + name) };
+    let managed_time = text(item, "userTypeName") == "timestamptz"
+        and (name == "created_at" or name == "updated_at" or name == physical("created_at") or name == physical("updated_at"));
+    let managed = generated or identity or managed_time;
+    let selected = allowed.contains("," + name + ",");
+    let required = not nullable and default_value.is_null();
+    if {
+        managed and (selected or name == scope or (name == key and not identity) or name == "revision") ->
+            failure("cannot write database-managed column " + name);
+        required and not generated and not identity and not selected and name != scope and name != key ->
+            failure("missing required insert column or default for " + name);
+        _ -> validate_writes(columns, index + 1, scope, key, allowed)
+    }.
+
+/** Share the database encoding between draft values and conflict constants. */
+encoded_assignment(field: Column): String ->
+    if {
+        field.instant and field.nullable -> "case value { None -> Json.null(); Some(item) -> Json.string(item.text()) }";
+        field.instant -> "Json.string(value.text())";
+        field.labels != "" and field.nullable -> "case value { None -> Json.null(); Some(item) -> Json.string(item.#label) }";
+        field.labels != "" -> "Json.string(value.#label)";
+        _ -> bound_value(field)
+    }.
+
+/** Read back the checked input type, distinguishing defaults from explicit SQL NULL. */
+draft_reader(field: Column, editing: Bool = false): String ->
+    let owner = if { editing -> "__MODEL__Change"; _ -> "New__MODEL__" };
+    let kind = input_kind(field);
+    let result = if { field.nullable -> "Option[" + kind + "]"; _ -> kind };
+    let decode = if {
+        field.accessor == "codec" -> "Ok(item) <- batch_codec_" + field.name + "(value)";
+        field.kind == "Json" -> "Ok(source) <- value.as_string(); Ok(item) <- Json.parse(source)";
+        field.kind == "Vector" -> "Ok(item) <- Vectors.decode(value)";
+        field.kind == "Numeric" -> "Ok(item) <- Numerics.decimal_value(value)";
+        field.kind == "Float" -> "Ok(item) <- value.as_float()";
+        field.instant -> "Ok(source) <- value.as_string(); Some(item) <- Timestamps.parse(source)";
+        field.labels != "" -> "Ok(source) <- value.as_string(); Some(item) <- " + field.name + "(source)";
+        _ -> "Ok(item) <- value.as_" + field.accessor + "()"
+    };
+    "\n/** Read the supplied " + field.name + " input. Omission returns None."
+        + (if { field.nullable -> " Explicit SQL NULL returns Some(None)."; _ -> "" }) + " */\n"
+        + "pub (draft: " + owner + ") " + field.name + "(): Option[" + result + "] ->\n"
+        + (if { editing and field.kind == "Int" and not field.nullable ->
+            "    when { [] <- [name | name <- draft.#increments, name == \"" + field.name + "\"] } else { _ -> None };\n";
+            _ -> "" })
+        + "    when { [value] <- assigned_values(draft.#fields, \"" + field.name + "\") } else { _ -> None };\n"
+        + (if { field.nullable -> "    when { false <- value.is_null() } else { _ -> Some(None) };\n"; _ -> "" })
+        + "    when { " + decode + " } else { _ -> None };\n"
+        + (if { field.nullable -> "    Some(Some(item)).\n"; _ -> "    Some(item).\n" }).
+
+/** Read pending assignments and remove both absolute and relative operations. */
+change_access(field: Column): String ->
+    let name = field.name;
+    draft_reader(field, true)
+        + "\n/** Leave " + name + " untouched by this change. */\n"
+        + "pub (change: __MODEL__Change) without_" + name + "(): __MODEL__Change ->\n"
+        + "    __MODEL__Change { #fields: without_field(change.#fields, \"" + name + "\"),\n"
+        + "        #increments: without_increment(change.#increments, \"" + name + "\") }.\n"
+        + if {
+            field.kind != "Int" or field.nullable -> "";
+            _ -> "\n/** Read the pending signed adjustment. Absolute assignments return None. */\n"
+                + "pub (change: __MODEL__Change) delta_" + name + "(): Option[Int] ->\n"
+                + "    when { [_] <- [item | item <- change.#increments, item == \"" + name + "\"];\n"
+                + "        [value] <- assigned_values(change.#fields, \"" + name + "\");\n"
+                + "        Ok(delta) <- value.as_int() } else { _ -> None };\n"
+                + "    Some(delta).\n"
+        }.
+
+/** A setter on a new record. */
+type DraftSetter.
+/** A setter on a revision-checked edit. */
+type EditSetter.
+/** A setter retaining an existing target key. */
+type PivotSetter.
+/** A setter for a link whose target has yet to be inserted. */
+type AttributeSetter.
+/** Select one generated receiver and its assignment rules. */
+type SetterTarget = DraftSetter | EditSetter | PivotSetter | AttributeSetter.
+
+/** A nullable setter distinguishes an explicit None from omitting the call. */
+setter(field: Column, target: SetterTarget): String ->
+    let owner = case target {
+        AttributeSetter -> "__MODEL__Attributes";
+        PivotSetter -> "__MODEL__Pivot";
+        DraftSetter -> "New__MODEL__";
+        EditSetter -> "__MODEL__Change"
+    };
+    let links = case Arguments.get(9) { Some(names) -> "," + names; _ -> "" };
+    let method = if {
+        target == EditSetter -> "set_" + field.name;
+        links.contains("," + field.name + "=") -> "with_" + field.name + "_key";
+        _ -> "with_" + field.name
+    };
+    let input = input_kind(field);
+    let kind = if { field.nullable -> "Option[" + input + "]"; _ -> input };
+    let value = encoded_assignment(field);
+    let note = if { field.nullable -> " Pass None to write SQL NULL."; _ -> "" };
+    "\n/** Set " + field.name + " on a new input, replacing any previous setting." + note + " */\n"
+        + "pub (input: " + owner + ") " + method + "(value: " + kind + "): " + owner + " ->\n"
+        + "    let encoded = " + value + ";\n"
+        + if {
+            target == PivotSetter -> "    " + owner + " { key: input.key, #fields: assign(input.#fields, \"" + field.name + "\", encoded) }.\n";
+            target != EditSetter -> "    " + owner + " { #fields: assign(input.#fields, \"" + field.name + "\", encoded) }.\n";
+            _ -> "    edit_field(input, \"" + field.name + "\", encoded).\n"
+        }.
+
+/** Share the update pipeline across writable documents on one mapper. */
+document_writer(): String ->
+    "\n"
+        + "/** Apply one bound document edit through the selected scope and connection. */\n"
+        + "edit_document(builder: __MODEL__Query, key: __KEY_TYPE__, column: String, parent: List[String], edit: DocumentEdit): Result[Bool, Error] ->\n"
+        + "    let selection = builder.filter(by___KEY__(key)).#selection;\n"
+        + "    let mapper = selection.scope;\n"
+        + "    let update = document_update(column, \"__SCOPE_COLUMN__\", Json.encode(mapper.#scope), parent, edit);\n"
+        + "    let sql = \"UPDATE public.__TABLE__ SET revision = revision + 1__TOUCH__, \" + update.sql;\n"
+        + "    let plan = conditions(selection.predicates, {sql: sql, params: update.params});\n"
+        + "    when { Ok(count) <- mapper.#events.execute(mapper.#target, plan.sql, plan.params) } else { Err(reason) -> Err(reason) };\n"
+        + "    Ok(count == 1).\n".
+
+/** Generate scoped edits only for writable JSON and JSONB columns. */
+document_write(field: Column): String ->
+    when { true <- field.kind == "Json" } else { _ -> "" };
+    "\n"
+        + "/** Set a member of an existing object in " + field.name + ". The parent defaults to the root.\n"
+        + " * A scope, key, predicate or parent mismatch returns false. Success advances the\n"
+        + " * revision once. Query listeners observe the write. Record callbacks do not run. */\n"
+        + "pub (builder: __MODEL__Query) put_" + field.name + "(key: __KEY_TYPE__, name: String, value: Json, parent: List[String] = []): Result[Bool, Error] ->\n"
+        + "    edit_document(builder, key, \"" + physical(field.name) + "\", parent, PutMember(name, value)).\n"
+        + "\n"
+        + "/** Remove an existing object member from " + field.name + ", including a stored JSON null.\n"
+        + " * Missing members and unmatched rows return false without advancing the revision.\n"
+        + " * A successful scoped write advances it once and skips record callbacks. */\n"
+        + "pub (builder: __MODEL__Query) remove_" + field.name + "_member(key: __KEY_TYPE__, name: String, parent: List[String] = []): Result[Bool, Error] ->\n"
+        + "    edit_document(builder, key, \"" + physical(field.name) + "\", parent, RemoveMember(name)).\n"
+        + "\n"
+        + "/** Replace an existing zero-based array element in " + field.name + ". Negative positions,\n"
+        + " * missing elements and unmatched rows return false. A successful scoped write\n"
+        + " * advances the revision once and skips record callbacks. */\n"
+        + "pub (builder: __MODEL__Query) replace_" + field.name + "_at(key: __KEY_TYPE__, index: Int, value: Json, parent: List[String] = []): Result[Bool, Error] ->\n"
+        + "    edit_document(builder, key, \"" + physical(field.name) + "\", parent, ReplaceElement(index, value)).\n".
+
+/** Only a required writable integer can be adjusted without a NULL policy. */
+adjustment(field: Column): String ->
+    when { true <- field.kind == "Int" and not field.nullable } else { _ -> "" };
+    "\n/** Add a signed delta to the stored " + field.name + " on update. This replaces any\n"
+        + " * prior assignment to this field. Zero leaves the change untouched. */\n"
+        + "pub (change: __MODEL__Change) add_" + field.name + "(delta: Int): __MODEL__Change ->\n"
+        + "    if { delta == 0 -> change; _ -> edit_field(change, \"" + field.name + "\", Json.int(delta), true) }.\n"
+        + "\n/** Add a signed delta to " + field.name + " for one key matching the scoped selection.\n"
+        + " * A successful change advances the revision once. Zero delta or no match returns false.\n"
+        + " * Add an explicit revision predicate for optimistic checks. Query listeners observe the\n"
+        + " * statement. Record callbacks do not run. Constraint and overflow errors propagate. */\n"
+        + "pub (builder: __MODEL__Query) adjust_" + field.name + "(key: __KEY_TYPE__, delta: Int): Result[Bool, Error] ->\n"
+        + "    when { true <- delta != 0 } else { _ -> Ok(false) };\n"
+        + "    let selected = builder.filter(by___KEY__(key));\n"
+        + "    when { Ok(count) <- selected.update_all(__MODEL__Change().add_" + field.name + "(delta)) } else { Err(reason) -> Err(reason) };\n"
+        + "    Ok(count == 1).\n".
+
+/** Omit the field from an insert so PostgreSQL applies its current default. */
+default_setter(field: Column): String ->
+    "\n/** Remove the " + field.name + " override so the database supplies its default. */\n"
+        + "pub (input: New__MODEL__) default_" + field.name + "(): New__MODEL__ ->\n"
+        + "    New__MODEL__ { #fields: without_field(input.#fields, \"" + field.name + "\") }.\n".
+
+/** Copy the stored representations of timestamps and enum labels. JSON columns
+ * keep the distinction between a document containing null and SQL NULL. */
+copy_field(field: Column): String ->
+    let body = if {
+        field.accessor == "codec" and field.nullable -> bound_value(field).replace("case value ", "case snapshot." + field.name + " ");
+        field.accessor == "codec" -> "encode_codec_" + field.name + "(snapshot." + field.name + ")";
+        _ -> bound_value(field).replace("value", "snapshot." + field.name)
+    };
+    "{name: \"" + field.name + "\", value: " + body + "}".
+
+/** Only explicitly allowed columns receive write operations. */
+write_fields(columns: Catalog, names: List[String], parts: Writes, child: Bool = false): Option[Writes] ->
+    case names {
+        [] -> Some(parts);
+        [name | rest] -> when {
+            Some(field) <- column(columns, name);
+            Some(item) <- lookup(columns.items, "name", physical(name), 0, false);
+            Ok(default_value) <- item.get("default")
+        } else { _ -> None };
+        let required = not field.nullable and default_value.is_null();
+        let separator = if { parts.initial == "" -> ""; _ -> ", " };
+        let argument = if { required -> separator + name + ": " + input_kind(field); _ -> "" };
+        let initial = if {
+            required and field.accessor == "codec" -> separator + "{name: \"" + name + "\", value: encode_codec_" + name + "(" + name + ")}";
+            required and (field.instant or field.kind == "Vector" or field.kind == "Numeric") -> separator + "{name: \"" + name + "\", value: Json.string(" + name + ".text())}";
+            required and field.labels != "" -> separator + "{name: \"" + name + "\", value: Json.string(" + name + ".#label)}";
+            required and field.kind == "Json" -> separator + "{name: \"" + name + "\", value: Json.string(" + name + ".to_string())}";
+            required -> separator + "{name: \"" + name + "\", value: Json.encode(" + name + ")}";
+            _ -> ""
+        };
+        let create = if {
+            required and child -> "";
+            required -> setter(field, DraftSetter);
+            _ -> setter(field, DraftSetter) + default_setter(field)
+        };
+        write_fields(columns, rest, Writes(required = parts.required + argument, initial = parts.initial + initial,
+            setters = parts.setters + create + (if { child -> ""; _ -> setter(field, EditSetter) + adjustment(field) + document_write(field) + change_access(field) }),
+            inputs = parts.inputs + (if { required -> separator + name + ": SourceColumn[Field, " + input_kind(field) + "]"; _ -> "" }),
+            columns = parts.columns + (if { required -> separator + source_pair(name, name); _ -> "" }),
+            overrides = parts.overrides + (if { required -> ""; _ -> source_setter(field) })), child)
+    }.
+
+/** Only caller-assigned keys belong in the insert constructor and bindings. */
+insert_key(key: String, identity: Bool): Writes ->
+    if {
+        identity -> Writes(required = "", initial = "", setters = "", inputs = "", columns = "", overrides = "");
+        _ -> Writes(required = key + ": __KEY_TYPE__",
+            initial = "{name: \"" + key + "\", value: Json.encode(" + key + ")}", setters = "",
+            inputs = key + ": SourceColumn[Field, __KEY_TYPE__]", columns = source_pair(key, key), overrides = "")
+    }.
+
+/** Documents travel as serialized text so SQL NULL survives alongside JSON null. */
+document_cases(columns: Catalog, names: List[String]): String ->
+    case names {
+        [] -> "";
+        [name | rest] -> let actual = physical(name);
+            let tail = document_cases(columns, rest);
+            when { Some(item) <- lookup(columns.items, "name", actual, 0, false) } else { _ -> tail };
+            let kind = text(item, "userTypeName");
+            if {
+                kind == "json" or kind == "jsonb" ->
+                    "        \"" + actual + "\" -> \"(src.__documents->>'" + actual + "')::" + kind + "\";\n" + tail;
+                _ -> tail
+            }
+    }.
+
+/** Use physical names from checked assignments and preserve scalar bulk decoding. */
+bulk_columns(body: String, columns: Catalog, names: List[String]): String ->
+    let arms = document_cases(columns, names);
+    if {
+        arms == "" -> body.replace("__BATCH_VALUE__", "\"(src.__draft).\" + name").replace("__DOCUMENTS__", "");
+        _ -> "\n/** Cast serialized documents once and let PostgreSQL decode other columns. */\n"
+            + "batch_expression(name: String): String ->\n    case name {\n" + arms
+            + "        _ -> \"(src.__draft).\" + name\n    }.\n"
+            + body.replace("__BATCH_VALUE__", "batch_expression(name)").replace("__DOCUMENTS__", " item->'data' AS __documents,")
+    }.
+
+/** Only mapped columns and the bound scope may participate in a conflict lookup. */
+struct UniqueKey { tag: String, fields: List[String], null_equal: Bool }.
+
+key_label(name: String): String ->
+    String.concat([part.utf8_slice(0, 1).uppercase() + part.utf8_slice(1, part.length() - 1)
+        | part <- name.split("_"), part != ""]).
+
+/** Only exact column lists are inferable without a predicate, expression or custom operator class. */
+index_parts(item: Json, constraints: Json, table: String): Option[{String, Bool}] ->
+    let name = text(item, "name");
+    let prefix = "CREATE UNIQUE INDEX " + name + " ON public." + table + " USING btree (";
+    when {
+        None <- lookup(constraints, "name", name, 0, false);
+        Some({"", tail}) <- text(item, "definition").split_once(prefix);
+        Some({columns, ending}) <- tail.split_once(")");
+        true <- ending == "" or ending == " NULLS NOT DISTINCT"
+    } else { _ -> None };
+    Some({columns, ending != ""}).
+
+/** Reject deferred constraints and their backing indexes. */
+constraint_parts(item: Json): Option[{String, Bool}] ->
+    let definition = text(item, "definition");
+    let equal = definition.starts_with("UNIQUE NULLS NOT DISTINCT (");
+    let prefix = if { equal -> "UNIQUE NULLS NOT DISTINCT ("; _ -> "UNIQUE (" };
+    when {
+        true <- text(item, "kind") == "u";
+        Some({"", tail}) <- definition.split_once(prefix);
+        Some({columns, ""}) <- tail.split_once(")")
+    } else { _ -> None };
+    Some({columns, equal}).
+
+/** Require exactly one scope and distinct mapped writable fields. */
+add_unique(keys: List[UniqueKey], candidate: Option[{String, Bool}], scope: String, names: List[String]): List[UniqueKey] ->
+    when { Some({columns, equal}) <- candidate } else { _ -> keys };
+    let parts = columns.split(", ");
+    let mapped = [{name, physical(name)} | name <- names];
+    let fields = [name | part <- parts, {name, actual} <- mapped, actual == part];
+    when {
+        [_] <- [part | part <- parts, part == scope];
+        false <- fields.is_empty();
+        true <- fields.length() + 1 == parts.length();
+        true <- [name | name <- fields, [part | part <- fields, name == part].length() > 1].is_empty()
+    } else { _ -> keys };
+    let tag = "__MODEL__By" + String.join([key_label(name) | name <- fields], "And");
+    when { [] <- [key | key <- keys, key.tag == tag] } else { _ -> keys };
+    keys.concat([UniqueKey(tag = tag, fields = fields, null_equal = equal)]).
+
+/** Resolve immediate constraints first, then independent unique indexes. */
+unique_keys(items: Json, index: Int, scope: String, names: List[String], keys: List[UniqueKey],
+    constraints: Json, table: String): List[UniqueKey] ->
+    when { Ok(item) <- items.at(index) } else { _ -> keys };
+    let candidate = if { table == "" -> constraint_parts(item); _ -> index_parts(item, constraints, table) };
+    unique_keys(items, index + 1, scope, names, add_unique(keys, candidate, scope, names), constraints, table).
+
+/** Bind the same field list for preflight, insert arbitration and race recovery. */
+conflict_value(key: UniqueKey): String ->
+    let fields = String.join(["\"" + name + "\"" | name <- key.fields], ", ");
+    let columns = String.join([physical(name) | name <- key.fields], ", ");
+    let equal = if { key.null_equal -> "true"; _ -> "false" };
+    "{names: [" + fields + "], columns: \"__SCOPE_COLUMN__, " + columns + "\", null_equal: " + equal + "}".
+
+/** Select logical field names without exposing physical columns or accepting
+ * arbitrary strings. The selector has one receiver per writable field. */
+update_selector(field: Column): String ->
+    let arithmetic = field.kind == "Int" and not field.nullable;
+    let parameter = if { arithmetic -> "operation: IntegerMerge = Replace"; _ -> "" };
+    let mode = if { arithmetic -> "operation"; _ -> "Replace" };
+    let suffix = if { arithmetic -> ", " + parameter; _ -> "" };
+    let kind = source_type(field);
+    let action = if { arithmetic -> "Merge the supplied " + field.name + " with the stored value, replacing it by default"; _ -> "Copy the supplied " + field.name + " value" };
+    "\n/** " + action + " on conflict when it is outside the match key. */\n"
+        + "pub (updates: __MODEL__Updates) " + field.name + "(" + parameter + "): __MODEL__Updates ->\n"
+        + "    select_update(updates, \"" + field.name + "\", " + mode + ").\n"
+        + "\n/** Bind a constant for " + field.name + " on conflict only, even when omitted from the insert. */\n"
+        + "pub (updates: __MODEL__Updates) " + field.name + "_value(value: " + kind + suffix + "): __MODEL__Updates ->\n"
+        + "    let encoded = " + encoded_assignment(field) + ";\n"
+        + "    select_update(updates, \"" + field.name + "\", " + mode + ", BoundValue(encoded)).\n"
+        + "\n/** Read a compatible column from the stored row or the proposed insert on conflict. */\n"
+        + "pub (updates: __MODEL__Updates) " + field.name + "_from(source: SourceColumn[__MODEL__Source, " + kind + "], row: MergeRow" + suffix + "): __MODEL__Updates ->\n"
+        + "    let column = source.descriptor();\n"
+        + "    select_update(updates, \"" + field.name + "\", " + mode + ", ColumnValue(row, column.#name)).\n".
+
+/** Use a fixed order for default replacements and generated selectors for explicit rules. */
+update_selection(body: String, names: List[String], columns: Catalog): String ->
+    let selectors = String.concat([update_selector(field) | name <- names, Some(field) <- [column(columns, name)]]);
+    let defaults = String.join(["{name: \"" + name + "\", operation: Replace, operand: DraftValue}" | name <- names], ", ");
+    body.replace("__UPDATE_SELECTORS__", selectors).replace("__UPDATE_DEFAULTS__", defaults).
+
+/** Discover scoped unique constraints and standalone indexes over the allowed fields. */
+scoped_unique_keys(constraints: Json, relation: Json, scope: String, names: List[String]): List[UniqueKey] ->
+    let declared = unique_keys(constraints, 0, physical(scope), names, [], constraints, "");
+    case relation.get("indexes") {
+        Ok(indexes) -> unique_keys(indexes, 0, physical(scope), names, declared, constraints, text(relation, "name"));
+        _ -> declared
+    }.
+
+/** Keep the original calls for a scoped primary key. Identity models must
+ * select an actual unique constraint and cannot use a generated ID as input. */
+conflict_source(body: String, constraints: Json, relation: Json, scope: String, key: String, names: List[String], identity: Bool): String ->
+    let primary = UniqueKey(tag = "__MODEL__Primary", fields = [key], null_equal = false);
+    let other = scoped_unique_keys(constraints, relation, scope, names);
+    when { false <- other.is_empty() } else {
+        _ -> if {
+            identity -> "";
+            _ -> body.replace("__KEY_DECLARATIONS__", "").replace("__TARGET_PARAMETER__", "")
+                .replace("__TARGET_ARGUMENT__", "").replace("__TARGET_VALUE__", conflict_value(primary))
+        }
+    };
+    let keys = if { identity -> other; _ -> [primary | other] };
+    let tags = String.concat(["/** Match the bound scope and " + String.join(item.fields, ", ")
+        + ". */\npub type " + item.tag + ".\n\n" | item <- keys]);
+    let variants = String.join([item.tag | item <- keys], " | ");
+    let declarations = tags + "/** Scoped conflict targets declared on this model. */\npub type __MODEL__Conflict = " + variants + ".\n";
+    let default_key = if { identity -> ""; _ -> " = __MODEL__Primary" };
+    let arms = String.join([item.tag + " -> " + conflict_value(item) | item <- keys], ";\n        ");
+    let selector = "\n/** Resolve only catalog-verified conflict columns. */\n"
+        + "conflict_columns(target: __MODEL__Conflict): {names: List[String], columns: String, null_equal: Bool} ->\n"
+        + "    case target {\n        " + arms + "\n    }.\n";
+    body.replace("__KEY_DECLARATIONS__", declarations + selector)
+        .replace("__TARGET_PARAMETER__", ", target: __MODEL__Conflict" + default_key)
+        .replace("__TARGET_ARGUMENT__", ", target")
+        .replace("__TARGET_VALUE__", "conflict_columns(target)").
+
+/** Generate match choices from comparable draft fields. Private codecs have no equality contract. */
+match_selectors(columns: Catalog, names: List[String]): String ->
+    String.concat(["\n/** Match the supplied " + name + " value, including explicit null where allowed. */\n"
+        + "pub (selection: __MODEL__Match) " + name + "(): __MODEL__Match -> select_match(selection, \"" + name + "\").\n"
+        | name <- names, Some(field) <- [column(columns, name)], field.accessor != "codec", field.kind != "Vector"]).
+
+/** Keep the default mapper read-only. Add write imports only on explicit opt-in. */
+with_writes(source: String, columns: Catalog, constraints: Json, relation: Json, scope: String, key: String, identity: Bool, returning: String): Option[String] ->
+    when { Some(names) <- Arguments.get(7); true <- names != "" } else { _ -> Some(source) };
+    when {
+        true <- validate_writes(columns, 0, physical(scope), physical(key), "," + String.join([physical(name) | name <- names.split(",")], ",") + ",");
+        Some(path) <- Arguments.get(8);
+        Ok(body) <- File.read_text(path);
+        Some(upsert_path) <- Arguments.get(18);
+        Ok(upsert) <- File.read_text(upsert_path);
+        Some(parts) <- write_fields(columns, names.split(","), insert_key(key, identity))
+    } else { _ -> None };
+    let imports = "import turlo.orm.Changes.\nimport turlo.orm.Changes.{ComparisonColumn, DocumentValue, InstantValue}.\nimport turlo.orm.Deletion.Deletion.\nimport turlo.orm.Inserts.{Assignment, InsertValues, insert_batches, IntegerMerge, Replace, ConflictEdit, MergeOperand, DraftValue, BoundValue, ColumnValue, MergeRow, ConflictPlan}.\nimport turlo.database.PostgresSessions.\nimport turlo.database.PostgresSessions.{Creating, Created, Updating, Updated, Deleted}.\nimport turlo.orm.Timestamps.\nimport std.core.Unit.\n"
+        + "import turlo.orm.Records.{Loaded, DeleteProvider, UpdateProvider, UpdateError, InvalidRevision, MissingRecord, RevisionConflict}.";
+    let conflicts = conflict_source(upsert, constraints, relation, scope, key, names.split(","), identity);
+    let writes = body + update_selection(conflicts, names.split(","), columns);
+    let copy_key = insert_key(key, identity);
+    let copied = [copy_field(field) | name <- names.split(","), Some(field) <- [column(columns, name)]];
+    let entries = if { identity -> copied; _ -> [copy_key.initial | copied] };
+    let inserted = if { identity -> names.split(","); _ -> [key | names.split(",")] };
+    let comparisons = ["{name: \"" + field.name + "\", column: \"" + physical(field.name) + "\", kind: "
+        + (if { field.instant -> "InstantValue"; _ -> "DocumentValue" }) + "}"
+        | name <- names.split(","), Some(field) <- [column(columns, name)], field.instant or field.kind == "Json"];
+    let readers = String.join([draft_reader(field) | name <- inserted, Some(field) <- [column(columns, name)]], "");
+    let aliases = write_aliases([key | names.split(",")]);
+    let target = if { aliases == "" -> "field.name"; _ -> "write_column(field.name)" };
+    let documents = ["\"" + name + "\" -> \"" + physical(name) + "::jsonb\"; " | name <- inserted,
+        Some(field) <- [column(columns, name)], field.kind == "Json"];
+    let writer = if { documents.is_empty() -> ""; _ -> document_writer() };
+    let match_column = if {
+        documents.is_empty() -> target;
+        _ -> "case field.name { " + String.concat(documents) + "_ -> " + target + " }"
+    };
+    Some(source.replace("import turlo.orm.Records.Loaded.", imports) + aliases + bulk_columns(writes, columns, names.split(",")).replace("__RETURNING__", returning)
+        .replace("__COLUMN_NAME__", target)
+        .replace("__MATCH_SELECTORS__", match_selectors(columns, inserted))
+        .replace("__MATCH_COLUMN__", match_column)
+        .replace("__COMPARISON_COLUMNS__", String.join(comparisons, ", "))
+        .replace("__SAVE_FIELDS__", String.join(copied, ", ")).replace("__COPY_KEY__", copy_key.required).replace("__COPY_FIELDS__", String.join(entries, ", "))
+        .replace("__INSERT_NAMES__", String.join(["\"" + name + "\"" | name <- inserted], ", "))
+        .replace("__INSERT_COLUMNS__", String.join([physical(name) | name <- inserted], ", "))
+        .replace("__FROM_REQUIRED__", parts.inputs).replace("__FROM_INITIAL__", parts.columns).replace("__FROM_SETTERS__", parts.overrides)
+        .replace("__REQUIRED__", parts.required).replace("__INITIAL__", parts.initial).replace("__SETTERS__", writer + parts.setters + readers).replace("__TOUCH__", touch(columns))).
+
+/** Match both columns of a scoped reference against the target mapper's public key.
+ * The application names the related model once and supplies no hand-written join.
+ */
+foreign_key(constraints: Json, index: Int, prefix: String, target: String, model: String, scope: Column, field: Column): Option[{String, String}] ->
+    when { Ok(item) <- constraints.at(index) } else { _ -> None };
+    let definition = text(item, "definition");
+    when {
+        true <- text(item, "kind") == "f" and definition.starts_with(prefix);
+        Some({_, tail}) <- definition.split_once(prefix);
+        Some({table, reference}) <- tail.split_once("(");
+        Some({pair, _}) <- reference.split_once(")");
+        true <- target.starts_with("/** Generated by turlo model from public." + table + ". ");
+        Some({_, signature}) <- target.split_once("Primary key (" + pair + "). */\npub type " + model + "Key = {");
+        Some({fields, _}) <- signature.split_once("}.");
+        [scope_field, key_field] <- fields.split(", ");
+        [parent, scope_type] <- scope_field.split(": ");
+        [key, key_type] <- key_field.split(": ");
+        true <- scope_type == scope.kind and key_type == field.kind
+    } else { _ -> foreign_key(constraints, index + 1, prefix, target, model, scope, field) };
+    Some({parent, key}).
+
+/** Only infer a singular inverse when a key guarantees uniqueness of the
+ * physical link alone or together with its scope, in either column order. */
+unique_link(constraints: Json, index: Int, scope: String, field: String): Bool ->
+    when { Ok(item) <- constraints.at(index) } else { _ -> false };
+    let kind = text(item, "kind");
+    let prefix = if { kind == "p" -> "PRIMARY KEY "; _ -> "UNIQUE " };
+    let definition = text(item, "definition");
+    if {
+        (kind == "p" or kind == "u") and (definition == prefix + "(" + field + ")"
+            or definition == prefix + "(" + field + ", " + scope + ")"
+            or definition == prefix + "(" + scope + ", " + field + ")") -> true;
+        _ -> unique_link(constraints, index + 1, scope, field)
+    }.
+
+/** Collect all sibling columns of an exactly-one check, including unmapped
+ * columns. A partial mapping must never clear a required subject. */
+exclusive_group(constraints: Json, index: Int, name: String): List[String] ->
+    when { Ok(item) <- constraints.at(index) } else { _ -> [] };
+    when {
+        true <- text(item, "kind") == "c";
+        Some({"", tail}) <- text(item, "definition").split_once("CHECK (num_nonnulls(");
+        Some({fields, ""}) <- tail.split_once(") = 1)");
+        true <- (", " + fields + ", ").contains(", " + physical(name) + ", ")
+    } else { _ -> exclusive_group(constraints, index + 1, name) };
+    fields.split(", ").
+
+/** Build the child draft without any reference supplied by the parent. */
+child_fields(columns: Catalog, names: String, excluded: List[String]): Option[Writes] ->
+    let omitted = "," + String.join(excluded, ",") + ",";
+    let remaining = [name | name <- names.split(","), not omitted.contains("," + name + ",")];
+    when {
+        Some(key) <- Arguments.get(5);
+        Some(item) <- lookup(columns.items, "name", physical(key), 0, false);
+        Ok(flag) <- item.get("identity");
+        Ok(identity) <- flag.as_bool()
+    } else { _ -> None };
+    write_fields(columns, remaining, insert_key(key, identity), true).
+
+/** Emit changes only when the write list covers every affected column. */
+association_body(body: String, constraints: Json, columns: Catalog, field: Column): Option[String] ->
+    when {
+        Some({base, writes}) <- body.split_once("__ASSOCIATION_SECTION__");
+        Some({association, detach}) <- writes.split_once("__DETACH_SECTION__")
+    } else { _ -> None };
+    when {
+        Some(names) <- Arguments.get(7);
+        true <- ("," + names + ",").contains("," + field.name + ",")
+    } else { _ -> Some(base) };
+    let group = exclusive_group(constraints, 0, field.name);
+    let mapped = [{name: name, column: physical(name)} | name <- names.split(",")];
+    let peers = [item.name | item <- mapped, member <- group, item.name != field.name and item.column == member];
+    when { true <- group.is_empty() or peers.length() + 1 == group.length() } else { _ -> Some(base) };
+    let clear = String.join([".set_" + name + "(None)" | name <- peers], "");
+    let note = if { group.is_empty() -> ""; _ -> " Clear all other subject branches." };
+    let value = if { field.nullable -> "Some(parent.__FOREIGN_KEY__)"; _ -> "parent.__FOREIGN_KEY__" };
+    let optional = if { field.nullable and group.is_empty() -> detach; _ -> "" };
+    when { Some(parts) <- child_fields(columns, names, [field.name | peers]) } else { _ -> None };
+    let setters = parts.setters.replace("New__MODEL__", "__MODEL__For__LABEL__");
+    Some(base + association.replace("__PARENT_VALUE__", value)
+        .replace("__CHILD_REQUIRED__", parts.required).replace("__CHILD_INITIAL__", parts.initial)
+        .replace("__CHILD_SETTERS__", setters).replace("__CLEAR_OTHERS__", clear)
+        .replace("__EXCLUSIVE_NOTE__", note) + optional).
+
+/** Use the same draft suffix for a link, its variant and its factory binding. */
+link_label(name: String): String ->
+    name.utf8_slice(0, 1).uppercase() + name.utf8_slice(1, name.length() - 1).
+
+/** Check each declared link against its scoped constraint. Import a shared target once. */
+relationships(source: String, app: String, constraints: Json, columns: Catalog, scope: Column, body: String, links: List[String]): Option[String] ->
+    when { [spec | rest] <- links } else { _ -> Some(source) };
+    when {
+        [name, model] <- spec.split("=");
+        Some(field) <- column(columns, name);
+        Some({parent, key}) <- relationship_key(app, constraints, model, scope, field)
+    } else { _ -> let _reported = failure("expected a scoped foreign key matching the generated mapper for " + spec); None };
+    let imports = "import " + app + "." + model + ".\nimport " + app + "." + model + ".{" + model + "Key, " + model + "Record, " + model + "Filter}.\n";
+    let header = if {
+        source.contains(imports) -> source;
+        _ -> source.replace("import turlo.orm.Records.{BatchRelationship,", imports + "import turlo.orm.Records.{BatchRelationship,")
+    };
+    let link = "{" + parent + ": row.key.__SCOPE__, " + key + ": ";
+    let expression = if {
+        field.nullable -> "key_for_" + name + "(row)";
+        _ -> link + "row.value." + name + "}"
+    };
+    let batch = if { field.nullable -> "optional_many"; _ -> "related_many" };
+    let label = link_label(name);
+    let helper = if {
+        field.nullable -> "/** Preserve the result type when a foreign key is absent. */\nmissing_" + name + "(): Option[" + model + "Record] -> None.\n\n"
+            + "/** Keep the parent scope on every present key. */\nkey_for_" + name + "(row: __MODEL__Record): Option[" + model + "Key] ->\n"
+            + "    case row.value." + name + " { None -> None; Some(item) -> Some(" + link + "item}) }.\n\n";
+        _ -> ""
+    };
+    let missing = if { field.nullable -> ", missing_" + name + "()"; _ -> "" };
+    let unique = unique_link(constraints, 0, physical(scope.name), physical(name));
+    let extra = "import turlo.orm.PostgresRelationships.{singular, InvalidRelationshipSlot}.\n";
+    let context = if { unique and not header.contains(extra) -> header.replace("import turlo.orm.Records.{BatchRelationship,", extra + "import turlo.orm.Records.{BatchRelationship,"); _ -> header };
+    when { Some(selected) <- association_body(body, constraints, columns, field) } else { _ -> None };
+    let link_body = if {
+        unique ->
+            when { Some(path) <- Arguments.get(19); Ok(one) <- File.read_text(path) } else { _ -> None };
+            Some(selected + one);
+        _ -> Some(selected)
+    };
+    when { Some(content) <- link_body } else { _ -> None };
+    let factory = parent_factory(context, content, app, model);
+    let scoped = "{" + parent + ": item.__SCOPE__, " + key + ": ";
+    let result = if { field.nullable -> "Option[" + model + "Key]"; _ -> model + "Key" };
+    let value = if {
+        field.nullable -> "case item." + name + " { None -> None; Some(raw) -> Some(" + scoped + "raw}) }";
+        _ -> scoped + "item." + name + "}"
+    };
+    let code = factory.body.replace("__KEY_RESULT__", result).replace("__KEY_VALUE__", value).replace("__LINK__", name).replace("__RELATED__", model).replace("__LABEL__", label)
+        .replace("__PARENT_VALUE__", if { field.nullable -> "Some(parent.key." + key + ")"; _ -> "parent.key." + key })
+        .replace("__LINK_COLUMN__", physical(name))
+        .replace("__MISSING_HELPER__", helper).replace("__MISSING_ARG__", missing)
+        .replace("__FOREIGN_SCOPE__", parent).replace("__FOREIGN_KEY__", key).replace("__LINK_CAST__", field.kind.replace("String", "text").replace("Int", "bigint").replace("Bool", "boolean"))
+        .replace("__BATCH__", batch).replace("__LINK_KEY__", expression);
+    relationships(factory.header + code, app, constraints, columns, scope, body, rest).
+
+/** Only writable parent mappers supply a creation pipeline. Share its import
+ * with pivot writers and with additional links to the same target. */
+parent_factory(header: String, body: String, app: String, model: String): {header: String, body: String} ->
+    when {
+        Some({before, tail}) <- body.split_once("__BEGIN_PARENT_FACTORY__");
+        Some({writer, suffix}) <- tail.split_once("__END_PARENT_FACTORY__")
+    } else { _ -> {header: header, body: body} };
+    when {
+        Ok(mapper) <- File.read_text("src/" + app + "/" + model + ".terl");
+        true <- mapper.contains("pub struct New" + model + " {") and mapper.contains("pub (hooks: " + model + "Creation) create_many_in(")
+    } else { _ -> {header: header, body: before + suffix} };
+    let imports = "import " + app + "." + model + ".{New" + model + ", " + model + "NoEvent, " + model + "Creation}.\n";
+    let source = if { header.contains(imports) -> header; _ -> header.replace("import std.data.Json.", imports + "import std.data.Json.") };
+    {header: source, body: before + writer + suffix}.
+
+/** Recognize an exact, non-partial unique constraint on both scoped links. */
+unique_pair(constraints: Json, index: Int, scope: String, first: String, second: String): Bool ->
+    when { Ok(item) <- constraints.at(index) } else { _ -> false };
+    when {
+        true <- text(item, "kind") == "u";
+        Some({"", tail}) <- text(item, "definition").split_once("UNIQUE (");
+        Some({fields, ""}) <- tail.split_once(")");
+        [a, b, c] <- fields.split(", ");
+        true <- a == scope or b == scope or c == scope;
+        true <- a == first or b == first or c == first;
+        true <- a == second or b == second or c == second
+    } else { _ -> unique_pair(constraints, index + 1, scope, first, second) };
+    true.
+
+/** Resolve both public key field names through the physical scoped reference. */
+relationship_key(app: String, constraints: Json, model: String, scope: Column, field: Column): Option[{String, String}] ->
+    when { Ok(target) <- File.read_text("src/" + app + "/" + model + ".terl") } else { _ -> None };
+    foreign_key(constraints, 0, "FOREIGN KEY (" + physical(scope.name) + ", " + physical(field.name)
+        + ") REFERENCES ", target, model, scope, field).
+
+/** Key-only link writes require a database default for every non-null attribute. */
+pivot_setters(columns: Catalog, names: List[String], keyed: String, attributes: String): Option[{String, String}] ->
+    when { [name | rest] <- names } else { _ -> Some({keyed, attributes}) };
+    when {
+        Some(field) <- column(columns, name);
+        Some(item) <- lookup(columns.items, "name", physical(name), 0, false);
+        Ok(fallback) <- item.get("default");
+        true <- field.nullable or not fallback.is_null()
+    } else { _ -> None };
+    pivot_setters(columns, rest, keyed + setter(field, PivotSetter), attributes + setter(field, AttributeSetter)).
+
+/** A missing setter preserves the stored column even if INSERT supplied a default. */
+pivot_edit(name: String): String ->
+    let field = physical(name);
+    field + " = CASE WHEN (SELECT fields FROM wanted WHERE k = EXCLUDED.__TARGET_COLUMN__) ? '" + name
+        + "' THEN EXCLUDED." + field + " ELSE stored." + field + " END".
+
+/** Use one typed operation for ordinary and polymorphic relationship sets. */
+link_imports(source: String, app: String, parent: String): String ->
+    source.replace("import std.data.Json.", "import " + app + "." + parent + "." + parent + "Locks.\nimport turlo.orm.Locks.ForUpdate.\nimport turlo.orm.PostgresRelationships.{LinkOperation, AddLinks, RemoveLinks, ReplaceLinks, ToggleLinks, link_parameters}.\nimport std.data.Json.").
+
+/** A validated join endpoint with the target's public scope and key names. */
+type Endpoint = {model: String, field: String, scope: String, key: String}.
+
+/** Generate target creation only for writable related models. Either side
+ * may be read-only even when the join table itself allows updates. */
+with_creator(source: String, app: String, pattern: String, owner: Endpoint, target: Endpoint): String ->
+    when {
+        Ok(mapper) <- File.read_text("src/" + app + "/" + target.model + ".terl");
+        true <- mapper.contains("pub struct New" + target.model + " {") and mapper.contains("pub create_many_with[Listener](")
+    } else { _ -> source };
+    let imports = "import " + app + "." + target.model + ".{New" + target.model + ", " + target.model + "NoEvent, " + target.model + "Creation}.\n";
+    let header = if { source.contains(imports) -> source; _ -> source.replace("import std.data.Json.", imports + "import std.data.Json.") };
+    header + pattern.replace("__CREATE_BINDING__", "").replace("__ORIGIN_SCOPE_VALUE__", "owner." + owner.scope)
+        .replace("__DEST_LABEL__", key_label(target.field))
+        .replace("__DEST__", target.model).replace("__ORIGIN__", owner.model)
+        .replace("__DEST_SCOPE__", target.scope).replace("__ORIGIN_SCOPE__", owner.scope)
+        .replace("__DEST_KEY__", target.key).replace("__ORIGIN_KEY__", owner.key)
+        .replace("__DEST_FIELD__", target.field).replace("__ORIGIN_FIELD__", owner.field).
+
+/** Generate set operations only for an identity-backed join with two required,
+ * writable references. The first declared reference owns the set. */
+with_pair(source: String, app: String, constraints: Json, columns: Catalog, scope: Column): Option[String] ->
+    when {
+        Some(spec) <- Arguments.get(9);
+        [left, right] <- spec.split(",");
+        [owner, parent] <- left.split("=");
+        [name, model] <- right.split("=");
+        Some(writes) <- Arguments.get(7);
+        true <- ("," + writes + ",").contains("," + owner + ",") and ("," + writes + ",").contains("," + name + ",");
+        Some(first) <- column(columns, owner);
+        Some(second) <- column(columns, name);
+        false <- first.nullable or second.nullable;
+        true <- unique_pair(constraints, 0, physical(scope.name), physical(owner), physical(name))
+    } else { _ -> Some(source) };
+    when {
+        Some({left_scope, left_key}) <- relationship_key(app, constraints, parent, scope, first);
+        Some({right_scope, right_key}) <- relationship_key(app, constraints, model, scope, second);
+        Some(path) <- Arguments.get(20);
+        Ok(body) <- File.read_text(path)
+    } else { _ -> None };
+    let extras = [field | field <- writes.split(","), field != owner and field != name];
+    when { Some({setters, fields}) <- pivot_setters(columns, extras, "", "") } else { _ -> Some(source) };
+    when {
+        Some({sets, targets}) <- body.split_once("__CREATE_TARGET__");
+        Some({plain, attributed}) <- targets.split_once("__PIVOT_TARGET__");
+        [base, attributes] <- sets.split("__PIVOT_SECTION__")
+    } else { _ -> None };
+    let creation = if { extras.is_empty() -> plain; _ -> plain + attributed };
+    let section = if { extras.is_empty() -> ""; _ -> attributes.replace("__PIVOT_SETTERS__", setters)
+        .replace("__ATTRIBUTE_SETTERS__", fields)
+        .replace("__PIVOT_NAMES__", String.join(["\"" + field + "\"" | field <- writes.split(",")], ", "))
+        .replace("__PIVOT_EDITS__", String.join([pivot_edit(field) | field <- extras], ", "))
+        .replace("__PIVOT_COLUMNS__", String.join([physical(field) | field <- writes.split(",")], ", "))
+        .replace("__TOUCH__", touch(columns)) };
+    let code = (base + section).replace("__LOCKED_SET__", "")
+        .replace("__SET_KEY__", "__RIGHT__Key").replace("__SET_SCOPE__", "key.__RIGHT_SCOPE__")
+        .replace("__EMPTY_CHANGES__", "{attached: [], detached: [], updated: []}").replace("__SET_CHANGE__", "change_links")
+        .replace("__FROM__", owner).replace("__TO__", name)
+        .replace("__LEFT__", parent).replace("__RIGHT__", model)
+        .replace("__LEFT_SCOPE__", left_scope).replace("__LEFT_KEY__", left_key)
+        .replace("__RIGHT_SCOPE__", right_scope).replace("__RIGHT_KEY__", right_key)
+        .replace("__OWNER_COLUMN__", physical(owner)).replace("__TARGET_COLUMN__", physical(name))
+        .replace("__ACCESSOR__", second.accessor)
+        .replace("__CAST__", second.kind.replace("String", "text").replace("Int", "bigint").replace("Bool", "boolean"));
+    let header = if { extras.is_empty() -> source; _ -> source.replace("import std.data.Json.", "import std.collections.Map.\nimport std.data.Json.") };
+    let from = {model: parent, field: owner, scope: left_scope, key: left_key};
+    let to = {model: model, field: name, scope: right_scope, key: right_key};
+    let forward = with_creator(link_imports(header, app, parent) + code, app, creation, from, to);
+    Some(with_creator(forward, app, creation, to, from)).
+
+
+/** A checked link name and the type of its optional snapshot. */
+type Link = {name: String, kind: String, filters: String}.
+
+/** The individual loaders already validated each mapping and its target. */
+link_parts(spec: String): Link ->
+    when { Some({name, model}) <- spec.split_once("=") }
+    else { _ -> {name: "", kind: "", filters: ""} };
+    {name: name, kind: "Option[" + model + "Record]", filters: "List[" + model + "Filter]"}.
+
+/** Generate one typed page for any subset of declared links. */
+combined_page(source: String, specs: List[String]): Option[String] ->
+    when { Some(path) <- Arguments.get(16); Ok(body) <- File.read_text(path) } else { _ -> None };
+    let links = [link_parts(spec) | spec <- specs];
+    let code = body.replace("__REL_FIELDS__", String.join([link.name + ": " + link.kind | link <- links], ", "))
+        .replace("__REL_FILTER_FIELDS__", String.join(["#for_" + link.name + ": " + link.filters | link <- links], ", "))
+        .replace("__REL_FILTER_ARGS__", String.join(["for_" + link.name + ": " + link.filters + " = []" | link <- links], ", "))
+        .replace("__REL_FILTER_VALUES__", String.join(["#for_" + link.name + ": for_" + link.name | link <- links], ", "))
+        .replace("__REL_ALL__", String.join([link.name + "_link()" | link <- links], ", "))
+        .replace("__REL_ARGS__", String.join(["rows_" + link.name + ": List[" + link.kind + "]" | link <- links], ", "))
+        .replace("__REL_LISTS__", String.join(["rows_" + link.name | link <- links], ", "))
+        .replace("__REL_EMPTY__", String.join(["[]" | _link <- links], ", "))
+        .replace("__REL_HEADS__", String.join(["[item_" + link.name + " | tail_" + link.name + "]" | link <- links], ", "))
+        .replace("__REL_TAILS__", String.join(["tail_" + link.name | link <- links], ", "))
+        .replace("__REL_UNSET__", String.join([link.name + ": None" | link <- links], ", "))
+        .replace("__REL_VALUES__", String.join([link.name + ": item_" + link.name | link <- links], ", "))
+        .replace("__REL_LOADS__", String.join(["Ok(rows_" + link.name + ") <- selected_" + link.name + "(mapper, rows, links)" | link <- links], ";\n        "));
+    Some(source + code).
+
+/** Bind each related mapper to the same scope and connection as its parent. */
+with_relationship(source: String, app: String, constraints: Json, columns: Catalog, scope: Column): Option[String] ->
+    when { Some(spec) <- Arguments.get(9); true <- spec != "" } else { _ -> Some(source) };
+    when { Some(path) <- Arguments.get(10); Ok(body) <- File.read_text(path) } else { _ -> None };
+    let imports = "import turlo.orm.Factories.Parents.\nimport turlo.orm.Children.{Children, Inverse}.\nimport turlo.orm.Eager.\nimport turlo.orm.PostgresRelationships.{grouped, joined_page, counts_by_slot, RelationshipBatch, regroup, InvalidParentScope, FactoryBranch}.\nimport turlo.orm.Records.{BatchRelationship, related_many, optional_many}.";
+    let specs = spec.split(",");
+    when { Some(related) <- relationships(source.replace("import turlo.orm.Records.BatchRelationship.", imports), app, constraints, columns, scope, body, specs) }
+    else { None -> None };
+    when { Some(page) <- combined_page(related, specs) } else { _ -> None };
+    with_subject(page, app, scope, constraints, columns, specs).
+/** A nullable reference that may participate in a checked exclusive group. */
+type Branch = {name: String, variant: String, target: String, scope: String, key: String, cast: String}.
+
+/** Use the public link name for the constructor, including when two links
+ * refer to the same model. Resolve storage aliases only for constraint checks. */
+branch(app: String, scope: Column, constraints: Json, columns: Catalog, spec: String): Option[Branch] ->
+    when {
+        [name, model] <- spec.split("=");
+        Some(field) <- column(columns, name);
+        true <- field.nullable and name != "subject";
+        Some({parent, key}) <- relationship_key(app, constraints, model, scope, field)
+    } else { _ -> None };
+    let label = link_label(name);
+    let cast = field.kind.replace("String", "text").replace("Int", "bigint").replace("Bool", "boolean");
+    Some({name: name, variant: label + "Subject", target: model, scope: parent, key: key, cast: cast}).
+
+/** Match an exact set of distinct columns regardless of the check's order. */
+covers_links(fields: List[String], links: List[Branch]): Bool ->
+    when { [link | rest] <- links } else { _ -> fields.is_empty() };
+    let actual = physical(link.name);
+    let remaining = [field | field <- fields, field != actual];
+    remaining.length() + 1 == fields.length() and covers_links(remaining, rest).
+
+/** Recognize PostgreSQL's exactly-one check. Unrelated nullable links never
+ * gain a union merely because they share the same storage type. */
+exclusive_links(constraints: Json, index: Int, links: List[Branch]): Bool ->
+    when { Ok(item) <- constraints.at(index) } else { _ -> false };
+    when {
+        true <- text(item, "kind") == "c";
+        Some({"", tail}) <- text(item, "definition").split_once("CHECK (num_nonnulls(");
+        Some({fields, ""}) <- tail.split_once(") = 1)");
+        true <- covers_links(fields.split(", "), links)
+    } else { _ -> exclusive_links(constraints, index + 1, links) };
+    true.
+
+/** Extract exactly the loaded branch of a polymorphic result. */
+subject_arm(selected: Branch, links: List[Branch], suffix: String = ""): String ->
+    let patterns = [if { link.name == selected.name -> "Some(value)"; _ -> "None" } | link <- links];
+    "{" + String.join(patterns, ", ") + "} -> Some(" + selected.variant + suffix + "(value));".
+
+/** Let an ordinary typed path start at one variant of the subject union. */
+subject_branch_path(link: Branch): String ->
+    "/** Follow a path only for " + link.name + " subjects. Other variants keep their record and yield None. */\n"
+        + "pub on_" + link.name + "[T](next: RelationshipPath[__SCOPE_TYPE__, " + link.target + "Record, T]): RelationshipPath[__SCOPE_TYPE__, __MODEL__Subject, T] ->\n"
+        + "    Eager.branch[__SCOPE_TYPE__, __MODEL__Subject, " + link.target + "Record, T](next,\n"
+        + "        (subject: __MODEL__Subject) -> case subject { " + link.variant + "(record) -> Some(record); _ -> None }).".
+
+/** Scope-check the typed key before dispatching to the target mapper. */
+subject_lookup(link: Branch): String ->
+    link.variant + "Key(key) -> when { true <- key." + link.scope + " == mapper.#scope } else { _ -> Ok(None) };\n"
+        + "            case " + link.target + ".bind(mapper.#target, mapper.#scope).observing(mapper.#events).find(key." + link.key + ") {\n"
+        + "                Ok(Some(row)) -> Ok(Some(" + link.variant + "(row)));\n"
+        + "                Ok(None) -> Ok(None);\n"
+        + "                Err(reason) -> Err(reason)\n            }".
+
+/** Only call a target's declared public projection. Never fall back to encoding a row. */
+subject_encoder(app: String, link: Branch): String ->
+    let arm = link.variant + "(target) -> ";
+    when {
+        Ok(source) <- File.read_text("src/" + app + "/" + link.target + ".terl");
+        true <- source.contains("pub public_json(record: " + link.target + "Record): Json ->")
+    } else { _ -> link.variant + "(_) -> Json.null()" };
+    arm + "Json.encode({kind: \"" + link.name + "\", data: " + link.target + ".public_json(target)})".
+
+/** Every branch must be unique for a scoped owner. */
+unique_subjects(constraints: Json, scope: String, owner: String, links: List[Branch]): Bool ->
+    when { [link | rest] <- links } else { _ -> true };
+    unique_pair(constraints, 0, scope, owner, physical(link.name)) and unique_subjects(constraints, scope, owner, rest).
+
+/** Recognize a single required owner and a checked set of exclusive target keys.
+ * Generate mutations only for an identity join whose references are writable. */
+subject_links(source: String, app: String, scope: Column, constraints: Json, columns: Catalog, specs: List[String], links: List[Branch]): Option[String] ->
+    let names = [name | spec <- specs, [name, _] <- [spec.split("=")]];
+    let owners = [name | name <- names, Some(field) <- [column(columns, name)], not field.nullable];
+    when {
+        [owner] <- owners;
+        true <- specs.length() == links.length() + 1;
+        [model] <- [target | spec <- specs, [name, target] <- [spec.split("=")], name == owner];
+        Some(field) <- column(columns, owner);
+        Some({parent, raw}) <- relationship_key(app, constraints, model, scope, field);
+        true <- unique_subjects(constraints, physical(scope.name), physical(owner), links)
+    } else { _ -> Some(source) };
+    when {
+        Some(path) <- Arguments.get(23);
+        Ok(pattern) <- File.read_text(path);
+        Some({reads, tail}) <- pattern.split_once("__SUBJECT_WRITES__");
+        Some({writes, binding}) <- tail.split_once("__SUBJECT_BINDING__")
+    } else { _ -> None };
+    let changes = when {
+        Some(key) <- Arguments.get(5);
+        Some(item) <- lookup(columns.items, "name", physical(key), 0, false);
+        Ok(flag) <- item.get("identity");
+        Ok(true) <- flag.as_bool();
+        Some(fields) <- Arguments.get(7);
+        true <- [name | name <- names, not ("," + fields + ",").contains("," + name + ",")].is_empty();
+        true <- fields.split(",").length() == names.length()
+    } else { _ -> "" };
+    writes;
+    let selected = ["(k.item->>'" + link.name + "')::" + link.cast + " AS " + physical(link.name) | link <- links];
+    let matches = ["s." + physical(link.name) + " = w." + physical(link.name) | link <- links];
+    let code = (reads + changes).replace("__OWNER_FIELD__", owner).replace("__OWNER__", model)
+        .replace("__OWNER_SCOPE__", parent).replace("__OWNER_KEY__", raw).replace("__OWNER_COLUMN__", physical(owner))
+        .replace("__SUBJECT_COLUMNS__", String.join(selected, ", "))
+        .replace("__SUBJECT_NAMES__", String.join([physical(link.name) | link <- links], ", "))
+        .replace("__SUBJECT_EQUAL__", String.join(matches, " OR "));
+    when { false <- changes == "" } else { _ -> Some(source + code) };
+    when {
+        Some(file) <- Arguments.get(20);
+        Ok(body) <- File.read_text(file);
+        Some({locked, _}) <- body.split_once("__LOCKED_SET__");
+        Some({_, targets}) <- body.split_once("__CREATE_TARGET__");
+        Some({plain, _}) <- targets.split_once("__PIVOT_TARGET__");
+        Some({creator, _}) <- plain.split_once("__CREATE_BINDING__")
+    } else { _ -> None };
+    let endpoint = {model: model, field: owner, scope: parent, key: raw};
+    let serialized = locked.replace("__SET_KEY__", "__MODEL__SubjectKey").replace("__SET_SCOPE__", "subject_scope(key)")
+        .replace("__EMPTY_CHANGES__", "{attached: [], detached: []}").replace("__SET_CHANGE__", "change_subjects")
+        .replace("__LEFT__", model).replace("__LEFT_SCOPE__", parent).replace("__LEFT_KEY__", raw);
+    let forward = subject_creators(link_imports(source, app, model) + code + "\n" + serialized, app, plain, endpoint, links);
+    let inverse = creator.replace("__ORIGIN_SCOPE_VALUE__", "subject_scope(owner)") + binding;
+    Some(with_creator(forward, app, inverse, {model: "__MODEL__Subject", field: "", scope: "", key: ""}, endpoint)).
+
+/** Reuse the ordinary join creation pipeline for each writable target. */
+subject_creators(source: String, app: String, pattern: String, owner: Endpoint, links: List[Branch]): String ->
+    when { [link | rest] <- links } else { _ -> source };
+    let target = {model: link.target, field: link.name, scope: link.scope, key: link.key};
+    subject_creators(with_creator(source, app, pattern, owner, target), app, pattern, owner, rest).
+
+/** Generate a common draft only if all branches can be written. Reuse each
+ * branch's scoped binding so aliases and identity keys behave identically. */
+subject_factory(pattern: String, columns: Catalog, links: List[Branch]): Option[String] ->
+    when {
+        Some(names) <- Arguments.get(7);
+        true <- [link | link <- links, not ("," + names + ",").contains("," + link.name + ",")].is_empty()
+    } else { _ -> Some("") };
+    when { Some(parts) <- child_fields(columns, names, [link.name | link <- links]) } else { _ -> None };
+    let scopes = [link.variant + "Key(key) -> key." + link.scope | link <- links];
+    let arms = [link.variant + "Key(key) -> let child = __MODEL__For" + link_label(link.name)
+        + " { #fields: draft.#fields }; child.relate(key)" | link <- links];
+    Some(pattern.replace("__CHILD_REQUIRED__", parts.required).replace("__CHILD_INITIAL__", parts.initial)
+        .replace("__CHILD_SETTERS__", parts.setters.replace("New__MODEL__", "__MODEL__ForSubject"))
+        .replace("__SUBJECT_SCOPES__", String.join(scopes, ";\n        "))
+        .replace("__SUBJECT_BINDINGS__", String.join(arms, ";\n        "))).
+
+/** Derive the subject union and its loaders from validated scoped foreign keys. */
+with_subject(source: String, app: String, scope: Column, constraints: Json, columns: Catalog, specs: List[String]): Option[String] ->
+    let links = [link | spec <- specs, Some(link) <- [branch(app, scope, constraints, columns, spec)]];
+    when {
+        true <- links.length() > 1;
+        true <- exclusive_links(constraints, 0, links)
+    } else { _ -> Some(source) };
+    when {
+        Some(path) <- Arguments.get(21);
+        Ok(pattern) <- File.read_text(path);
+        Some({reads, writes}) <- pattern.split_once("__SUBJECT_FACTORY__");
+        Some(factory) <- subject_factory(writes, columns, links);
+        Some(body) <- subject_links(source + reads + factory, app, scope, constraints, columns, specs, links)
+    } else { _ -> None };
+    let types = ["/** The " + link.name + " branch of the __MODEL__ subject. */\npub type " + link.variant
+        + " = {Atom[\"" + link.name + "_subject\"], record: " + link.target + "Record}." | link <- links];
+    let keys = ["/** Scoped " + link.name + " reference for a __MODEL__ subject. */\npub type " + link.variant
+        + "Key = {Atom[\"" + link.name + "_subject_key\"], key: " + link.target + "Key}." | link <- links];
+    let slots = [link.variant + "Key(key) -> if { key." + link.scope + " == scope -> Json.encode({" + link.name
+        + ": key." + link.key + "}); _ -> Json.null() }" | link <- links];
+    let matches = ["s." + link.name + " = (k.item->>'" + link.name + "')::" + link.cast | link <- links];
+    let owners = ["'" + link.name + "', " + physical(link.name) | link <- links];
+    let code = body.replace("__SUBJECT_TYPES__", String.join(types, "\n\n"))
+        .replace("__SUBJECT_PATHS__", String.join([subject_branch_path(link) | link <- links], "\n\n"))
+        .replace("__SUBJECT_PUBLIC__", String.join([subject_encoder(app, link) | link <- links], ";\n        "))
+        .replace("__SUBJECT_KEY_TYPES__", String.join(keys, "\n\n"))
+        .replace("__SUBJECT_KEY_UNION__", String.join([link.variant + "Key" | link <- links], " | "))
+        .replace("__SUBJECT_KEY_VALUES__", String.join(["item." + link.name + "_key()" | link <- links], ", "))
+        .replace("__SUBJECT_KEY_CASES__", String.join([subject_arm(link, links, "Key") | link <- links], "\n        "))
+        .replace("__SUBJECT_FIND__", String.join([subject_lookup(link) | link <- links], ";\n        "))
+        .replace("__SUBJECT_SLOT__", String.join(slots, ";\n        "))
+        .replace("__SUBJECT_MATCH__", String.join(matches, " OR "))
+        .replace("__SUBJECT_OWNERS__", String.join(owners, ", "))
+        .replace("__SUBJECT_UNION__", String.join([link.variant | link <- links], " | "))
+        .replace("__SUBJECT_PREDICATES__", String.join([link.variant + "(parent) -> belongs_to_" + link.name + "(parent)" | link <- links], ";\n        "))
+        .replace("__SUBJECT_VALUES__", String.join(["item." + link.name | link <- links], ", "))
+        .replace("__SUBJECT_CASES__", String.join([subject_arm(link, links) | link <- links], "\n        "))
+        .replace("__SUBJECT_FILTERS__", String.join(["for_" + link.name + ": List[" + link.target + "Filter] = []" | link <- links], ", "))
+        .replace("__SUBJECT_LINKS__", String.join([link.name + "_link(for_" + link.name + ")" | link <- links], ", "))
+        .replace("__SUBJECT_ARGS__", String.join(["for_" + link.name | link <- links], ", "));
+    Some(code).
+
+
+
+/** Keep response values, required names and OpenAPI properties in declaration order. */
+struct Projection { helpers: String, values: String, names: String, properties: String }.
+
+/** Project only explicitly public columns. SQL NULL remains a required JSON null. */
+expose(columns: Catalog, names: List[String], identity: String, parts: Projection): Option[Projection] ->
+    case names {
+        [] -> Some(parts);
+        [name | rest] -> when { Some(field) <- column(columns, name) } else { None -> None };
+            let separator = if { parts.names == "" -> ""; _ -> ", " };
+            let label = "\"" + name + "\"";
+            let access = "record.value." + name;
+            let coordinates = if { field.kind == "Vector" -> ".components"; field.kind == "Numeric" -> ".text()"; _ -> "" };
+            let helper = if {
+                field.nullable -> "\n/** Render a nullable public field without losing its position. */\n"
+                    + "json_" + name + "(value: Option[" + field.kind + "]): Json ->\n"
+                    + "    case value { Some(item) -> Json.encode(item" + coordinates + "); None -> Json.null() }.\n";
+                _ -> ""
+            };
+            let value = if {
+                field.nullable -> "json_" + name + "(" + access + ")";
+                _ -> access + coordinates
+            };
+            let kind = if { field.kind == "Int" -> "\"integer\""; field.kind == "Float" -> "\"number\""; field.kind == "Bool" -> "\"boolean\""; _ -> "\"string\"" };
+            let schema = if {
+                field.nullable -> "[" + kind + ", \"null\"]";
+                name == "revision" or name == identity -> kind + ", minimum: 1";
+                _ -> kind
+            };
+            let format = if { field.instant -> ", format: \"date-time\""; _ -> "" };
+            let property = if {
+                field.kind == "Vector" -> "Vectors.schema(" + Json.encode(field.nullable).to_string() + ")";
+                field.kind == "Numeric" -> "Numerics.schema(" + Json.encode(field.nullable).to_string() + ")";
+                field.labels != "" -> name + "_choices().schema(" + Json.encode(field.nullable).to_string() + ")";
+                field.kind == "Json" -> "Json.object()";
+                _ -> "{\"type\": " + schema + format + "}"
+            };
+            expose(columns, rest, identity, Projection(
+                helpers = parts.helpers + helper,
+                names = parts.names + separator + label,
+                values = parts.values + separator + label + ": " + value,
+                properties = parts.properties + separator + label + ": " + property))
+    }.
+
+/** A public relationship requires a projection on the target as well as the owner. */
+type PublicLink = {name: String, target: String}.
+
+public_link(app: String, spec: String): Option[PublicLink] ->
+    when {
+        Some({name, target}) <- spec.split_once("=");
+        Ok(source) <- File.read_text("src/" + app + "/" + target + ".terl");
+        true <- source.contains("pub public_json(record: " + target + "Record): Json ->");
+        true <- source.contains("pub public_schema(): Json ->")
+    } else { _ -> None };
+    Some({name: name, target: target}).
+
+/** Only requested and materialized links can enter the response. */
+link_value(link: PublicLink, previous: String): String ->
+    let name = link.name;
+    "    let links_" + name + " = if {\n        include_" + name + " and item.loaded(" + name + "_link()) ->\n"
+        + "            " + previous + ".put(\"" + name + "\", case item." + name + " {\n"
+        + "                None -> Json.null();\n                Some(row) -> " + link.target + ".public_json(row)\n"
+        + "            });\n        _ -> " + previous + "\n    };\n".
+
+/** A requested link is optional because a query can omit it. A loaded miss is nullable. */
+link_schema(link: PublicLink, previous: String): String ->
+    "    let links_" + link.name + " = if {\n        include_" + link.name + " -> " + previous + ".put(\"" + link.name
+        + "\", {anyOf: [" + link.target + ".public_schema(), Json.encode({\"type\": \"null\"})]});\n"
+        + "        _ -> " + previous + "\n    };\n".
+
+link_steps(links: List[PublicLink], previous: String, schema: Bool): String ->
+    case links {
+        [] -> "    let links = " + previous + ";\n";
+        [link | rest] -> let step = if { schema -> link_schema(link, previous); _ -> link_value(link, previous) };
+            step + link_steps(rest, "links_" + link.name, schema)
+    }.
+
+/** Bind the public projection to the exact loader, including link-specific filters. */
+public_path(link: PublicLink): String ->
+    let kind = "PublicPath[__SCOPE_TYPE__, __MODEL__Record, " + link.target + "Record]";
+    let inverse = "PublicPath[__SCOPE_TYPE__, " + link.target + "Record, List[__MODEL__Record]]";
+    "\n/** Select the public " + link.name + " path for batch loading and OpenAPI. */\n"
+        + "pub public_" + link.name + "_path(matching: List[" + link.target + "Filter] = []): " + kind + " ->\n"
+        + "    " + kind + "(" + link.name + "_path(matching), \"" + link.name + "\", public_json, public_schema(),\n"
+        + "        " + link.target + ".public_json, " + link.target + ".public_schema()).\n"
+        + "\n/** Select ordered public __TABLE__ for each " + link.target + " through " + link.name + ". */\n"
+        + "pub public_children_via_" + link.name + "(matching: List[__MODEL__Filter] = []): " + inverse + " ->\n"
+        + "    " + inverse + "(children_via_" + link.name + "(matching), \"__TABLE__\",\n"
+        + "        " + link.target + ".public_json, " + link.target + ".public_schema(), public_children,\n"
+        + "        Json.encode({\"type\": \"array\", items: public_schema()}), collection = true).\n".
+
+relations_projection(app: String): String ->
+    when { Some(specs) <- Arguments.get(9); true <- specs != "" } else { _ -> "" };
+    let links = [link | spec <- specs.split(","), Some(link) <- [public_link(app, spec)]];
+    when { false <- links.is_empty() } else { _ -> "" };
+    let args = String.join(["include_" + link.name + ": Bool = false" | link <- links], ", ");
+    "\n/** Project the parent and explicitly selected loaded links without reading storage.\n"
+        + " * Unloaded links are omitted. Loaded misses are JSON null. */\n"
+        + "pub (item: __MODEL__Relations) relations_json(" + args + "): Json ->\n"
+        + link_steps(links, "Json.object()", false)
+        + "    Json.encode({data: public_json(item.record), relations: links}).\n"
+        + "\n/** Describe the optional public links selected for a relationship response. */\n"
+        + "pub relations_schema(" + args + "): Json ->\n"
+        + link_steps(links, "Json.object()", true)
+        + "    Json.encode({\"type\": \"object\", required: [\"data\", \"relations\"], additionalProperties: false,\n"
+        + "        properties: {data: public_schema(), relations: {\"type\": \"object\", properties: links, additionalProperties: false}}}).\n"
+        + "\n/** Project a child group in loader order using only public fields. */\n"
+        + "public_children(rows: List[__MODEL__Record]): Json ->\n    Json.encode([public_json(row) | row <- rows]).\n"
+        + String.concat([public_path(link) | link <- links]).
+
+/** Models without a public projection expose no response serializer. */
+with_projection(source: String, columns: Catalog, identity: String, app: String): Option[String] ->
+    when { Some(names) <- Arguments.get(11); true <- names != "" } else { _ -> Some(source) };
+    let empty = Projection(helpers = "", values = "", names = "", properties = "");
+    when { Some(parts) <- expose(columns, names.split(","), identity, empty) } else { None -> None };
+    let relations = relations_projection(app);
+    let base = source.replace("import std.data.Json.", "import turlo.orm.PublicPaths.PublicPath.\nimport std.data.Json.");
+    Some(base + parts.helpers + "\n/** Serialize only this model's public fields, including explicit nulls. */\n"
+        + "pub public_json(record: __MODEL__Record): Json ->\n    Json.encode({" + parts.values + "}).\n"
+        + "\n/** OpenAPI 3.1 response schema for the same public projection. */\n"
+        + "pub public_schema(): Json ->\n    Json.encode({\"type\": \"object\", required: [" + parts.names
+        + "], properties: {" + parts.properties + "}}).\n" + relations
+        + "\n/** Load a public path in batches and return one JSON object per input record in order. */\n"
+        + "pub (mapper: __MODEL__Mapper) load_public[T](rows: List[__MODEL__Record], view: PublicPath[__SCOPE_TYPE__, __MODEL__Record, T]): Result[List[Json], Error] ->\n"
+        + "    view.load_public_nodes({scope: mapper.#scope, target: mapper.#target, events: mapper.#events}, rows).\n").
+
+/** Resolve a rule against the real column type. Emit only parsed values and checked names. */
+write_rule(field: Column, rules: List[String]): Option[String] ->
+    case rules {
+        [] -> if { field.labels != "" -> Some(field.name + "_choices()"); _ -> Some("Scalar") };
+        [entry | rest] -> case entry.split("=") {
+            [name, rule] -> if {
+                name != field.name -> write_rule(field, rest);
+                rule == "nonblank" and not field.instant and field.labels == "" and field.kind == "String" and not field.nullable -> Some(name + "_rule()");
+                field.kind == "Int" -> when { ["min", text] <- rule.split(":"); Some(number) <- Int.from_string(text) }
+                    else { _ -> let _reported = failure("invalid integer rule for " + name); None };
+                    Some("Minimum(value = " + number.to_string() + ")");
+                _ -> let _reported = failure("incompatible write rule for " + name); None
+            };
+            _ -> None
+        }
+    }.
+
+/** Reuse generated text contracts in custom endpoints including previews and drafts. */
+text_rules(rules: List[String]): String ->
+    case rules {
+        [] -> "";
+        [entry | rest] -> case entry.split("=") {
+            [name, "nonblank"] -> "\n/** Require a nonblank " + name + " in generated and application requests. */\n"
+                + "pub " + name + "_rule(): NonblankText -> NonblankText(name = \"" + name + "\").\n" + text_rules(rest);
+            _ -> text_rules(rest)
+        }
+    }.
+
+/** Emit descriptors from the validated write list. Use the same requiredness as the insert constructor. */
+body_fields(columns: Catalog, names: List[String], key: String, fields: String): Option[String] ->
+    case names {
+        [] -> Some(fields);
+        [name | rest] -> when {
+            Some(field) <- column(columns, name);
+            Some(item) <- lookup(columns.items, "name", physical(name), 0, false);
+            Ok(default_value) <- item.get("default")
+        } else { _ -> None };
+        when { Some(config) <- Arguments.get(14); Some(rule) <- write_rule(field, if { config == "" -> []; _ -> config.split(",") }) }
+        else { _ -> None };
+        let kind = if { field.instant -> "date-time"; field.kind == "Vector" -> "vector"; field.kind == "Json" -> "json"; field.kind == "Int" -> "integer"; field.kind == "Float" -> "number"; field.kind == "Numeric" -> "decimal"; field.kind == "Bool" -> "boolean"; _ -> "string" };
+        let required = name == key or (not field.nullable and default_value.is_null());
+        let separator = if { fields == "" -> ""; _ -> ",\n     " };
+        let descriptor = "WriteField(name = \"" + name + "\", kind = \"" + kind
+            + "\", required = " + Json.encode(required).to_string()
+            + ", nullable = " + Json.encode(field.nullable).to_string()
+            + ", key = " + Json.encode(name == key).to_string() + ", rule = " + rule + ")";
+        body_fields(columns, rest, key, fields + separator + descriptor)
+    }.
+
+/** Expose HTTP write helpers only for public, writable models with supported route keys. */
+with_actions(source: String, columns: Catalog, key: String, identity: Bool): Option[String] ->
+    when { Some(names) <- Arguments.get(7); true <- names != "" } else { _ -> Some(source) };
+    when { [] <- [name | name <- names.split(","), Some(field) <- [column(columns, name)], field.accessor == "codec"] }
+    else { _ -> case Arguments.get(14) {
+        Some("") -> Some(source);
+        _ -> let _reported = failure("codec fields require application write handlers"); None
+    } };
+    let fields = if { identity -> names.split(","); _ -> [key | names.split(",")] };
+    when { Some(path) <- Arguments.get(13); Ok(actions) <- File.read_text(path); Some(config) <- Arguments.get(14);
+        Some(descriptors) <- body_fields(columns, fields, key, "") }
+    else { _ -> let _reported = failure("invalid write action template or mapping"); None };
+    let imports = "import turlo.validation.Fields.NonblankText.\nimport turlo.http.WriteRequests.\nimport turlo.http.WriteRequests.{WriteField, Scalar, Minimum}.\n";
+    Some(source.replace("import std.data.Json.", imports + "import std.data.Json.")
+        + text_rules(config.split(",")) + actions.replace("__WRITE_FIELDS__", descriptors)).
+
+/** A public detail route may bind only the scoped foreign keys already
+ * verified by with_relationship. Preserve the distinction between a null
+ * optional link and a present parent. */
+nested_routes(columns: Catalog, specs: List[String], pattern: String): Option[String] ->
+    when { [spec | rest] <- specs } else { _ -> Some("") };
+    when {
+        [name, _] <- spec.split("=");
+        Some(field) <- column(columns, name);
+        Some(tail) <- nested_routes(columns, rest, pattern)
+    } else { _ -> None };
+    when { true <- field.kind == "Int" or field.kind == "String" } else { _ -> Some(tail) };
+    let codec = if { field.kind == "Int" -> "IntegerParameter()"; _ -> "TextParameter" };
+    let expected = if { field.nullable -> "Some(raw)"; _ -> "raw" };
+    let label = link_label(name);
+    Some(pattern.replace("__LINK__", name).replace("__LINK_LABEL__", label)
+        .replace("__PARENT_CODEC__", codec)
+        .replace("__EXPECTED_PARENT__", expected) + tail).
+
+/** Bind only a complete scoped unique key. Use logical field names on both sides of the URL. */
+route_binding(body: String, field: Column, codec: String, primary: Bool): String ->
+    let suffix = if { primary -> ""; _ -> "_by_" + field.name };
+    let owner = if { primary -> "key."; _ -> "value." };
+    let value = owner + field.name + (if { field.kind == "Int" -> ".to_string()"; _ -> "" });
+    body.replace("__FIELD__", field.name).replace("__LABEL__", key_label(field.name))
+        .replace("__SUFFIX__", suffix).replace("__FIELD_CODEC__", codec).replace("__ROUTE_VALUE__", value).
+
+/** Generate bearer-protected collection and detail actions for string scopes and string or integer
+ * keys. Mappings without a public projection remain persistence-only.
+ */
+with_detail(source: String, columns: Catalog, scope: Column, key: Column, identity: Bool, constraints: Json, relation: Json): Option[String] ->
+    when {
+        Some(names) <- Arguments.get(11);
+        true <- names != "" and scope.kind == "String" and (key.kind == "String" or key.kind == "Int")
+    } else { _ -> case Arguments.get(14) {
+        Some("") -> Some(source);
+        _ -> let _reported = failure("write rules need a supported route key and scope"); None
+    } };
+    when { Some(path) <- Arguments.get(12); Ok(patterns) <- File.read_text(path);
+        Some({detail_body, routes}) <- patterns.split_once("__ROUTE_BINDING__");
+        Some({binding, alternate}) <- routes.split_once("__ALTERNATE_RESOURCE__") }
+    else { _ -> let _reported = failure("missing detail template"); None };
+    let imports = "import turlo.http.Parameters.\nimport turlo.http.Parameters.{IntegerParameter, TextParameter, ParameterCodec, PathParameter}.\nimport std.http.Response.\nimport turlo.auth.Members.\n"
+        + "import turlo.auth.Members.ScopePolicy.\nimport turlo.orm.Pagination.{Pagination, error_response, page_response}.\nimport turlo.routing.Resources.Resource.\n";
+    let codec = if {
+        key.kind == "String" -> "TextParameter";
+        identity -> "IntegerParameter(minimum = 1)";
+        _ -> "IntegerParameter()"
+    };
+    let nested = case Arguments.get(9) {
+        Some("") -> Some("");
+        Some(links) -> when { Some(path) <- Arguments.get(22); Ok(pattern) <- File.read_text(path) }
+            else { _ -> None };
+            nested_routes(columns, links.split(","), pattern);
+        None -> None
+    };
+    when { Some(extra) <- nested } else { _ -> let _reported = failure("missing nested route template"); None };
+    let candidates = scoped_unique_keys(constraints, relation, scope.name, names.split(","));
+    let alternatives = String.concat([route_binding(binding + alternate, field,
+        if { field.kind == "Int" -> "IntegerParameter()"; _ -> "TextParameter" }, false)
+        | candidate <- candidates, [name] <- [candidate.fields],
+        Some(field) <- [column(columns, name)], name != key.name, field.nullable == false, field.instant == false,
+        field.kind == "String" or field.kind == "Int"]);
+    with_actions(source.replace("import std.data.Json.", imports + "import std.collections.Map.\nimport std.data.Json.") +
+        detail_body.replace("__KEY_CODEC__", codec) + route_binding(binding, key, codec, true) + alternatives + extra, columns, key.name, identity).
+
+/** Generate one adapter for every mapped text field. Coded values cannot
+ * be exposed through automatic HTTP projections or used as foreign keys. */
+codecs(source: String, app: String, columns: Catalog, selected: String, specs: List[String], seen: String): Option[String] ->
+    when { [spec | rest] <- specs } else { _ -> Some(source) };
+    when {
+        [name, codec] <- spec.split("=");
+        [initial | _] <- codec.characters();
+        true <- "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(initial);
+        [] <- [ch | ch <- codec.characters(), not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(ch)];
+        true <- selected.contains("," + name + ",") and not seen.contains("," + name + ",");
+        Some(raw) <- storage_column(columns, name);
+        true <- raw.kind == "String" and raw.labels == "" and not raw.instant;
+        Some(field) <- column(columns, name);
+        Some(exposed) <- Arguments.get(11);
+        false <- ("," + exposed + ",").contains("," + name + ",");
+        Some(links) <- Arguments.get(9);
+        false <- ("," + links).contains("," + name + "=");
+        Some(path) <- Arguments.get(27);
+        Ok(pattern) <- File.read_text(path);
+        Some({base, tail}) <- pattern.split_once("__CUSTOM__");
+        Some({custom, encrypted}) <- tail.split_once("__ENCRYPTED__")
+    } else { _ -> let _reported = failure("expected a distinct private text field and FIELD=Codec, got " + spec); None };
+    let imports = if {
+        codec == "Encrypted" -> "import turlo.orm.ColumnKeys.{ColumnKeys, UnreadableColumn}.\n";
+        _ -> "import " + app + "." + codec + ".\nimport " + app + "." + codec + "." + field.kind + ".\n"
+    };
+    let header = if { source.contains(imports) -> source; _ -> source.replace("import std.data.Json.", imports + "import std.data.Json.") };
+    let opening = if {
+        field.nullable -> "when { Some(value) <- item." + name + " } else { _ -> Ok(None) };\n"
+            + "    when { Ok(text) <- keys.open(context_" + name + "(item.__SCOPE__), value.#envelope) }\n"
+            + "    else { Err(reason) -> Err(reason) };\n    Ok(Some(text))";
+        _ -> "keys.open(context_" + name + "(item.__SCOPE__), item." + name + ".#envelope)"
+    };
+    let methods = base + (if { codec == "Encrypted" -> encrypted; _ -> custom });
+    let body = methods.replace("__MEMBER__", name).replace("__VALUE_TYPE__", field.kind)
+        .replace("__PHYSICAL__", physical(name)).replace("__CODEC__", codec)
+        .replace("__OPEN_BODY__", opening).replace("__OPEN_TYPE__", if { field.nullable -> "Option[String]"; _ -> "String" });
+    codecs(header + body, app, columns, selected, rest, seen + name + ",").
+
+/** Keep the SQL verifier on the physical text representation. */
+wire_columns(fields: String, columns: Catalog, specs: List[String]): String ->
+    when { [spec | rest] <- specs; [name, _] <- spec.split("="); Some(field) <- column(columns, name) }
+    else { _ -> fields };
+    let wire = fields.replace(": " + field.kind + ",", ": String,")
+        .replace(": Option[" + field.kind + "],", ": Option[String],");
+    wire_columns(wire, columns, rest).
+
+/** Resolve embedded members by application field name. Keys and managed
+ * revision columns are outside the selection. Preserve declaration order. */
+embed_fields(columns: Catalog, selected: String, names: List[String], seen: String): Option[List[Column]] ->
+    when { [name | rest] <- names } else { _ -> Some([]) };
+    when {
+        true <- name != "" and selected.contains("," + name + ",") and not seen.contains("," + name + ",");
+        Some(field) <- column(columns, name)
+    } else { _ -> let _reported = failure("expected distinct selected embedded fields, got " + name); None };
+    when { Some(tail) <- embed_fields(columns, selected, rest, seen + name + ",") } else { _ -> None };
+    Some([field | tail]).
+
+/** Read snapshots use decoded values. Write inputs retain the checked
+ * timestamp and enum types enforced by individual column setters. */
+embed_member(field: Column, writing: Bool): String ->
+    let kind = if { field.nullable -> "Option[" + field.kind + "]"; _ -> field.kind };
+    field.name + ": " + (if { writing -> source_type(field); _ -> kind }).
+
+/** Generate a named value and its positional constructor. */
+embed_value(kind: String, members: List[Column], writing: Bool): String ->
+    let fields = String.join([embed_member(field, writing) | field <- members], ", ");
+    let values = String.join([field.name + ": " + field.name | field <- members], ", ");
+    "\n/** " + (if { writing -> "Checked assignment"; _ -> "Embedded snapshot" }) + " fields for " + kind + ". */\n"
+        + "pub struct " + kind + " { " + fields + " }.\n"
+        + "\n/** Construct the complete value in mapping order. */\n"
+        + "pub constructor " + kind + " {\n"
+        + "    /** Pass None for a nullable member to represent SQL NULL. */\n"
+        + "    (" + fields + "): " + kind + " -> " + kind + " { " + values + " }\n}.\n".
+
+/** Use the same draft setter names as scalar and relationship assignments. */
+embed_setter(name: String, links: String): String ->
+    let suffix = if { links.contains("," + name + "=") -> "_key"; _ -> "" };
+    ".with_" + name + suffix + "(value." + name + ")".
+
+/** Compose the existing bound equality predicates and immutable setters.
+ * A partial write allowlist never grants access to an additional column. */
+embed_source(name: String, members: List[Column], writes: String, links: String, columns: Catalog): Option[String] ->
+    let kind = "__MODEL__" + link_label(name);
+    let values = String.join(["item." + field.name | field <- members], ", ");
+    let reader = embed_value(kind, members, false)
+        + "\n/** Read " + name + " from this snapshot without a query. */\n"
+        + "pub (item: __MODEL__) " + name + "(): " + kind + " -> " + kind + "(" + values + ").\n";
+    let condition = if {
+        [field.name | field <- members, field.kind == "Vector" or field.accessor == "codec"] != [] -> "";
+        _ -> when { [first | rest] <- members } else { _ -> "" };
+            "\n/** Match every member of " + name + ", including SQL NULL. */\n"
+            + "pub by_" + name + "(value: " + kind + "): __MODEL__Filter ->\n"
+            + "    by_" + first.name + "(value." + first.name + ")"
+            + String.join([".and_where(by_" + field.name + "(value." + field.name + "))" | field <- rest], "") + ".\n"
+    };
+    let allowed = "," + writes + ",";
+    when { [] <- [field.name | field <- members, not allowed.contains("," + field.name + ",")] }
+    else { _ -> Some(reader + condition) };
+    when { Some(parts) <- child_fields(columns, writes, [field.name | field <- members]) } else { _ -> None };
+    let checked = [field.name | field <- members, field.instant or field.labels != ""] != [];
+    let input = if { checked -> kind + "Input"; _ -> kind };
+    Some(reader + condition + (if { checked -> embed_value(input, members, true); _ -> "" })
+        + "\n/** Replace all " + name + " assignments on a new draft. */\n"
+        + "pub (draft: New__MODEL__) with_" + name + "(value: " + input + "): New__MODEL__ ->\n"
+        + "    draft" + String.join([embed_setter(field.name, links) | field <- members], "") + ".\n"
+        + "\n/** Set all " + name + " fields in the same revision-checked change. */\n"
+        + "pub (change: __MODEL__Change) set_" + name + "(value: " + input + "): __MODEL__Change ->\n"
+        + "    change" + String.join([".set_" + field.name + "(value." + field.name + ")" | field <- members], "") + ".\n"
+        + "\n/** Build a complete insert from " + name + " and the remaining required fields. */\n"
+        + "pub (_group: " + input + ") draft(" + parts.required + "): New__MODEL__ ->\n"
+        + "    let row = New__MODEL__ { #fields: [" + parts.initial + "] };\n"
+        + "    row.with_" + name + "(_group).\n").
+
+/** Validate embedded names before interpolating them in the generated module. */
+embeddings(source: String, columns: Catalog, selected: String, reserved: String, specs: List[String]): Option[String] ->
+    when { [spec | rest] <- specs } else { _ -> Some(source) };
+    when {
+        [name, fields] <- spec.split("=");
+        [first | _] <- name.characters();
+        true <- "abcdefghijklmnopqrstuvwxyz".contains(first) and name.length() <= 56;
+        [] <- [part | part <- name.characters(), not "abcdefghijklmnopqrstuvwxyz0123456789_".contains(part)];
+        false <- reserved.contains("," + name + ",");
+        true <- fields.split("+").length() >= 2;
+        Some(writes) <- Arguments.get(7);
+        Some(links) <- Arguments.get(9)
+    } else { _ -> let _reported = failure("expected a fresh embedded name and NAME=FIELD+FIELD, got " + spec); None };
+    when { Some(members) <- embed_fields(columns, selected, fields.split("+"), ",") } else { _ -> None };
+    when { Some(body) <- embed_source(name, members, writes, "," + links, columns) } else { _ -> None };
+    embeddings(source + body, columns, selected, reserved + name + ",", rest).
+
+/** Require a scoped composite key or a single identity key with a separate non-null scope. */
+generate(): Bool ->
+    when {
+        Some(template_path) <- Arguments.get(0);
+        Some(destination) <- Arguments.get(1);
+        Some(owner) <- Arguments.get(2);
+        [app, model] <- owner.split(".");
+        Some(table) <- Arguments.get(3);
+        Some(scope) <- Arguments.get(4);
+        Some(key) <- Arguments.get(5);
+        Some(fields) <- Arguments.get(6);
+        Ok(source) <- File.read_text(template_path);
+        Ok(data) <- File.read_text("db/schema.snapshot.json");
+        Ok(snapshot) <- Json.parse(data);
+        true <- text(snapshot, "schema") == "terlan.db-schema-snapshot.v1";
+        true <- text(snapshot, "databaseProduct") == "PostgreSQL";
+        Ok(relations) <- snapshot.get("relations");
+        Some(relation) <- lookup(relations, "name", table, 0, true);
+        true <- text(relation, "kind") == "BASE TABLE";
+        Some(columns) <- catalog(relation, snapshot);
+        Ok(constraints) <- relation.get("constraints");
+        Some(primary) <- lookup(constraints, "kind", "p", 0, false);
+        Some(key_column) <- lookup(columns.items, "name", physical(key), 0, false);
+        Ok(flag) <- key_column.get("identity");
+        Ok(identity) <- flag.as_bool();
+        true <- text(primary, "definition") == "PRIMARY KEY (" + physical(scope) + ", " + physical(key) + ")"
+            or (identity and text(primary, "definition") == "PRIMARY KEY (" + physical(key) + ")");
+        Some(first) <- column(columns, scope);
+        Some(second) <- column(columns, key);
+        Some(revision) <- column(columns, "revision");
+        true <- not numeric_field(first) and not numeric_field(second) and first.labels == "" and second.labels == "" and first.kind != "Vector" and second.kind != "Vector" and first.kind != "Json" and second.kind != "Json" and not first.instant and not second.instant and not first.nullable and not second.nullable and not revision.nullable and revision.kind == "Int"
+    } else { _ -> failure("expected a PostgreSQL snapshot with the requested public table, scoped primary key and required integer revision") };
+    let names = (scope + "," + key + "," + fields + ",revision").split(",");
+    let empty = Parts(selection = "", scalar_names = "", scalar_fields = "", fields = "", decode = "", batch = "", values = "", helpers = "", nulls = "", flags = "", batch_helpers = "", filters = "");
+    when { Some(parts) <- project(columns, names, empty) } else { None -> false };
+    let orders = String.concat([order_source(field, columns) | name <- (fields + ",revision").split(","),
+        Some(field) <- [column(columns, name)], field.kind != "Json" and field.kind != "Vector" and field.accessor != "codec"]);
+    let projection = "SELECT " + parts.selection;
+    let selection = " FROM public." + table + " WHERE " + physical(scope) + " = ";
+    let predicate = " AND " + physical(key) + " = ";
+    let lookup_sql = projection + parts.nulls + selection + "$1" + predicate + "$2 LIMIT 1";
+    when { Some(path) <- Arguments.get(15); Ok(cursor) <- File.read_text(path) }
+    else { _ -> failure("missing cursor template") };
+    let query_source = if {
+        second.kind != "Int" -> source;
+        _ -> source.replace("import turlo.orm.Pagination.{Page,", "import turlo.orm.Pagination.{Cursor, Page,") + cursor
+    };
+    when {
+        Some(base) <- with_writes(query_source, columns, constraints, relation, scope, key, identity, parts.selection + parts.nulls);
+        Some(related) <- with_relationship(base, app, constraints, columns, first);
+        Some(paired) <- if { identity -> with_pair(related, app, constraints, columns, first); _ -> Some(related) };
+        Some(projected) <- with_projection(paired, columns, if { identity -> key; _ -> "" }, app);
+        Some(mapper) <- with_detail(projected, columns, first, second, identity, constraints, relation)
+    }
+    else { None -> false };
+    let mapped = if {
+        parts.helpers.contains("_choices(): Choices") -> mapper.replace("import std.data.Json.", "import turlo.http.WriteRequests.Choices.\nimport std.data.Json.");
+        _ -> mapper
+    };
+    let storage_key = if { identity -> ""; _ -> " Primary key (" + physical(scope) + ", " + physical(key) + ")." };
+    let numeric = if {
+        parts.filters.contains("scalar_filter, input.scalar(), Stored") -> mapped.replace("import std.data.Json.", "import turlo.orm.Subqueries.{StoredNumber, StoredReal}.\nimport std.data.Json.");
+        _ -> mapped
+    };
+    let dated = if {
+        parts.filters.contains("_on(day: Date,") -> numeric.replace("import std.data.Json.", "import std.time.Date.Date.\nimport turlo.orm.Temporal.{TimeField, TimeTest}.\nimport std.data.Json.");
+        _ -> numeric
+    };
+    let documents = if {
+        parts.filters.contains("): JsonPath[") -> dated.replace("import std.data.Json.", "import turlo.orm.Documents.{JsonPath, DocumentEdit, PutMember, RemoveMember, ReplaceElement, document_update}.\nimport std.data.Json.");
+        _ -> dated
+    };
+    let vectors = parts.filters.contains("(): __MODEL__VectorColumn");
+    when { Some(body) <- if {
+        vectors -> when { Some(path) <- Arguments.get(24); Ok(operations) <- File.read_text(path) }
+            else { _ -> None };
+            Some(documents.replace("import std.data.Json.", "import turlo.orm.Vectors.\nimport turlo.orm.Vectors.Vector.\nimport std.data.Json.") + operations);
+        _ -> Some(documents)
+    } } else { _ -> failure("missing vector template") };
+    let groups = case Arguments.get(25) { Some(spec) -> if { spec == "" -> []; _ -> spec.split(",") }; _ -> [] };
+    let adapters = case Arguments.get(26) { Some(spec) -> if { spec == "" -> []; _ -> spec.split(",") }; _ -> [] };
+    when { Some(adapted) <- codecs(body, app, columns, "," + fields + ",", adapters, ",") } else { _ -> false };
+    when { Some(complete) <- embeddings(adapted, columns, "," + fields + ",",
+        "," + scope + "," + key + ",revision," + fields + ",", groups) } else { _ -> false };
+    let module_text = complete.replace("__STORAGE_KEY__", storage_key)
+        .replace("__SCOPE_COLUMN__", physical(scope)).replace("__KEY_COLUMN__", physical(key))
+        .replace("__FILTERS__", parts.filters).replace("__ORDERS__", orders).replace("__RETURNING__", parts.selection + parts.nulls)
+        .replace("__KEY_ACCESSOR__", second.accessor)
+        .replace("__KEY_CAST__", second.kind.replace("String", "text").replace("Int", "bigint").replace("Bool", "boolean"))
+        .replace("__OPTIONALS__", parts.helpers).replace("__MODULE__", owner).replace("__MODEL__", model)
+        .replace("__TABLE__", table).replace("__SCOPE__", scope).replace("__KEY__", key)
+        .replace("__SCOPE_TYPE__", first.kind).replace("__KEY_TYPE__", second.kind)
+        .replace("__FIELDS__", parts.fields).replace("__DECODE__", parts.decode + "\n")
+        .replace("__BATCH_HELPERS__", parts.batch_helpers)
+        .replace("__BATCH_DECODE__", parts.batch + "\n")
+        .replace("__VALUES__", parts.values).replace("__SQL__", lookup_sql).replace("__MODEL__", model);
+    let bound = selection + "$" + "{scope}" + predicate + "$" + "{key} LIMIT 1";
+    let direct = if {
+        parts.scalar_names == parts.selection -> "";
+        _ -> "\n/** Check direct column types independently of computed UTC timestamp expressions. */\n"
+            + "struct " + model + "Scalars {\n" + wire_columns(parts.scalar_fields, columns, adapters) + "}.\n"
+            + "verify_scalars(scope: " + first.kind + ", key: " + second.kind + "): Result[Option[" + model + "Scalars], Error] ->\n"
+            + "    sql[" + model + "Scalars] {SELECT " + parts.scalar_names + bound + "}.\n"
+    };
+    let wire_fields = wire_columns(parts.fields, columns, adapters).replace(": Vector,", ": String,").replace(": Option[Vector],", ": Option[String],")
+        .replace(": Numeric,", ": String,").replace(": Option[Numeric],", ": Option[String],")
+        .replace(": Float,", ": String,").replace(": Option[Float],", ": Option[String],");
+    let wire_type = if { vectors or adapters != [] or wire_fields != parts.fields -> model + "TextWire"; _ -> model };
+    let wire = if { wire_type != model -> "\nstruct " + wire_type + " {\n" + wire_fields + "}.\n"; _ -> "" };
+    let check_flags = if {
+        parts.flags == "" -> "";
+        _ -> "\n/** Include the null markers returned by the runtime query. */\n"
+            + "struct " + model + "Wire {\n" + wire_fields + parts.flags + "}.\n"
+            + "/** Verify the complete statement separately from direct column types. */\n"
+            + "verify_lookup(scope: " + first.kind + ", key: " + second.kind + "): Result[Option[" + model + "Wire], Error] ->\n"
+            + "    sql[" + model + "Wire] {" + projection + parts.nulls + bound + "}.\n"
+    };
+    let probe = wire + "\n/** Check the selected fields against the pinned verifier before installation. */\n"
+        + "verify_mapping(scope: " + first.kind + ", key: " + second.kind + "): Result[Option[" + wire_type + "], Error] ->\n"
+        + "    sql[" + wire_type + "] {" + projection + bound + "}.\n" + check_flags + direct;
+    when {
+        Ok(_) <- File.write_text(destination, module_text);
+        Ok(_) <- File.write_text(destination + ".probe", probe)
+    } else { _ -> failure("could not write staged mapping") };
+    true.
+
+assert(generate());
+Unit.

@@ -1,0 +1,61 @@
+/** In-memory membership for one actor. The owning actor serializes changes. */
+module turlo.events.Rooms.
+
+import std.collections.List.
+import std.core.{Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.vm.{Message, Process}.
+import std.vm.Process.{ActorMessage, Process}.
+
+/** A new subscriber would exceed the room's member limit. */
+pub type RoomFull.
+/** The requested room capacity was less than one. */
+pub type InvalidCapacity.
+/** An immutable snapshot of local process membership for messages of type T. Keep the
+ * current snapshot in a single owner actor.
+ */
+pub struct Room[T] {
+    #capacity: Int,
+    #members: List[Process[T]],
+}.
+
+/** Create an empty room with a positive maximum number of members or return InvalidCapacity. */
+pub open[T](capacity: Int): Result[Room[T], InvalidCapacity] ->
+    if {
+        capacity <= 0 -> Err(InvalidCapacity);
+        _ -> Ok(Room { #capacity: capacity, #members: List[Process[T]]() })
+    }.
+
+/** Count registered members without probing whether each process is still alive. */
+pub (room: Room[T]) size(): Int -> room.#members.length().
+
+/** Return a room containing the member. Repeated subscriptions succeed even at capacity. A
+ * new member beyond capacity returns RoomFull.
+ */
+pub (room: Room[T]) subscribe(member: Process[T]): Result[Room[T], RoomFull] ->
+    if {
+        [peer | peer <- room.#members, peer == member].length() > 0 -> Ok(room);
+        room.size() >= room.#capacity -> Err(RoomFull);
+        _ -> Ok(Room { #capacity: room.#capacity, #members: [member | room.#members] })
+    }.
+
+/** Return the room without this process. Removing an absent member leaves membership
+ * unchanged.
+ */
+pub (room: Room[T]) unsubscribe(member: Process[T]): Room[T] ->
+    let remaining = [peer | peer <- room.#members, peer != member];
+    Room { #capacity: room.#capacity, #members: remaining }.
+
+/** Send one wrapped message to each listed process without collecting acknowledgements. */
+deliver[T](members: List[Process[T]], value: T): Unit ->
+    case members {
+        [] -> Unit;
+        [peer | rest] -> _ <- Process.send[T](peer, Message.wrap[T](value));
+            deliver(rest, value)
+    }.
+
+/** Send the value to the current membership snapshot. Delivery is local and unacknowledged.
+ * The owner must remove departed members.
+ */
+pub (room: Room[T]) publish(value: T): Unit ->
+    deliver(room.#members, value).

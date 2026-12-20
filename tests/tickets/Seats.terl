@@ -1,0 +1,25 @@
+/** Recheck the caller and current grant in the write that consumes the seat. */
+module tickets.Seats.
+
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.execute.
+import std.http.{Request, Response}.
+import std.system.Environment.
+import tickets.Database.
+
+/** A fixture credential stands in for the application's authenticated principal. */
+pub claim(request: Request, code: String): Response ->
+    when { Some("Bearer fixture-member") <- request.header("authorization") }
+    else { _ -> Response().with_status(401).json({error: "unauthenticated"}) };
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- Database.connect_default(url)
+    } else { _ -> Response().with_status(503).json({error: "unavailable"}) };
+    let statement = "UPDATE ticket_seats SET remaining = remaining - 1 WHERE code = $1 AND member_id = $2 AND permitted AND remaining > 0";
+    case pool.execute(statement, [Json.encode(code), Json.encode("member")]) {
+        Ok(1) -> Response().json({claimed: true});
+        Ok(_) -> Response().with_status(409).json({error: "unavailable"});
+        Err(_) -> Response().with_status(503).json({error: "unavailable"})
+    }.

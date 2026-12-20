@@ -1,0 +1,103 @@
+/** Two independent accounts and alternate provider states for the live guard checks. */
+module identity.Http.
+
+import turlo.auth.Browser.Web.
+import std.collections.Map.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Hash.
+import std.http.{Request, Response, Router}.
+import turlo.auth.Browser.
+import turlo.auth.Identity.
+import turlo.auth.ProtectedCookies.
+import turlo.auth.Identity.{Account, ById, ByLogin, ByToken, Guard, Lookup, Users}.
+
+struct User { name: String }.
+struct Directory { reset: Bool }.
+type Unavailable.
+type Disabled.
+
+/** These fixture hashes come from scripts/Passwords.terls. */
+account(first: Bool, reset: Bool): Account[User] ->
+    let encoded = if {
+        first and not reset -> "$argon2id$v=19$m=19456,t=2,p=1$WwDS7bDpF5t/HcJm16FaFw$wuL5q5d+CtNIyU43NuX4G1TWOr14I8DCRCUebICAxqA";
+        _ -> "$argon2id$v=19$m=19456,t=2,p=1$5lPtvtKaPl8/R0qo+YoWcA$lE/rzlBBkKqP6ZZZKKQiMaZJ+RmvFX+tCCkBROwYf5A"
+    };
+    Account[User](id = if { first -> "1"; _ -> "2" }, encoded = encoded,
+        actor = User(name = if { first -> "Ann"; _ -> "Ben" })).
+
+impl Users[User] for Directory {
+    (db: Directory) find_user(key: Lookup): Result[Option[Account[User]], Error] ->
+        case key {
+            ByLogin(login) -> if {
+                login == "ann" -> Ok(Some(account(true, db.reset)));
+                login == "ben" -> Ok(Some(account(false, db.reset)));
+                _ -> Ok(None)
+            };
+            ById(id) -> if {
+                id == "1" -> Ok(Some(account(true, db.reset)));
+                id == "2" -> Ok(Some(account(false, db.reset)));
+                _ -> Ok(None)
+            };
+            ByToken(digest) -> if {
+                digest == Hash.sha256("ben-fixture-token") -> Ok(Some(account(false, db.reset)));
+                _ -> Ok(None)
+            }
+        }.
+}.
+
+impl Users[User] for Unavailable {
+    (store: Unavailable) find_user(key: Lookup): Result[Option[Account[User]], Error] ->
+        Err(Error(Unavailable, "private provider failure")).
+}.
+
+impl Users[User] for Disabled {
+    (store: Disabled) find_user(key: Lookup): Result[Option[Account[User]], Error] -> Ok(None).
+}.
+
+show(result: Result[User, Response]): Response ->
+    case result { Ok(user) -> Response().json({name: user.name}); Err(response) -> response }.
+
+/** Encrypt an application preference in the serving worker after CSRF admission. */
+remember(secret: String): Response ->
+    when {
+        Ok(keys) <- ProtectedCookies.keys(secret, []);
+        Ok(response) <- keys.write(Response.text("ok"), "preference", "night", 300)
+    } else { _ -> Response.text("Unavailable", 503) };
+    response.
+
+/** Ignore unreadable preferences. */
+preference(request: Request, secret: String): Response ->
+    when { Ok(keys) <- ProtectedCookies.keys(secret, []); Some(value) <- keys.read(request, "preference") }
+    else { _ -> Response.text("default") };
+    Response.text(value).
+
+/** Declare the same routes for offline discovery without a secret. */
+pub router(): Router -> configure_router(Map()).
+
+/** Exercise the same guard with multiple providers and independent session and API routes. */
+pub configure_router(environment: Map[String, String]): Router ->
+    let secret = case environment.get("TURLO_COOKIE_KEY") { Some(key) -> key; _ -> "" };
+    let web = Web();
+    let guard = Guard(realm = "members").using(web);
+    let db = Directory(reset = false);
+    web.router()
+        .post("/preference", (_request: Request) -> remember(secret))
+        .get("/preference", (request: Request) -> preference(request, secret))
+        .get("/session", (request: Request) -> web.challenge(request))
+        .post("/save", (_request: Request) -> Response.text("saved"))
+        .post("/flash", (request: Request) ->
+            when { Ok(verified) <- web.verify(request) } else { Err(response) -> response };
+            _ <- verified.flash("notice", "saved");
+            Response.text("ok"))
+        .get("/notice", (request: Request) ->
+            case web.take_flash(request, "notice") { Some(value) -> Response.text(value); None -> Response.text("empty") })
+        .post("/login", (request: Request) -> guard.login(request, db))
+        .post("/logout", (request: Request) -> guard.logout(request))
+        .get("/me", (request: Request) -> show(guard.user(request, db)))
+        .get("/changed", (request: Request) -> show(guard.user(request, Directory(reset = true))))
+        .get("/other", (request: Request) -> show(Guard(realm = "other").user(request, db)))
+        .get("/disabled", (request: Request) -> show(guard.user(request, Disabled)))
+        .get("/offline", (request: Request) -> show(guard.user(request, Unavailable)))
+        .get("/api", (request: Request) -> show(Identity.token_user(request, db))).

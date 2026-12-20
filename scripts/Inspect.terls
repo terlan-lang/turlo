@@ -1,0 +1,73 @@
+#!/usr/bin/env -S terlc run
+/** Inspect public tables in a migration tool snapshot without opening a database. */
+import std.core.{Int, Option}.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.io.Console.{eprintln, println}.
+import std.io.File.
+import std.system.Arguments.
+
+/** Require a string property rather than silently accepting another JSON type. */
+field(item: Json, name: String): Option[String] ->
+    when { Ok(value) <- item.get(name); Ok(text) <- value.as_string() } else { _ -> None };
+    Some(text).
+
+/** Preserve snapshot order and expose nullability beside each SQL type. */
+details(entries: Json, index: Int, count: Int, columns: Bool, output: String): Option[String] ->
+    when { true <- index < count } else { _ -> Some(output) };
+    when { Ok(item) <- entries.at(index); Some(name) <- field(item, "name") } else { _ -> None };
+    let description = if {
+        columns ->
+            when { Some(kind) <- field(item, "dataType"); Ok(flag) <- item.get("nullable"); Ok(nullable) <- flag.as_bool() }
+            else { _ -> None };
+            Some(kind + if { nullable -> " NULL"; _ -> " NOT NULL" });
+        _ -> field(item, "definition")
+    };
+    when { Some(value) <- description } else { _ -> None };
+    details(entries, index + 1, count, columns, output + "\n  " + name + "  " + value).
+
+/** Fail on malformed sections before printing a partial table. */
+section(item: Json, name: String): Option[String] ->
+    when { Ok(entries) <- item.get(name); Ok(count) <- entries.length() } else { _ -> None };
+    details(entries, 0, count, name == "columns", "\n" + name).
+
+/** List public base tables or describe a specific table selected by exact name. */
+tables(items: Json, index: Int, count: Int, requested: String, output: String): Option[String] ->
+    when { true <- index < count } else { _ -> if { requested == "" -> Some(output.trim()); _ -> None } };
+    when {
+        Ok(item) <- items.at(index);
+        Some(name) <- field(item, "name");
+        Some(schema) <- field(item, "schema");
+        Some(kind) <- field(item, "kind")
+    } else { _ -> None };
+    if {
+        schema != "public" or kind != "BASE TABLE" -> tables(items, index + 1, count, requested, output);
+        requested == "" -> tables(items, index + 1, count, requested, output + name + "\n");
+        requested != name -> tables(items, index + 1, count, requested, output);
+        _ -> when {
+            Some(columns) <- section(item, "columns");
+            Some(constraints) <- section(item, "constraints");
+            Some(indexes) <- section(item, "indexes")
+        } else { _ -> None };
+        Some("public." + name + columns + constraints + indexes)
+    }.
+
+run(): Bool ->
+    when {
+        Some(path) <- Arguments.get(0);
+        Some(requested) <- Arguments.get(1);
+        Ok(data) <- File.read_text(path);
+        Ok(snapshot) <- Json.parse(data);
+        Some("terlan.db-schema-snapshot.v1") <- field(snapshot, "schema");
+        Some("PostgreSQL") <- field(snapshot, "databaseProduct");
+        Ok(items) <- snapshot.get("relations");
+        Ok(count) <- items.length()
+    } else { _ -> let _printed = eprintln("turlo: expected a PostgreSQL schema snapshot from migrate snapshot"); false };
+    when { Some(output) <- tables(items, 0, count, requested, "") }
+    else { _ -> let _printed = eprintln("turlo: missing public table or malformed snapshot entry " + requested); false };
+    let _printed = println(output);
+    true.
+
+assert(run());
+Unit.

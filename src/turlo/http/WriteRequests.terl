@@ -1,0 +1,208 @@
+/** Bind only declared fields and derive the corresponding OpenAPI request bodies. */
+module turlo.http.WriteRequests.
+
+import std.collections.List.
+import std.core.{Option, Result}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import turlo.auth.Auth.
+import turlo.orm.Timestamps.
+import turlo.orm.Vectors.
+import turlo.orm.Numerics.
+import turlo.validation.Fields.NonblankText.
+import turlo.auth.Members.
+import turlo.http.Output.JsonSuccess.
+import turlo.http.Problems.JsonProblem.
+import turlo.orm.Records.{UpdateError, MissingRecord, RevisionConflict, InvalidRevision}.
+
+/** Use the scalar and nullability checks supplied by the mapping alone. */
+pub type Scalar.
+/** Require an integer at least as large as the declared bound. */
+pub struct Minimum { value: Int }.
+/** PostgreSQL enum labels in catalog order. Matching is exact and case-sensitive. */
+pub struct Choices { labels: List[String] }.
+
+/** Accept a declared label without changing whitespace or case. */
+pub (choices: Choices) accepts_label(value: String): Bool ->
+    [value].subtract(choices.labels).is_empty().
+
+/** Describe the allowed labels, including JSON null only for nullable fields. */
+pub (choices: Choices) schema(nullable: Bool): Json ->
+    let values = Json.encode(choices.labels);
+    if {
+        nullable -> Json.encode({"type": ["string", "null"], "enum": values.push(Json.null())});
+        _ -> Json.encode({"type": "string", "enum": values})
+    }.
+
+/** A model rule for a supplied value. Nonblank text is trimmed before assignment. */
+pub type WriteRule = Scalar | Minimum | NonblankText | Choices.
+/** A generated column contract. A caller-assigned key is accepted only at creation. */
+pub struct WriteField { name: String, kind: String, required: Bool, nullable: Bool, key: Bool, rule: WriteRule }.
+
+/** A validated assignment. The name always comes from the model declaration. */
+pub type FieldValue = {name: String, value: Json}.
+/** Validated assignments with the revision kept separate from writable columns. */
+pub struct WriteInput { fields: List[FieldValue], revision: Int }.
+
+/** A malformed JSON document cannot be bound to a model. */
+malformed(): JsonProblem ->
+    JsonProblem(status = 400, description = "Malformed JSON", code = "malformed_json", headers = []).
+
+/** Reject non-objects, unknown fields, missing values and incompatible scalar types. */
+invalid(): JsonProblem ->
+    JsonProblem(status = 422, description = "Invalid write input", code = "invalid_input", headers = []).
+
+/** A revision changed between reading the resource and applying the write. */
+conflict(): JsonProblem ->
+    JsonProblem(status = 409, description = "Revision changed", code = "revision_conflict", headers = []).
+
+/** Map an optimistic write failure without exposing PostgreSQL error text. */
+pub failure(label: String, error: UpdateError): Response ->
+    case error {
+        MissingRecord -> Members.missing(label).respond();
+        RevisionConflict -> conflict().respond();
+        InvalidRevision -> invalid().respond();
+        _ -> Members.storage_failure()
+    }.
+
+/** JSON documents admit any JSON value. Other nulls require nullable columns. Text keys must round-trip through a member route. */
+accepts(field: WriteField, value: Json): Bool ->
+    if {
+        field.kind == "json" -> true;
+        value.is_null() -> field.nullable;
+        field.kind == "vector" -> case Vectors.parse(value.to_string()) { Ok(_) -> true; _ -> false };
+        field.kind == "date-time" -> when { Ok(source) <- value.as_string(); Some(_) <- Timestamps.parse(source) }
+            else { _ -> false };
+            true;
+        field.kind == "integer" -> case value.as_int() { Ok(_) -> true; _ -> false };
+        field.kind == "number" -> case value.as_float() { Ok(_) -> true; _ -> false };
+        field.kind == "decimal" -> case Numerics.decimal_value(value) { Ok(_) -> true; _ -> false };
+        field.kind == "boolean" -> case value.as_bool() { Ok(_) -> true; _ -> false };
+        field.kind == "string" -> case value.as_string() {
+            Ok(text) -> not field.key or text != "";
+            _ -> false
+        };
+        _ -> false
+    }.
+
+/** Apply domain rules to present values after type checking. Preserve explicit SQL NULL. */
+validated(rule: WriteRule, body: Json, value: Json): Option[Json] ->
+    if {
+        value.is_null() -> Some(value);
+        _ -> case rule {
+            Scalar -> Some(value);
+            Choices {labels: labels} -> when { Ok(label) <- value.as_string(); true <- Choices(labels = labels).accepts_label(label) }
+                else { _ -> None };
+                Some(value);
+            Minimum {value: bound} -> when { Ok(number) <- value.as_int(); true <- number >= bound }
+                else { _ -> None };
+                Some(value);
+            NonblankText {name: name} -> case NonblankText(name = name).read(body) {
+                Ok(text) -> Some(Json.string(text.trim()));
+                Err(_) -> None
+            }
+        }
+    }.
+
+/** Only generated names enter SQL. Omitted values remain absent so defaults survive. */
+assignments(fields: List[WriteField], body: Json, creating: Bool, values: List[FieldValue]): Option[List[FieldValue]] ->
+    case fields {
+        [] -> Some(values);
+        [field | rest] -> case body.get(field.name) {
+            Err(_) -> if {
+                creating and field.required -> None;
+                _ -> assignments(rest, body, creating, values)
+            };
+            Ok(value) -> if {
+                (field.key and not creating) or not accepts(field, value) -> None;
+                _ -> when { Some(item) <- validated(field.rule, body, value) } else { None -> None };
+                    let bound = if { (field.kind == "json" or field.kind == "vector") and not (field.nullable and item.is_null()) -> Json.string(item.to_string()); _ -> item };
+                    assignments(rest, body, creating, [{name: field.name, value: bound} | values])
+            }
+        }
+    }.
+
+/** Validate a POST before opening storage. Reject all keys outside the generated allow-list. */
+pub create(request: Request, fields: List[WriteField]): Result[WriteInput, Response] ->
+    when { Ok(body) <- request.body_json() } else { _ -> Err(malformed().respond()) };
+    when {
+        Ok(count) <- body.object_length();
+        Some(values) <- assignments(fields, body, true, []);
+        true <- count == values.length()
+    } else { _ -> Err(invalid().respond()) };
+    Ok(WriteInput(fields = values, revision = 0)).
+
+/** Require the last observed revision. PATCH needs a change and DELETE accepts only revision. */
+pub edit(request: Request, fields: List[WriteField], deleting: Bool): Result[WriteInput, Response] ->
+    when { Ok(body) <- request.body_json() } else { _ -> Err(malformed().respond()) };
+    when {
+        Ok(count) <- body.object_length();
+        Ok(value) <- body.get("revision");
+        Ok(revision) <- value.as_int();
+        true <- revision > 0 and (deleting or revision < 9223372036854775807);
+        Some(values) <- assignments(fields, body, false, []);
+        true <- count == values.length() + 1 and deleting == values.is_empty()
+    } else { _ -> Err(invalid().respond()) };
+    Ok(WriteInput(fields = values, revision = revision)).
+
+/** Mirror scalar and key checks in OpenAPI 3.1. */
+property(field: WriteField): Json ->
+    let base = if {
+        field.kind == "json" -> Json.object();
+        field.kind == "vector" -> Vectors.schema(field.nullable);
+        field.kind == "decimal" -> Numerics.schema(field.nullable);
+        field.kind == "date-time" and field.nullable -> Json.encode({"type": ["string", "null"], format: "date-time", pattern: Timestamps.pattern()});
+        field.kind == "date-time" -> Json.encode({"type": "string", format: "date-time", pattern: Timestamps.pattern()});
+        field.nullable -> Json.encode({"type": [field.kind, "null"]});
+        field.key and field.kind == "string" -> Json.encode({"type": "string", minLength: 1});
+        _ -> Json.encode({"type": field.kind})
+    };
+    rule_property(field.rule, base, field.nullable).
+
+/** Apply one typed validation rule to the base property schema. */
+rule_property(rule: WriteRule, base: Json, nullable: Bool): Json ->
+    case rule {
+        Scalar -> base;
+        Choices {labels: labels} -> Choices(labels = labels).schema(nullable);
+        Minimum {value: bound} -> base.put("minimum", bound);
+        NonblankText {name: name} -> NonblankText(name = name).property_schema()
+    }.
+
+/** Omit protected keys on update. Require non-defaulted values on create only. */
+shape(fields: List[WriteField], creating: Bool, properties: Json, required: List[String]): Json ->
+    case fields {
+        [] -> Json.encode({"type": "object", properties: properties, required: required, additionalProperties: false});
+        [field | rest] -> if {
+            field.key and not creating -> shape(rest, creating, properties, required);
+            _ -> let names = if { creating and field.required -> required.concat([field.name]); _ -> required };
+                shape(rest, creating, properties.put(field.name, property(field)), names)
+        }
+    }.
+
+/** Wrap a required JSON object in an OpenAPI request contract. */
+request_body(schema: Json): Json ->
+    Json.encode({required: true, content: {"application/json": {schema: schema}}}).
+
+/** Document the collection POST, including defaults and its public response. */
+pub store_operation(label: String, scope: String, fields: List[WriteField], output: Json): Json ->
+    let created = JsonSuccess(status = 201, description = label + " created");
+    let errors = invalid().document(malformed().document(Json.object()));
+    let responses = Auth.access_denied().document(Auth.bearer_required().document(created.document(errors, output)));
+    Json.encode({operationId: "store" + label, security: [{bearer: Json.array()}],
+        parameters: [Json.encode({name: scope, required: true, schema: {"type": "string"}}).put("in", "path")],
+        requestBody: request_body(shape(fields, true, Json.object(), [])),
+        responses: Members.unavailable("auth_unavailable").document(responses, ["storage_unavailable"])}).
+
+/** Shared member write errors, including invalid path keys and stale revisions. */
+pub edit_errors(label: String, key: String): Json ->
+    invalid().document(conflict().document(malformed().document(Json.object())), [Members.invalid(label, key).code]).
+
+/** Document PATCH and DELETE bodies with the exact revision bounds of each operation. */
+pub edit_body(fields: List[WriteField], deleting: Bool): Json ->
+    let maximum = if { deleting -> 9223372036854775807; _ -> 9223372036854775806 };
+    let properties = Json.encode({revision: {"type": "integer", minimum: 1, maximum: maximum}});
+    let allowed = if { deleting -> []; _ -> fields };
+    let schema = shape(allowed, false, properties, ["revision"]);
+    request_body(if { deleting -> schema; _ -> schema.put("minProperties", 2) }).

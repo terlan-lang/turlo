@@ -1,0 +1,24 @@
+#!/usr/bin/env -S terlc run
+/** Resolve the current build's launcher, even when older binaries remain in bin. */
+import std.core.Result.Ok.
+import std.data.Json.
+import std.io.Console.{eprintln, println}.
+import std.io.File.
+
+/** Accept a single file under bin from the compiler's application metadata. */
+launcher(): Bool ->
+    when {
+        Ok(text) <- File.read_text("_build/terlan-package-build.json");
+        Ok(build) <- Json.parse(text);
+        Ok(entry) <- build.get("executable");
+        Ok(value) <- entry.get("path");
+        Ok(path) <- value.as_string();
+        ["bin", name] <- path.split("/");
+        true <- name != "" and name != "." and name != ".."
+            and not name.contains("\\") and not name.contains("\n") and not name.contains("\r")
+    } else { _ -> let _printed = eprintln("turlo: expected an application executable under _build/bin"); false };
+    let _printed = println(path);
+    true.
+
+assert(launcher());
+Unit.

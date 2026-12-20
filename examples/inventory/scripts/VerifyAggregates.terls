@@ -1,0 +1,179 @@
+#!/usr/bin/env -S terlc run
+/** Aggregate scoped products without loading model rows or sorting the result. */
+import inventory.{Product, Warehouse, Delivery, Profile}.
+import inventory.Product.{NewProduct, ProductChange}.
+import turlo.orm.Pagination.Pagination.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.{Unit, Error, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Pool, Connection, transaction, batch_execute, query_one}.
+import turlo.orm.Aggregates.
+import turlo.orm.Aggregates.SumOverflow.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Capture only the SQL sent by the aggregate queries. */
+struct Trace { path: String }.
+
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(trace.path, event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** A representable input can overflow a signed 64-bit total. */
+range_check(pool: Pool): Bool ->
+    let products = Product.bind(pool, "aggregate-boundary");
+    when {
+        Ok(_) <- Warehouse.bind(pool, "aggregate-boundary").create(NewWarehouse("main", "Boundary"));
+        Ok(_) <- products.create(NewProduct("zero", "main"));
+        Ok(Some(0)) <- products.query().sum_quantity();
+        Ok(_) <- products.create(NewProduct("one", "main").with_quantity(5000000000000000000));
+        Ok(_) <- products.create(NewProduct("two", "main").with_quantity(5000000000000000000));
+        Err(_) <- products.query().sum_quantity();
+        Ok(3) <- products.query().count();
+        Ok(Some(values)) <- products.query().summarize(Product.field_quantity());
+        true <- values.count == 3 and values.minimum == 0 and values.maximum == 5000000000000000000;
+        true <- values.total_text() == "10000000000000000000" and values.total() == Err(SumOverflow);
+        true <- values.average == {whole: 3333333333333333333, remainder: 1, divisor: 3}
+    } else { _ -> false };
+    let quantity = Product.field_quantity();
+    let large = products.query().group_by(Product.column_warehouse()).having(quantity.sum().greater_than(9223372036854775807));
+    when {
+        Ok([summary]) <- large.summarize(quantity);
+        Some(total) <- summary.value;
+        true <- summary.key == "main" and total == values;
+        Ok([item]) <- large.count();
+        true <- item.count == 3;
+        Ok([]) <- large.having(quantity.sum().at_most(9223372036854775807)).count()
+    } else { _ -> false };
+    true.
+
+/** Negative identity inputs exercise signed overflow without changing the sequence.
+ * Return an error to discard fixtures after checking the same connection. */
+signed(connection: Connection): Result[Unit, Error] ->
+    let deliveries = Delivery.bind(connection, "signed-aggregate").query();
+    let profiles = Profile.bind(connection, "signed-aggregate").query();
+    let operation = Aggregates.integer_summary_sql("amount");
+    let sql = "SELECT __value, __value IS NULL AS __empty FROM (SELECT " + operation
+        + " AS __value FROM (VALUES (NULL::bigint), (NULL::bigint)) sample(amount)) measured";
+    when {
+        Ok(_) <- batch_execute(connection, "INSERT INTO deliveries(delivery_id, project, dispatched_at) OVERRIDING SYSTEM VALUE VALUES (-9223372036854775808, 'signed-aggregate', '2026-02-02 01:00:00+02'), (-9223372036854775807, 'signed-aggregate', '2026-02-02 00:00:00+00'); INSERT INTO profiles(project, code, settings, visibility) VALUES ('signed-aggregate','a','{}','team'), ('signed-aggregate','b','{}','public')");
+        Ok(Some(stats)) <- deliveries.summarize(Delivery.field_id());
+        true <- stats.total_text() == "-18446744073709551615" and stats.total() == Err(SumOverflow);
+        true <- stats.average == {whole: -9223372036854775807, remainder: -1, divisor: 2};
+        Ok(Some(single)) <- deliveries.filter(Delivery.by_id(-9223372036854775807)).summarize(Delivery.field_id());
+        true <- single.total() == Ok(-9223372036854775807);
+        Ok(Some("2026-02-01T23:00:00.000000Z")) <- deliveries.min_sent_at();
+        Ok(Some("2026-02-02T00:00:00.000000Z")) <- deliveries.max_sent_at();
+        Ok(None) <- deliveries.min_received_at();
+        Ok(Some("public")) <- profiles.min_visibility();
+        Ok(Some("team")) <- profiles.max_visibility();
+        Ok(Some(row)) <- query_one(connection, sql, []);
+        Ok(None) <- Aggregates.integer_summary(row);
+        Ok(2) <- deliveries.count()
+    } else { _ -> Err(Error(InvalidSample, "signed summary failed")) };
+    Err(Error(InvalidSample, "verified")).
+
+type InvalidSample.
+
+/** Each completed statement occupies one trace line. */
+reads(path: String, count: Int): Bool ->
+    when { Ok(sql) <- File.read_text(path) } else { _ -> false };
+    sql.split("\n").length() == count + 1.
+
+/** Exact reports share the parent scope, filtered inputs and batch positions. */
+exact_stats(pool: Pool, path: String): Bool ->
+    let parents = Warehouse.bind(pool, "aggregate-boundary");
+    let mapper = parents.observing(QueryEvents().listen(Trace(path = path)));
+    let quantity = Product.field_quantity();
+    let report = quantity.stats_for_warehouse().exact();
+    let filtered = quantity.stats_for_warehouse([Product.by_code("zero")]).exact();
+    when {
+        Ok(Some(zero_row)) <- Product.bind(pool, "aggregate-boundary").find("zero");
+        Ok(_) <- zero_row.update(ProductChange().set_quantity(1), Product.bind(pool, "aggregate-boundary"));
+        Ok(foreign) <- Warehouse.bind(pool, "stats-other").create(NewWarehouse("main", "Other"));
+        Ok(page) <- Pagination(1).page(2);
+        Ok(far) <- Pagination(1).page(3);
+        Ok(small) <- parents.create(NewWarehouse("a", "Small"));
+        Ok(_) <- Product.bind(pool, "aggregate-boundary").create(NewProduct("small", "a"));
+        Ok([]) <- mapper.load_stats([], report);
+        false <- File.exists(path);
+        Ok(result) <- mapper.query().with_stats(page, report);
+        [large] <- result.body().data;
+    } else { _ -> false };
+    assert(result.body().total == 2 and large.record.key.depot == "main" and reads(path, 1));
+    assert(large.stats.count == 3 and large.stats.exists);
+    when { Some(values) <- large.stats.summary } else { _ -> false };
+    assert(values.total() == Err(SumOverflow) and values.total_text() == "10000000000000000001");
+    assert(values.count == 3 and values.minimum == 1 and values.maximum == 5000000000000000000);
+    assert(values.average == {whole: 3333333333333333333, remainder: 2, divisor: 3});
+    when { Ok([first, none, zero, again]) <- mapper.load_stats([large.record, foreign, small, large.record], report) } else { _ -> false };
+    assert(reads(path, 2) and first == large and again == large);
+    assert(none.stats.count == 0 and not none.stats.exists and none.stats.summary == None);
+    when { Some(empty) <- zero.stats.summary } else { _ -> false };
+    assert(empty.total() == Ok(0) and empty.count == 1);
+    when { Ok([missing, single]) <- mapper.load_stats([small, large.record], filtered) } else { _ -> false };
+    assert(reads(path, 3) and missing.stats.summary == None and not missing.stats.exists);
+    when { Some(one) <- single.stats.summary } else { _ -> false };
+    assert(one.total() == Ok(1) and single.stats.count == 1);
+    when { Ok(past) <- mapper.query().with_stats(far, report) } else { _ -> false };
+    assert(past.body().total == 2 and past.body().data == [] and reads(path, 4));
+    when {
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.contains("sum((__metric)::numeric)") and not sql.contains("sum(__metric)::bigint")
+        and not sql.contains("zero") and not sql.contains("stats-other").
+
+verify(path: String): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url)
+    } else { _ -> false };
+    let events = QueryEvents().listen(Trace(path = path));
+    let all = Product.bind(pool, "gamma").observing(events).query().order_by_quantity();
+    let group = Product.by_code("a").or_where(Product.by_project("beta"));
+    let absent = all.filter(Product.by_code("' OR true --"));
+    when {
+        Ok(4) <- all.count();
+        Ok(true) <- all.exists();
+        Ok(1) <- all.filter(group).count();
+        Ok(3) <- all.filter(Product.by_description(None)).count();
+        Ok(false) <- absent.exists();
+        Ok(0) <- absent.count();
+        Ok(Some(21)) <- all.sum_quantity();
+        Ok(Some(stats)) <- all.summarize(Product.field_quantity());
+        true <- stats.total() == Ok(21) and stats.average == {whole: 5, remainder: 1, divisor: 4};
+        Ok(None) <- absent.summarize(Product.field_quantity());
+        Ok(Some(5.25)) <- all.avg_quantity();
+        Ok(Some(5)) <- all.min_quantity();
+        Ok(Some(6)) <- all.max_quantity();
+        Ok(Some(5)) <- all.filter(group).sum_quantity();
+        Ok(Some("")) <- all.min_description();
+        Ok(Some("west")) <- all.max_warehouse();
+        Ok(None) <- all.filter(Product.by_description(None)).max_description();
+        Ok(None) <- absent.avg_quantity();
+        Ok(None) <- absent.sum_quantity();
+        Ok(sql) <- File.read_text(path);
+        true <- range_check(pool);
+        true <- exact_stats(pool, path + "-exact");
+        Err(done) <- transaction[Unit](pool, signed);
+        true <- done.message == "verified"
+    } else { _ -> false };
+    sql.contains("SELECT count(*) AS __value FROM public.products WHERE project = $1\n")
+        and sql.contains("SELECT EXISTS (SELECT 1 FROM public.products WHERE project = $1) AS __value\n")
+        and not sql.contains("ORDER BY") and not sql.contains("beta") and not sql.contains("' OR true").
+
+run(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-aggregates") } else { _ -> false };
+    let passed = verify(root + "/sql");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Exact relationship pages and batches, signed summaries, overflow-safe HAVING, typed extrema, scoped counts, existence, sums, averages and extrema passed").

@@ -1,0 +1,122 @@
+#!/usr/bin/env -S terlc run
+/** Load a complete factory graph before commit, including filtered empty slots. */
+import inventory.{Warehouse, Product, Reservation, Specification, Stock}.
+import inventory.Warehouse.{WarehouseRecord, WarehouseCreation, NewWarehouse}.
+import inventory.Product.{NewProduct, ProductRecord, ProductCreation, ProductForWarehouse}.
+import inventory.Specification.{SpecificationForProduct, SpecificationCreation}.
+import inventory.Reservation.{ReservationCreation, ReservationForProduct}.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Pool, Connection, transaction}.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{Session, PooledSession, TransactionSession}.
+import turlo.orm.Eager.{RelationshipPath, Context}.
+import turlo.orm.Factories.{Factory, Fake, InvalidCount}.
+import turlo.orm.Pagination.InvalidPageResult.
+import turlo.orm.QueryEvents.{QueryListener, ExecutedQuery}.
+
+struct Capture { path: String }.
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let kind = if { event.sql.contains("MERGE INTO") -> "W"; _ -> "R" };
+        assert(File.append_text(listener.path, kind) == Ok(Unit));
+        Unit.
+}.
+
+products(site: WarehouseRecord): Factory[ProductForWarehouse] ->
+    Factory((fake: Fake) -> ProductForWarehouse(fake.numbered(site.key.depot + "-"))).
+
+reservations(part: ProductRecord): Factory[ReservationForProduct] ->
+    Factory((fake: Fake) -> ReservationForProduct(fake.numbered(part.key.code + "-"))).
+
+broken_path(): RelationshipPath[String, WarehouseRecord, ProductRecord] ->
+    RelationshipPath[String, WarehouseRecord, ProductRecord](
+        (context: Context[String], rows: List[WarehouseRecord]) -> Ok([])).
+
+/** A loader must return one slot per input. A broken loader must undo child writes too. */
+recover(connection: Connection, hooks: WarehouseCreation, sites: Factory[NewWarehouse]): Result[Bool, Error] ->
+    let storage = TransactionSession(connection);
+    when {
+        Ok(_) <- Warehouse.seed_in(storage, "retain", sites);
+        Err(Error {code: InvalidPageResult, message: _}) <- hooks.seed_loaded(storage, "discard", sites, broken_path());
+        Ok(0) <- Warehouse.bind(connection, "discard").query().count();
+        Ok(0) <- Product.bind(connection, "discard").query().count();
+        Ok(0) <- Reservation.bind(connection, "discard").query().count()
+    } else { _ -> Ok(false) };
+    Ok(true).
+
+details(item: ProductRecord): Factory[SpecificationForProduct] ->
+    Factory((fake: Fake) -> SpecificationForProduct(item.key.code, "Ready")).
+
+/** Test a unique inverse, an excluded child and a pivot with a forward path. */
+singular_and_pivot(storage: Session, site: WarehouseRecord): Bool ->
+    let parts = Factory((fake: Fake) -> NewProduct(fake.numbered("detail"), site.key.depot));
+    let graph = ProductCreation().after_creating(SpecificationCreation().seed_for_product(details));
+    let available = Specification.child_via_product();
+    let excluded = Specification.child_via_product([Specification.by_note("Other")]);
+    let path = Stock.children_via_product().each(Stock.warehouse_path());
+    when {
+        Ok([one, two]) <- graph.seed_loaded(storage, "loaded", parts, available, 2);
+        Some(a) <- one.related;
+        Some(b) <- two.related;
+        true <- a.key.id == one.record.key.code and b.key.id == two.record.key.code;
+        Ok([hidden]) <- graph.seed_loaded(storage, "loaded", parts, excluded, 1, 3);
+        None <- hidden.related;
+        Ok([linked]) <- ProductCreation().after_creating(Stock.attach_warehouse([site.key]))
+            .seed_loaded(storage, "loaded", parts, path, 1, 4);
+        Some([link]) <- linked.related;
+        true <- link.record.value.product == linked.record.key.code and link.related == Some(site)
+    } else { _ -> false };
+    true.
+
+verify(pool: Pool, root: String): Bool ->
+    let storage = PooledSession(pool);
+    let sites = Factory((fake: Fake) -> NewWarehouse(fake.numbered("w"), "Dock"));
+    let parts = ProductCreation().after_creating(ReservationCreation().seed_for_product(reservations));
+    let hooks = WarehouseCreation().after_creating(parts.seed_for_warehouse(products, 2));
+    let path = Product.children_via_warehouse().each(Reservation.children_via_product());
+    let filtered = Product.children_via_warehouse([Product.by_code("w1-2")]).each(Reservation.children_via_product());
+    let empty = Product.children_via_warehouse([Product.by_code("absent")]).each(Reservation.children_via_product());
+    when {
+        Ok([]) <- hooks.seed_loaded(Session(None), "empty", sites, path, 0);
+        Err(InvalidCount) <- hooks.seed_loaded(Session(None), "bad", sites, path, -1);
+        Ok([a, b]) <- hooks.seed_loaded(storage.listen(Capture(path = root + "/full")), "loaded", sites, path, 2);
+        Ok("WWWWWWWRR") <- File.read_text(root + "/full");
+        true <- a.record.key.depot == "w1" and b.record.key.depot == "w2";
+        Some([one, two]) <- a.related;
+        Some([three, four]) <- b.related;
+        true <- one.record.key.code == "w1-1" and two.record.key.code == "w1-2";
+        true <- three.record.key.code == "w2-1" and four.record.key.code == "w2-2";
+        Some([first]) <- one.related;
+        Some([last]) <- four.related;
+        true <- first.key.code == "w1-1-1" and last.key.code == "w2-2-1";
+        true <- singular_and_pivot(storage, a.record);
+        Ok([x, y]) <- hooks.seed_loaded(storage, "selected", sites, filtered, 2);
+        Some([child]) <- x.related;
+        true <- child.record.key.code == "w1-2";
+        Some([]) <- y.related;
+        Ok([z]) <- hooks.seed_loaded(storage.listen(Capture(path = root + "/empty")), "filtered", sites, empty);
+        Some([]) <- z.related;
+        Ok("WWWWR") <- File.read_text(root + "/empty");
+        Ok(true) <- transaction[Bool](pool, (connection) -> recover(connection, hooks, sites));
+        Ok(Some(_)) <- Warehouse.bind(pool, "retain").find("w1")
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-hydration")
+    } else { _ -> false };
+    let result = verify(pool, root);
+    let removed = Directory.remove_all(root);
+    result and removed == Ok(Unit).
+
+assert(run());
+println("Hydrated factory graphs, two batched reads, empty groups and savepoint rollback passed").

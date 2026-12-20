@@ -1,0 +1,13 @@
+inventory.Warehouse warehouses tenant depot label,created_at,updated_at --columns tenant=project,depot=code,label=display_name --write label --public depot,label,created_at,updated_at,revision --embed audit=created_at+updated_at
+inventory.Product products project code warehouse,description,quantity,backup --columns description=product_description --write warehouse,description,quantity --belongs-to warehouse=Warehouse,backup=Warehouse --public code,description,quantity,revision --rules quantity=min:0 --embed details=description+quantity
+inventory.Profile profiles tenant slug settings,notes,visibility --columns tenant=project,slug=code --write-selected --public slug,settings,notes,visibility,revision
+inventory.Delivery deliveries tenant id sent_at,received_at --columns tenant=project,id=delivery_id,sent_at=dispatched_at --write-selected --public id,sent_at,received_at,revision --embed transit=sent_at+received_at
+inventory.Reservation reservations project code product --write-selected --belongs-to product=Product
+inventory.Specification specifications tenant id product,note --columns tenant=project,id=code,product=product_code --write product,note --belongs-to product=Product --public id,product
+inventory.Stock stock_locations project id product,warehouse,bin,priority --columns product=product_code,warehouse=warehouse_code,bin=bin_label --write-selected --belongs-to product=Product,warehouse=Warehouse
+inventory.Annotation annotations project code product,warehouse,message --columns product=product_code,warehouse=warehouse_code --write-selected --belongs-to product=Product,warehouse=Warehouse
+inventory.CatalogAlias catalog_aliases tenant id external,nickname,series,label --columns tenant=project,id=code,external=external_code --write-selected
+inventory.Tag tags project code label --write-selected
+inventory.Tagging taggings project id tag,item,location --columns tag=tag_code,item=product_code,location=warehouse_code --write-selected --belongs-to tag=Tag,item=Product,location=Warehouse
+inventory.Vault vault_entries project code category,note,backup --columns note=private_note --write-selected --codec category=Classification,note=Encrypted,backup=Encrypted --public code,revision
+inventory.Measurement measurements project code bucket,amount,reading,weight --write-selected --public code,bucket,amount,reading,weight

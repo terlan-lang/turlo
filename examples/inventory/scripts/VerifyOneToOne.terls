@@ -1,0 +1,118 @@
+#!/usr/bin/env -S terlc run
+/** Check schema-derived singular inverses in PostgreSQL. */
+import inventory.Specification.
+import inventory.Product.
+import inventory.Specification.NewSpecification.
+import inventory.Delivery.
+import std.crypto.Hash.
+import std.data.Json.
+import std.http.{Request, Router}.
+import turlo.auth.Members.BearerScope.
+import turlo.database.PostgresSessions.Session.
+import turlo.http.OpenApi.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.RouteSet.
+import turlo.testing.TestClient.TestClient.
+import turlo.orm.PostgresRelationships.singular.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Write a single line per completed statement with its placeholder count. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** The trace contains one line for each SQL statement plus a trailing newline. */
+reads(path: String, expected: Int): Bool ->
+    when { Ok(sql) <- File.read_text(path) } else { _ -> false };
+    sql.split("\n").length() == expected + 1.
+
+/** Two projects share product codes. A unique link may occur once per project. */
+verify(pool: Pool, trace: String): Bool ->
+    let base = Specification.bind(pool, "path-a");
+    let other = Specification.bind(pool, "path-b");
+    let specs = base.observing(QueryEvents().listen(Capture(path = trace)));
+    let key = {project: "path-a", code: "one"};
+    let missing = {project: "path-a", code: "two"};
+    let foreign = {project: "path-b", code: "one"};
+    when {
+        Err(_) <- singular[Int]([[1, 2]]);
+        Ok(_) <- base.create(NewSpecification("first", "one", "North"));
+        Ok(_) <- other.create(NewSpecification("second", "one", "South"));
+        Err(_) <- base.create(NewSpecification("duplicate", "one", "North"));
+        Ok([]) <- specs.one_for_product([]);
+        false <- File.exists(trace);
+        Ok([Some(first), None, Some(again), None]) <- specs.one_for_product([key, missing, key, foreign]);
+        true <- reads(trace, 1) and first == again and first.value.note == "North";
+        Ok(Some(found)) <- specs.find_for_product(key);
+        true <- found == first;
+        Ok(None) <- specs.find_for_product(key, [Specification.by_note("South")]);
+        Ok(Some(second)) <- other.find_for_product(foreign);
+        true <- second.value.note == "South" and reads(trace, 3);
+        Ok([Some(loaded), None, Some(repeated)]) <- specs.query().include_all().load_one_for_product([key, missing, key]);
+        Some(product) <- loaded.product
+    } else { _ -> false };
+    let expected = Json.encode({data: {id: "first", product: "one"}, relations: {product: Product.public_json(product)}});
+    loaded.record == first and repeated.record == first and product.key == key
+        and loaded.relations_json(include_product = true).to_string() == expected.to_string() and reads(trace, 5).
+
+/** Round-trip a loaded record through each identity and keep builder predicates. */
+routes(pool: Pool, storage: Session): Bool ->
+    let access = BearerScope(Some("path-a"), Some(Hash.sha256("identity-token")));
+    let headers = [{"authorization", "Bearer identity-token"}];
+    let routes = RouteSet().resource("/projects/:tenant/specs",
+        Specification.resource("specs", "Specification", access, storage))
+        .resource("/projects/:tenant/by-product",
+            Specification.resource_by_product("products", access, storage));
+    let request = Request(params = [{"tenant", "path-a"}, {"product", "one"}, {"id", "first"}], headers = headers);
+    let query = Specification.bind(pool, "path-a").query();
+    when {
+        Ok(record) <- Specification.from_route(access, request, storage);
+        true <- record.value.note == "North";
+        Ok(Some(found)) <- query.from_route_by_product(request);
+        true <- found == record;
+        Ok(None) <- query.filter(Specification.by_note("South")).from_route_by_product(request);
+        Ok(None) <- query.filter(Specification.by_note("South")).from_route(request);
+        Ok(None) <- Delivery.bind(pool, "path-a").query().from_route(request);
+        Ok(primary) <- routes.url("specs.show", Specification.route_parameters(record));
+        Ok(alternate) <- routes.url("products.show", Specification.route_parameters_by_product(record));
+        true <- primary == "/projects/path-a/specs/first" and alternate == "/projects/path-a/by-product/one";
+        Ok(entry) <- OpenApi.paths(Json.object(), routes).get("/projects/{tenant}/by-product/{product}");
+        Ok(operation) <- entry.get("get");
+        Ok(parameters) <- operation.get("parameters");
+        Ok(field) <- parameters.at(1);
+        Ok(name) <- field.get("name");
+        Ok("product") <- name.as_string()
+    } else { _ -> false };
+    let client = TestClient(routes.mount(Router()));
+    let expected = Some(Json.encode({id: "first", product: "one"}).to_string());
+    assert(client.send(Request(path = primary, headers = headers)).body_text() == expected);
+    assert(client.send(Request(path = alternate, headers = headers)).body_text() == expected);
+    assert(client.send(Request(path = alternate)).status_code() == 401);
+    assert(client.send(Request(path = "/projects/path-b/by-product/one", headers = headers)).status_code() == 403);
+    client.send(Request(path = "/projects/path-a/by-product/two", headers = headers)).status_code() == 404.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-singular")
+    } else { _ -> false };
+    let passed = verify(pool, root + "/reads");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit) and routes(pool, Session(Some(url))).
+
+assert(run());
+println("Unique inverse, scoped filters, duplicate rejection, nested reads and route identities passed").

@@ -1,0 +1,139 @@
+module tasks.Store.
+
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.{Error, Int, Option, Result, Unit}.
+import std.collections.List.
+import std.data.Json.
+import postgres.Driver.connect.
+import std.db.Postgres.Connection.
+import turlo.database.PostgresSessions.
+import turlo.database.PostgresSessions.{Created, Session}.
+import tasks.TaskRow.
+import tasks.TaskRow.{NewTaskRow, TaskRowRecord, TaskRowQuery, TaskRowFilter, TaskRowOrder, TaskRowAscending}.
+import turlo.observability.Tracing.
+import turlo.orm.Pagination.{Page, Cursor}.
+import turlo.orm.Queries.{Query, QueryProvider}.
+
+type MissingWrite.
+type StorageUnconfigured.
+
+/** The domain handler receives only the write operation it needs. */
+pub type CreateTask = (String, String) -> Result[Int, Error].
+/** Public task fields returned by list and seed operations. */
+pub type Task = {id: Int, project: String, title: String}.
+/** Authorized project and validated title for a batch insert. */
+pub type NewTask = {project: String, title: String}.
+/** One counted window and the total matching rows in this project. */
+pub type TaskPage = {data: List[Task], total: Int}.
+/** A scoped selection using the generated task filters and key order. */
+pub type TaskQuery = Query[String, TaskRowFilter, TaskRowOrder].
+/** Substitute a reader for both pagination strategies without changing routes. */
+pub trait ReadTasks[Provider] {
+    /** Return a window and total using the supplied filters. */
+    (reader: Provider) counted(selection: TaskQuery, page: Page): Result[TaskPage, Error].
+    /** Return rows past the cursor including one lookahead when available. */
+    (reader: Provider) seek(selection: TaskQuery, cursor: Cursor): Result[List[Task], Error].
+}.
+/** A reader can defer connection setup or share its actor's existing pool. */
+pub struct TaskReader { storage: Session }.
+
+/** Start an unfiltered project query ordered by ascending task ID. */
+pub tasks(project: String): TaskQuery -> Query(scope = project, predicates = [], order = TaskRowAscending).
+
+/** Keep connection setup lazy for server requests. */
+pub reader(url: Option[String]): TaskReader -> TaskReader(storage = Session(url = url)).
+
+/** Resolve both page formats on the same session. */
+pub impl ReadTasks for TaskReader {
+    /** Fetch a counted window in key order. */
+    (reader: TaskReader) counted(selection: TaskQuery, page: Page): Result[TaskPage, Error] ->
+        selection.fetch(page, reader).
+    /** Fetch a window with one lookahead row. */
+    (reader: TaskReader) seek(selection: TaskQuery, cursor: Cursor): Result[List[Task], Error] ->
+        reader.seek_page(selection, cursor).
+}.
+
+/** Read a counted project page using the configured PostgreSQL driver. */
+pub read(url: String, project: String, page: Page): Result[TaskPage, Error] ->
+    tasks(project).fetch(page, reader(Some(url))).
+
+/** Bind filters and key ordering only after the request has an authorized project. */
+selection_on(connection: Connection, selection: TaskQuery): TaskRowQuery ->
+    TaskRow.bind(connection, selection.scope).query(selection.predicates, selection.order).
+
+/** Task listings omit the revision carried by detail and edit responses. */
+listing(rows: List[TaskRowRecord]): List[Task] ->
+    [{id: record.key.id, project: record.key.project, title: record.value.title} | record <- rows].
+
+/** Read a counted window in one statement, including the total beyond the last page. */
+pub impl QueryProvider[String, TaskRowFilter, TaskRowOrder, TaskPage] for TaskReader {
+    /** Use the request deadline and the mapper's scoped query. */
+    (reader: TaskReader) fetch_page(selection: TaskQuery, page: Page): Result[TaskPage, Error] ->
+        reader.storage.run[TaskPage](connect, (connection) ->
+            when { Ok(result) <- selection_on(connection, selection).fetch(page) }
+            else { Err(error) -> Err(error) };
+            let body = result.body();
+            Ok({data: listing(body.data), total: body.total})).
+}.
+
+/** Return the matching window and one lookahead row for cursor pagination. */
+pub (reader: TaskReader) seek_page(selection: TaskQuery, cursor: Cursor): Result[List[Task], Error] ->
+    reader.storage.run[List[Task]](connect, (connection) ->
+        when { Ok(rows) <- selection_on(connection, selection).seek(cursor) }
+        else { Err(error) -> Err(error) };
+        Ok(listing(rows))).
+
+/** Defer opening storage until a validated task is ready to persist. */
+pub writer(url: Option[String]): CreateTask ->
+    (project, title) -> case url {
+        Some(value) -> create(value, project, title);
+        None -> Err(Error(StorageUnconfigured, "Task storage is not configured"))
+    }.
+
+/** Return the assigned key only after the task and its event commit together. */
+pub create(url: String, project: String, title: String): Result[Int, Error] ->
+    when { Ok(task) <- TaskRow.create_with(Session(url = Some(url)), project, NewTaskRow(title), TaskCreated) }
+    else { Err(error) -> Err(error) };
+    Ok(task.key.id).
+
+/** Commits all tasks and their outbox events together, or rolls back the batch. */
+pub create_batch(url: String, drafts: List[NewTask]): Result[List[Task], Error] ->
+    let rows = [{project: draft.project, input: NewTaskRow(draft.title)} | draft <- drafts];
+    when { Ok(records) <- TaskRow.create_many_with(Session(url = Some(url)), rows, TaskCreated) }
+    else { Err(error) -> Err(error) };
+    Ok(listing(records)).
+
+/** Both single and batch inserts publish the same durable event. */
+pub type TaskCreated.
+
+/** Queue the creation event on the insert's connection before commit. */
+pub impl Created[TaskRowRecord] for TaskCreated {
+    /** A failed enqueue cancels the enclosing task transaction. */
+    (_listener: TaskCreated) created(connection: Connection, task: TaskRowRecord): Result[Unit, Error] ->
+        enqueue(connection, task.key.id).
+}.
+
+/** Record the sampled request, database write and enqueue in the same transaction.
+ * The ordinary untraced path does not write any diagnostic data.
+ */
+enqueue(connection: Connection, id: Int): Result[Unit, Error] ->
+    let insert = "INSERT INTO task_outbox (task_id, kind) VALUES ($1, 'task.created')";
+    let result = case Tracing.current() {
+        None -> PostgresSessions.change(connection, insert, [Json.int(id)]);
+        Some(origin) ->
+            let actor = case origin.actor_id { Some(value) -> Json.string(value); None -> Json.null() };
+            let sql = "WITH incoming AS (INSERT INTO task_spans(trace_id,parent_span_id,request_id,actor_id,operation,task_id) "
+                + "VALUES ($2,$3,$4,$5,'http.create_task',$1) RETURNING span_id), "
+                + "written AS (INSERT INTO task_spans(trace_id,parent_span_id,operation,task_id) "
+                + "SELECT $2,span_id,'db.insert_task',$1 FROM incoming RETURNING span_id), "
+                + "sent AS (INSERT INTO task_spans(trace_id,parent_span_id,operation,task_id) "
+                + "SELECT $2,span_id,'queue.enqueue',$1 FROM written) " + insert;
+            PostgresSessions.change(connection, sql, [Json.int(id), Json.string(origin.trace_id),
+                Json.string(origin.parent_span_id), Json.string(origin.request_id), actor])
+    };
+    case result {
+        Ok(1) -> Ok(Unit);
+        Ok(_) -> Err(Error(MissingWrite, "Task outbox insert affected no row"));
+        Err(reason) -> Err(reason)
+    }.

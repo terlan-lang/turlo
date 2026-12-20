@@ -1,0 +1,104 @@
+#!/usr/bin/env -S terlc run
+/** Correlated group orders retain missing groups and exact numeric cursor values. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.NewProduct.
+import inventory.Warehouse.{NewWarehouse, WarehouseRecord}.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.String.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Joins.{NonScalarGroup, GreaterThan}.
+import turlo.orm.Pagination.Pagination.
+
+keys(items: List[WarehouseRecord]): String -> String.concat([row.key.depot | row <- items]).
+
+seed(pool: Pool): Bool ->
+    let stores = Warehouse.bind(pool, "scalar-order");
+    let products = Product.bind(pool, "scalar-order");
+    when {
+        Ok(_) <- stores.create(NewWarehouse("a", "Alpha"));
+        Ok(_) <- stores.create(NewWarehouse("b", "Beta"));
+        Ok(_) <- stores.create(NewWarehouse("c", "Charlie"));
+        Ok(_) <- stores.create(NewWarehouse("d", "Delta"));
+        Ok(_) <- products.create(NewProduct("first", "a").with_quantity(9007199254740993).with_description(Some("apple")));
+        Ok(_) <- products.create(NewProduct("second", "b").with_quantity(9007199254740992).with_description(Some("")));
+        Ok(_) <- products.create(NewProduct("third", "c").with_description(None).with_quantity(10));
+        Ok(_) <- products.create(NewProduct("fourth", "c").with_description(None).with_quantity(2));
+        Ok(_) <- Warehouse.bind(pool, "scalar-other").create(NewWarehouse("d", "Delta"));
+        Ok(_) <- Product.bind(pool, "scalar-other").create(NewProduct("fifth", "d").with_quantity(1))
+    } else { _ -> false };
+    true.
+
+/** Adjacent averages above the exact Float range must remain distinct. */
+numeric(pool: Pool): Bool ->
+    let stores = Warehouse.bind(pool, "scalar-order").query();
+    let depot = Warehouse.field_depot();
+    let groups = Product.field_warehouse().grouped();
+    when {
+        Ok(page) <- Pagination().page();
+        Ok(ranked) <- stores.order_by_group(depot, groups.avg_quantity());
+        Ok(all) <- ranked.fetch(page);
+        true <- all.body().total == 4 and keys(all.body().data) == "cbad";
+        Ok(first) <- ranked.keyset(2);
+        true <- keys(first.data) == "cb";
+        Some(_) <- first.next;
+        Ok(last) <- ranked.keyset(2, first.next);
+        true <- keys(last.data) == "ad";
+        Some(_) <- last.previous;
+        Ok(back) <- ranked.keyset_before(2, last.previous);
+        true <- keys(back.data) == "cb";
+        Ok(maxima) <- stores.order_by_group(depot, groups.max_quantity(), descending = true);
+        Err(_) <- maxima.keyset(2, first.next);
+        Ok(highest) <- maxima.simple(page);
+        true <- keys(highest.data) == "dabc";
+        Err(invalid) <- stores.order_by_group(depot, groups.min_quantity().using(GreaterThan));
+        true <- invalid.code == NonScalarGroup
+    } else { _ -> false };
+    true.
+
+/** SQL NULL from an absent group and from all-null inputs shares one tie range. */
+nullable(pool: Pool): Bool ->
+    let stores = Warehouse.bind(pool, "scalar-order").query();
+    let depot = Warehouse.field_depot();
+    let groups = Product.field_warehouse().grouped();
+    when {
+        Ok(sorted) <- stores.order_by_group(depot, groups.min_description(), descending = true);
+        Ok(first) <- sorted.keyset(1);
+        true <- keys(first.data) == "c";
+        Ok(next) <- sorted.keyset(1, first.next);
+        true <- keys(next.data) == "d";
+        Ok(rest) <- sorted.keyset(2, next.next);
+        true <- keys(rest.data) == "ab";
+        Ok(back) <- sorted.keyset_before(2, rest.previous);
+        true <- keys(back.data) == "cd";
+        Ok(ascending) <- stores.order_by_group(depot, groups.max_description());
+        Ok(empty) <- ascending.keyset(1);
+        true <- keys(empty.data) == "b";
+        Ok(tail) <- ascending.keyset(3, empty.next);
+        true <- keys(tail.data) == "acd"
+    } else { _ -> false };
+    true.
+
+/** Validate nested bindings for aggregate input, HAVING, outer filters and page slots. */
+filtered(pool: Pool): Bool ->
+    let stores = Warehouse.bind(pool, "scalar-order").query().filter(Warehouse.contains_label("a", insensitive = true));
+    let groups = Product.field_warehouse().grouped([Product.field_quantity().greater_than(0)]);
+    when {
+        Ok(page) <- Pagination().page();
+        Ok(many) <- groups.having(Product.row_count().at_least(2));
+        Ok(sorted) <- stores.order_by_group(Warehouse.field_depot(), many.sum_quantity());
+        Ok(result) <- sorted.fetch(page)
+    } else { _ -> false };
+    keys(result.body().data) == "cabd".
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    seed(pool) and numeric(pool) and nullable(pool) and filtered(pool).
+
+assert(run());
+println("Scoped aggregate ordering, exact numeric and nullable text boundaries, ties and reverse scans passed").

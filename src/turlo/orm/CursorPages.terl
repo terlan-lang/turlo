@@ -1,0 +1,180 @@
+/** Authenticated HTTP navigation over generated model keysets. */
+module turlo.orm.CursorPages.
+
+import std.collections.List.
+import std.core.{Error, Option, Result, String}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.crypto.{Aead, Hash}.
+import std.data.Json.
+import std.http.Request.
+import std.net.Uri.
+import turlo.orm.Pagination.{Pagination, InvalidPaginationConfiguration, PageLinks, load_items}.
+import turlo.orm.Subqueries.Statement.
+
+/** An unreadable cursor or invalid pagination parameter from the client. */
+pub type InvalidCursor.
+/** The selected boundary cannot fit the supported token size. */
+pub type CursorTooLarge.
+
+/** Server configuration for one independently named cursor. */
+pub struct CursorPages { #key: String, #name: String, #pagination: Pagination, #links: PageLinks }.
+
+/** Use a dedicated 32-byte application key encoded as unpadded base64url. */
+pub constructor CursorPages {
+    /** Validate settings at read time. By default links carry only the page size and cursor. */
+    (key: String, name: String = "cursor", default_size: Int = 20, max_size: Int = 100): CursorPages ->
+        CursorPages { #key: key, #name: name, #pagination: Pagination(default_size, max_size), #links: PageLinks(name) }
+}.
+
+/** Preserve other raw query pairs, including repeated parameters, in generated links. */
+pub (pages: CursorPages) with_query_string(): CursorPages ->
+    CursorPages { #key: pages.#key, #name: pages.#name, #pagination: pages.#pagination, #links: pages.#links.with_query_string() }.
+
+/** Set the local destination to which outgoing tokens are bound. */
+pub (pages: CursorPages) with_path(path: String): CursorPages ->
+    CursorPages { #key: pages.#key, #name: pages.#name, #pagination: pages.#pagination, #links: pages.#links.with_path(path) }.
+
+/** Replace inherited values of this parameter with an application-supplied value. */
+pub (pages: CursorPages) append(name: String, value: String): CursorPages ->
+    CursorPages { #key: pages.#key, #name: pages.#name, #pagination: pages.#pagination, #links: pages.#links.append(name, value) }.
+
+/** The generated mapper decodes the key using its own column type. */
+pub struct Position { key: Json, values: List[Json], rank: Option[String], backward: Bool }.
+
+/** A decoded boundary and the authenticated context used to issue new links. */
+pub struct CursorRequest {
+    position: Option[Position], size: Int, #path: String, #prefix: String, #context: String, #key: String,
+    #name: String, #current: Option[String],
+}.
+
+/** Page data and navigation metadata. Missing directions have no token or URL. */
+pub struct CursorPage[T] {
+    data: List[T], path: String, per_page: Int, prev_cursor: Option[String], next_cursor: Option[String],
+    prev_page_url: Option[String], next_page_url: Option[String],
+    #name: String, #current: Option[String],
+}.
+
+/** Navigation state for infinite scrolling. None denotes the initial position. */
+pub type Scroll = {page_name: String, current_page: Option[String], previous_page: Option[String], next_page: Option[String]}.
+
+/** Return the query parameter and opaque positions for an independent scroll region. */
+pub (page: CursorPage[T]) scroll(): Scroll ->
+    {page_name: page.#name, current_page: page.#current, previous_page: page.prev_cursor, next_page: page.next_cursor}.
+
+/** Whether no previous window is available. */
+pub (page: CursorPage[T]) on_first_page(): Bool -> page.prev_cursor == None.
+
+/** Whether a forward continuation is available. */
+pub (page: CursorPage[T]) has_more(): Bool -> page.next_cursor != None.
+
+/** Transform each visible record while retaining both navigation links. */
+pub (page: CursorPage[T]) map[U](transform: (T) -> U): CursorPage[U] ->
+    page.with_items([transform(item) | item <- page.data]).
+
+/** Load one ordered batch of visible rows. Preserve the authenticated boundaries
+ * even when the new type omits the ordering fields. Empty pages skip the loader.
+ * A loader error or a different number of outputs fails the whole page. */
+pub (page: CursorPage[T]) load[U](loader: (List[T]) -> Result[List[U], Error]): Result[CursorPage[U], Error] ->
+    when { Ok(items) <- load_items[T, U](page.data, loader) } else { Err(reason) -> Err(reason) };
+    Ok(page.with_items(items)).
+
+/** Carry the original links and encrypted positions across a shape change. */
+(page: CursorPage[T]) with_items[U](items: List[U]): CursorPage[U] ->
+    CursorPage { data: items, path: page.path, per_page: page.per_page,
+        prev_cursor: page.prev_cursor, next_cursor: page.next_cursor, prev_page_url: page.prev_page_url,
+        next_page_url: page.next_page_url, #name: page.#name, #current: page.#current }.
+
+/** Restore the authenticated scalar values without coercing SQL NULLs. */
+values_at(array: Json, remaining: Int, result: List[Json]): Option[List[Json]] ->
+    when { true <- remaining > 0 } else { _ -> Some(result) };
+    when { Ok(value) <- array.at(remaining - 1) } else { _ -> None };
+    values_at(array, remaining - 1, [value | result]).
+
+/** Reject malformed envelopes before any query reaches the database. */
+decode(key: String, context: String, token: String): Option[Position] ->
+    when {
+        true <- token.byte_size() <= 4096;
+        Some(plaintext) <- Aead.open(key, context, token);
+        Ok(json) <- Json.parse(plaintext);
+        Ok(id) <- json.get("key");
+        Ok(array) <- json.get("values");
+        Ok(length) <- array.length();
+        Some(values) <- values_at(array, length, []);
+        Ok(direction) <- json.get("backward");
+        Ok(backward) <- direction.as_bool();
+        Ok(rank) <- json.get("rank")
+    } else { _ -> None };
+    when { false <- rank.is_null() }
+    else { _ -> Some(Position(key = id, values = values, backward = backward, rank = None)) };
+    when { Ok(text) <- rank.as_string() } else { _ -> None };
+    Some(Position(key = id, values = values, backward = backward, rank = Some(text))).
+
+/** Bind the token to the mapped query including its parameter values and effective order.
+ * The application must still authorize each request and rebuild the selection.
+ */
+pub (pages: CursorPages) read(request: Request, model: String, source: Statement, order: String,
+    ranking: List[String]): Result[CursorRequest, Error] ->
+    let name = pages.#name;
+    when {
+        true <- Aead.valid_key(pages.#key) and pages.#links.valid_cursor()
+    } else { _ -> Err(Error(InvalidPaginationConfiguration, "Invalid cursor key or parameter name")) };
+    when {
+        None <- request.query("page");
+        Ok(page) <- pages.#pagination.read(request);
+        Some(_) <- page.fetch_limit()
+    } else {
+        Err(InvalidPaginationConfiguration) -> Err(Error(InvalidPaginationConfiguration, "Invalid cursor page sizes"));
+        _ -> Err(Error(InvalidCursor, "Invalid cursor page request"))
+    };
+    let size = page.limit();
+    let path = pages.#links.destination(request.path());
+    let details = [name, source.sql, Json.encode(source.params).to_string(), order, Json.encode(ranking).to_string()];
+    let context = Hash.sha256_framed(["turlo.cursor.v1", model, request.path()].concat(details));
+    let outgoing = if {
+        path == request.path() -> context;
+        _ -> Hash.sha256_framed(["turlo.cursor.v1", model, path].concat(details))
+    };
+    let inputs = [value | {key, value} <- Uri.query_pairs(request.query_string()), key == name];
+    let prefix = pages.#links.prefix(request.query_string(), size);
+    let position = case inputs { [token] -> decode(pages.#key, context, token); _ -> None };
+    when { true <- inputs.is_empty() or position != None }
+    else { _ -> Err(Error(InvalidCursor, "Invalid cursor")) };
+    Ok(CursorRequest { position: position, size: size, #key: pages.#key, #path: path, #prefix: prefix,
+        #context: outgoing, #name: name, #current: request.query(name) }).
+
+/** Issue one authenticated, URL-safe boundary. Never truncate sort values. */
+encode(input: CursorRequest, marker: Option[Position]): Result[Option[String], Error] ->
+    when { Some(item) <- marker } else { _ -> Ok(None) };
+    let rank = case item.rank { None -> Json.null(); Some(text) -> Json.string(text) };
+    let json = Json.encode({key: item.key, values: item.values, rank: rank, backward: item.backward});
+    let token = Aead.seal(input.#key, input.#context, json.to_string());
+    when { true <- token.byte_size() <= 4096 } else { _ -> Err(Error(CursorTooLarge, "Cursor exceeds 4096 bytes")) };
+    Ok(Some(token)).
+
+/** Query-relative references cannot replace the request origin. */
+link(input: CursorRequest, token: Option[String]): Option[String] ->
+    case token { None -> None; Some(text) -> Some(input.#prefix + text) }.
+
+/** Build metadata from the visible edges supplied by a generated mapper. */
+pub (input: CursorRequest) finish[T](data: List[T], previous: Option[Position], next: Option[Position]): Result[CursorPage[T], Error] ->
+    when {
+        Ok(left) <- encode(input, previous);
+        Ok(right) <- encode(input, next)
+    } else { Err(reason) -> Err(reason) };
+    Ok(CursorPage { data: data, path: input.#path, per_page: input.size, prev_cursor: left, next_cursor: right,
+        prev_page_url: link(input, left), next_page_url: link(input, right), #name: input.#name, #current: input.#current }).
+
+/** Emit absent links as JSON null while leaving visible records typed. */
+nullable(value: Option[String]): Json ->
+    case value { None -> Json.null(); Some(text) -> Json.string(text) }.
+
+/** Public response fields with explicit JSON nulls for missing navigation. */
+pub type CursorBody[T] = {data: List[T], path: String, per_page: Int, prev_cursor: Json, next_cursor: Json,
+    prev_page_url: Json, next_page_url: Json}.
+
+/** Convert a mapped cursor page for Response.json without exposing internal state. */
+pub (page: CursorPage[T]) body(): CursorBody[T] ->
+    {data: page.data, path: page.path, per_page: page.per_page, prev_cursor: nullable(page.prev_cursor),
+        next_cursor: nullable(page.next_cursor), prev_page_url: nullable(page.prev_page_url),
+        next_page_url: nullable(page.next_page_url)}.

@@ -1,0 +1,182 @@
+
+__KEY_DECLARATIONS__
+/** Select which draft fields may replace stored values during an upsert. */
+pub struct __MODEL__Updates { #fields: List[ConflictEdit] }.
+
+/** Build a selection by chaining the writable field names. */
+pub constructor __MODEL__Updates {
+    /** Start with no updates. Passing this empty selection preserves an existing row. */
+    (): __MODEL__Updates -> __MODEL__Updates { #fields: [] }
+}.
+
+/** A later rule for the same field replaces the earlier rule. */
+select_update(updates: __MODEL__Updates, name: String, operation: IntegerMerge, operand: MergeOperand = DraftValue): __MODEL__Updates ->
+    let rest = [item | item <- updates.#fields, item.name != name];
+    __MODEL__Updates { #fields: [{name: name, operation: operation, operand: operand} | rest] }.
+__UPDATE_SELECTORS__
+/** Require explicit keys. Only NULLS NOT DISTINCT accepts SQL NULL. The insert draft
+ * retains its primary key, but matching an alternate key never replaces it. */
+conflict_key(input: New__MODEL____TARGET_PARAMETER__): Result[ConflictKey, Error] ->
+    let key = __TARGET_VALUE__;
+    let values = [field | name <- key.names, field <- input.#fields, field.name == name];
+    let nulls = [field | field <- values, field.value.is_null()];
+    when { true <- values.length() == key.names.length(); true <- key.null_equal or nulls.is_empty() }
+    else { _ -> Err(Error(MissingInsert, "Expected each conflict field, with NULL allowed only for NULLS NOT DISTINCT")) };
+    let changes = [field | field <- input.#fields, field.name != "__KEY__",
+        [name | name <- key.names, name == field.name] == []];
+    Ok({columns: key.columns, values: values, changes: changes, unique: true}).
+
+/** Insert the entire draft. On conflict apply selected rules
+ * outside the primary and conflict keys. By default all writable fields
+ * qualify. An empty selection keeps the existing row and its revision.
+ * None permits an unconditional update. Some(revision) guards the update
+ * branch only. A missing row is always inserted with its database defaults.
+ * A stale revision leaves the stored row untouched. A primary-key upsert
+ * requires an edit. A key-only alternate match keeps its existing revision.
+ */
+pub (mapper: __MODEL__Mapper) upsert(input: New__MODEL__, expected: Option[Int]__TARGET_PARAMETER__,
+    only: __MODEL__Updates = __MODEL__Updates { #fields: [__UPDATE_DEFAULTS__] }): Result[__MODEL__Record, UpdateError] ->
+    let valid = case expected { None -> true; Some(value) -> value > 0 and value < 9223372036854775807 };
+    when { true <- valid } else { _ -> Err(InvalidRevision) };
+    when { Ok(key) <- conflict_key(input__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+    let assignments = conflict_assignments(key, only);
+    when { false <- assignments.is_empty() } else {
+        _ -> when { false <- key.changes.is_empty() and not only.#fields.is_empty() and key.columns == "__SCOPE_COLUMN__, __KEY_COLUMN__" }
+            else { _ -> Err(Error(EmptyChange, "Expected at least one writable field")) };
+            when { Ok(saved) <- mapper.find_or_create(input__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+            if {
+                saved.created or expected == None or expected == Some(saved.record.revision) -> Ok(saved.record);
+                _ -> Err(RevisionConflict)
+            }
+    };
+    let plan = bindings(input.#fields, {names: "", slots: "", edits: "", params: [Json.encode(mapper.#scope)]});
+    let merge = ConflictPlan(assignments, plan.params);
+    let statement = "INSERT INTO public.__TABLE__ AS stored (__SCOPE_COLUMN__" + plan.names
+        + ") VALUES ($1" + plan.slots + ") ON CONFLICT (" + key.columns + ") DO UPDATE SET "
+        + "revision = stored.revision + 1__TOUCH__, " + merge.sql;
+    let returning = " RETURNING __RETURNING__";
+    let outcome = case expected {
+        None -> mapper.#events.one(mapper.#target, statement + returning, merge.params);
+        Some(revision) -> mapper.#events.one(mapper.#target, statement + " WHERE stored.revision = $" + (merge.params.length() + 1).to_string()
+                + returning, merge.params.concat([Json.int(revision)]))
+    };
+    case outcome {
+        Err(error) -> Err(error);
+        Ok(None) -> Err(RevisionConflict);
+        Ok(Some(row)) -> case decode(row) { Ok(record) -> Ok(record); Err(error) -> Err(error) }
+    }.
+
+/** Explicit expressions can update omitted draft fields. Never change a match key. */
+eligible(key: ConflictKey, field: ConflictEdit): Bool ->
+    case field.operand {
+        DraftValue -> [item | item <- key.changes, item.name == field.name] != [];
+        _ -> field.name != "__KEY__" and [item | item <- key.values, item.name == field.name] == []
+    }.
+
+/** Resolve logical destinations to their mapped physical names after checking the key. */
+conflict_assignments(key: ConflictKey, only: __MODEL__Updates): List[ConflictEdit] ->
+    [{name: __COLUMN_NAME__, operation: field.operation, operand: field.operand} | field <- only.#fields,
+        eligible(key, field)].
+
+/** One conflict clause applies to every row. Reject inconsistent edits
+ * before execution so DEFAULT never replaces a missing update value. */
+check_upserts(rows: List[New__MODEL__], only: __MODEL__Updates, edits: List[ConflictEdit]__TARGET_PARAMETER__): Result[Unit, Error] ->
+    when { [row | rest] <- rows } else { _ -> Ok(Unit) };
+    when { Ok(key) <- conflict_key(row__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+    when { true <- [edit.name | edit <- conflict_assignments(key, only)] == [edit.name | edit <- edits] }
+    else { _ -> Err(Error(MissingInsert, "Expected the same selected update fields in each draft")) };
+    check_upserts(rest, only, edits__TARGET_ARGUMENT__).
+
+/** Insert drafts and update scoped matches in one statement. Return the
+ * number inserted or updated. Supply the same selected non-key fields in
+ * each draft for draft rules. Explicit expressions may target omitted fields. No edits means DO NOTHING on
+ * conflict. Updates advance revisions without checking their old values.
+ * Query listeners observe the statement. Record callbacks do not run. */
+pub (mapper: __MODEL__Mapper) upsert_many(rows: List[New__MODEL__]__TARGET_PARAMETER__,
+    only: __MODEL__Updates = __MODEL__Updates { #fields: [__UPDATE_DEFAULTS__] }): Result[Int, Error] ->
+    when { [first | rest] <- rows } else { _ -> Ok(0) };
+    when { Ok(key) <- conflict_key(first__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+    let edits = conflict_assignments(key, only);
+    when { Ok(_) <- check_upserts(rest, only, edits__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+    let values = InsertValues(Json.encode(mapper.#scope), [__INSERT_NAMES__], [row.#fields | row <- rows]);
+    let merge = ConflictPlan(edits, values.params);
+    let action = if {
+        edits.is_empty() -> "DO NOTHING";
+        _ -> "DO UPDATE SET revision = stored.revision + 1__TOUCH__, " + merge.sql
+    };
+    let sql = "INSERT INTO public.__TABLE__ AS stored (__SCOPE_COLUMN__, __INSERT_COLUMNS__) VALUES "
+        + values.sql + " ON CONFLICT (" + key.columns + ") " + action;
+    mapper.#events.execute(mapper.#target, sql, merge.params).
+
+/** Find by the selected scoped key, inserting the draft only on a miss.
+ * An existing row keeps its revision and values. If another writer inserts
+ * first, read the winner in a fresh statement. MissingRecord means it vanished
+ * before that read. Other constraint failures propagate. */
+pub (mapper: __MODEL__Mapper) find_or_create(input: New__MODEL____TARGET_PARAMETER__): Result[__MODEL__Save, UpdateError] ->
+    when { Ok(key) <- conflict_key(input__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+    case find_match(mapper, key) {
+        Err(reason) -> Err(reason);
+        Ok(Some(saved)) -> Ok({record: saved, created: false});
+        Ok(None) -> insert_if_missing(mapper, key, input)
+    }.
+
+/** Insert on a miss. Otherwise update supplied fields at the observed
+ * revision. A competing edit yields RevisionConflict instead of overwriting it. */
+pub (mapper: __MODEL__Mapper) update_or_create(input: New__MODEL____TARGET_PARAMETER__): Result[__MODEL__Save, UpdateError] ->
+    when { Ok(result) <- mapper.find_or_create(input__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+    when { Ok(key) <- conflict_key(input__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+    let change = __MODEL__Change { #fields: key.changes, #increments: [] };
+    when { false <- result.created or change.#fields.is_empty() } else { _ -> Ok(result) };
+    when { Ok(saved) <- mapper.update_record(result.record.key, result.record.revision, change) }
+    else { Err(reason) -> Err(reason) };
+    Ok({record: saved, created: false}).
+
+/** Resolve the declared target before running the shared conditional pipeline. */
+find_prepared(hooks: __MODEL__Creation, connection: Connection, mapper: __MODEL__Mapper,
+    input: New__MODEL____TARGET_PARAMETER__): Result[__MODEL__Save, UpdateError] ->
+    when { Ok(key) <- conflict_key(input__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+    find_selected(hooks, connection, mapper, input, key).
+
+/** Prepare only after a scoped miss. A preparer must preserve the selected
+ * match fields. The insert and callback writes share a transaction. */
+pub (hooks: __MODEL__Creation) find_or_create(storage: Session, parent: __SCOPE_TYPE__,
+    input: New__MODEL____TARGET_PARAMETER__): Result[__MODEL__Save, UpdateError] ->
+    storage.atomic_edit[__MODEL__Save](connect, (connection) ->
+        find_prepared(hooks, connection, session_mapper(storage, connection, parent), input__TARGET_ARGUMENT__)).
+
+/** Notify only the inserting writer's listener. */
+pub find_or_create_with[Listener](storage: Session, parent: __SCOPE_TYPE__, input: New__MODEL__,
+    listener: Created[Listener, __MODEL__Record]__TARGET_PARAMETER__): Result[__MODEL__Save, UpdateError] ->
+    __MODEL__Creation().listen(listener).find_or_create(storage, parent, input__TARGET_ARGUMENT__).
+
+/** Prepare the insert on a miss. Apply the original draft's supplied edits
+ * on a match, including a concurrent winner, at the observed revision. */
+pub (hooks: __MODEL__Creation) update_or_create(storage: Session, parent: __SCOPE_TYPE__,
+    input: New__MODEL____TARGET_PARAMETER__): Result[__MODEL__Save, UpdateError] ->
+    hooks.update_or_create_with(storage, parent, input, __MODEL__NoEvent()__TARGET_ARGUMENT__).
+
+/** Only notify the listener for the resulting operation. A key-only
+ * match triggers neither listener. A rejected update rolls back its writes. */
+pub (hooks: __MODEL__Creation) update_or_create_with[Edit](storage: Session, parent: __SCOPE_TYPE__,
+    input: New__MODEL__, edit: Updated[Edit, __MODEL__Record]__TARGET_PARAMETER__): Result[__MODEL__Save, UpdateError] ->
+    storage.atomic_edit[__MODEL__Save](connect, (connection) ->
+        let mapper = session_mapper(storage, connection, parent);
+        when { Ok(result) <- find_prepared(hooks, connection, mapper, input__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+        when { Ok(key) <- conflict_key(input__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+        let change = __MODEL__Change { #fields: key.changes, #increments: [] };
+        when { false <- result.created or change.#fields.is_empty() } else { _ -> Ok(result) };
+        when { Ok(saved) <- notify_update(connection, mapper, result.record.key, result.record.revision, change, edit) }
+        else { Err(reason) -> Err(reason) };
+        Ok({record: saved, created: false})).
+
+/** Run update_or_create with transactional creation and update listeners. */
+pub update_or_create_with[Insert, Edit](storage: Session, parent: __SCOPE_TYPE__, input: New__MODEL__,
+    insert: Created[Insert, __MODEL__Record], edit: Updated[Edit, __MODEL__Record]__TARGET_PARAMETER__): Result[__MODEL__Save, UpdateError] ->
+    __MODEL__Creation().listen(insert).update_or_create_with(storage, parent, input, edit__TARGET_ARGUMENT__).
+
+/** Prepare inserts on a miss and changed fields on a match. The selected
+ * conflict fields are protected during both phases. */
+pub (hooks: __MODEL__Creation) update_prepared(storage: Session, parent: __SCOPE_TYPE__,
+    input: New__MODEL__, updates: __MODEL__Update__TARGET_PARAMETER__): Result[__MODEL__Save, UpdateError] ->
+    when { Ok(key) <- conflict_key(input__TARGET_ARGUMENT__) } else { Err(reason) -> Err(reason) };
+    update_selected(storage, parent, input, key, hooks, updates).

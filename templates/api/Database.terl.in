@@ -1,0 +1,22 @@
+/** Connect __NAME__ through the database package selected at generation time. */
+module __APP__.Database.
+
+import std.core.{Error, Result}.
+import std.core.Result.Err.
+import __DB__.Driver.{Pool, connect}.
+
+/** The requested driver name does not match the installed provider. */
+pub type UnregisteredDriver.
+
+/** Open a pool for __DB__ or return UnregisteredDriver before trying any other name.
+ * Connection errors are returned by the registered driver.
+ */
+pub connect_driver(driver: String, url: String): Result[Pool, Error] ->
+    if {
+        driver == "__DB__" -> connect(url);
+        _ -> Err(Error(UnregisteredDriver, "Database driver '" + driver + "' is not registered in this application"))
+    }.
+
+/** Open the default __DB__ pool using the supplied connection URL. */
+pub connect_default(url: String): Result[Pool, Error] ->
+    connect_driver("__DB__", url).

@@ -1,0 +1,39 @@
+#!/usr/bin/env -S terlc run
+import links.Http.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.io.Console.println.
+import std.system.{Arguments, Environment, Process}.
+import std.time.Clock.
+import turlo.routing.Links.
+
+request(base: String, path: String, host: String, expected: String): Bool ->
+    let command = Process.command("curl").with_arguments([
+        "--disable", "--silent", "--show-error", "--max-time", "15", "--noproxy", "*",
+        "-H", "Host: backend:8080", "-H", "X-Forwarded-Proto: https", "-H", "X-Forwarded-Host: " + host,
+        "--write-out", " %{http_code}", base + path
+    ]).with_timeout_ms(20000);
+    when { Ok(output) <- command.run() } else { _ -> false };
+    if { output.status == 0 and output.stdout == expected -> true; _ -> println(output.stdout + output.stderr); false }.
+
+run(): Bool ->
+    let key = {project: "alpha", code: "café & <bolt>"};
+    when {
+        Some(base) <- Arguments.get(0);
+        Some(secret) <- Environment.get("TURLO_LINK_KEY");
+        Ok(site) <- Links.origin("https://reports.test");
+        Ok(signer) <- site.signing(secret);
+        Ok(url) <- signer.temporary(Http.routes(), "reports.show", key, Clock.unix_time_ns() div 1000000000 + 300);
+        Some({"", path}) <- url.split_once("https://reports.test");
+        Ok(old) <- signer.temporary(Http.routes(), "reports.show", key, 1);
+        Some({"", expired}) <- old.split_once("https://reports.test")
+    } else { _ -> false };
+    let denied = "{\"error\":\"invalid_signature\"} 403";
+    request(base, path, "reports.test", "<main><h1>Report café&#32;&amp;&#32;&lt;bolt&gt;</h1></main>\n 200")
+        and request(base, path.replace("alpha", "beta"), "reports.test", denied)
+        and request(base, path + "&extra=1", "reports.test", denied)
+        and request(base, path, "other.test", denied)
+        and request(base, expired, "reports.test", denied).
+
+assert(run());
+println("Signed HTTP report, encoded model key, altered scope, extra query, proxy host and expiry passed").

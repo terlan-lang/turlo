@@ -1,0 +1,244 @@
+/** Task commands share the CLI configuration snapshot. Only commands that
+ * need live storage open a connection. */
+module tasks.Operations.
+
+import std.collections.List.
+import std.core.{Error, Int, Option, Result, String}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.io.Console.{eprintln, println}.
+import std.regex.Regex.
+import postgres.Driver.connect.
+import tasks.Approvals.Approvals.
+import tasks.Configuration.Settings.
+import tasks.OutboxWorker.
+import tasks.Recurring.
+import tasks.Recurring.TaskDispatch.
+import tasks.Seeds.{TaskFactory, TaskSeeds}.
+import turlo.foundation.Application.Bootstrap.
+import turlo.console.Commands.{Handler, Input, Signature}.
+import turlo.orm.Factories.{FactoryBatch, InvalidCount, InvalidStart, SequenceOverflow}.
+import turlo.scheduling.Scheduling.
+import turlo.scheduling.Scheduling.{AlreadyDispatched, Dispatched}.
+import turlo.workflows.Workflows.{Cancel, Run, Signal}.
+
+failure(message: String): Bool -> let _printed = eprintln(message); false.
+
+status(success: Bool): Result[Int, Error] -> if { success -> Ok(0); _ -> Ok(1) }.
+
+database(settings: Settings, action: (Pool) -> Bool): Result[Int, Error] ->
+    when { Some(url) <- settings.database_url; Ok(pool) <- connect(url) }
+    else { _ -> status(failure("Check TERLAN_DATABASE_URL and the database connection")) };
+    status(action(pool)).
+
+seed(settings: Settings, input: Input): Bool ->
+    when {
+        Some(project) <- input.text("project");
+        Some(count_text) <- input.text("count");
+        Some(count) <- Int.from_string(count_text)
+    } else { _ -> failure("Usage: turlo seed PROJECT COUNT [START]") };
+    let start_text = case input.text("start") { None -> "1"; Some(text) -> text };
+    when { Some(start) <- Int.from_string(start_text) }
+    else { _ -> failure("START must be a positive integer") };
+    if {
+        project.trim() == "" -> failure("Usage: turlo seed PROJECT COUNT [START]");
+        _ -> case FactoryBatch(count = count, start = start).create(
+            TaskFactory(project = project), TaskSeeds(url = settings.database_url)) {
+            Ok(tasks) -> let _printed = println("seeded " + tasks.length().to_string() + " task(s)\ntrue"); true;
+            Err(InvalidCount) -> failure("COUNT must be between 0 and 1000");
+            Err(InvalidStart) -> failure("START must be positive");
+            Err(SequenceOverflow) -> failure("Seed sequence exceeds the integer range");
+            Err(_) -> failure("Task seeding failed; check the database configuration and migrations")
+        }
+    }.
+
+/** Keep the legacy seed usage diagnostic, exit code and success marker. */
+seed_command(settings: Settings, words: List[String]): Result[Int, Error] ->
+    let signature = Signature("Seed tasks").argument("project").argument("count").optional_argument("start");
+    case words {
+        ["--help"] -> let _printed = println(signature.help()); Ok(0);
+        _ -> case signature.parse(["--" | words]) {
+            Ok(input) -> status(seed(settings, input));
+            Err(_) -> status(failure("Usage: turlo seed PROJECT COUNT [START]"))
+        }
+    }.
+
+/** Snapshot all outstanding task.created events without acquiring worker locks.
+ * A failed event counts once, even if its message version is unsupported.
+ * Ready includes locked work until its transaction commits.
+ */
+stats(pool: Pool): Bool ->
+    let sql = "SELECT count(*) FILTER (WHERE failed_at IS NULL AND message_version = 1 AND available_at <= CURRENT_TIMESTAMP) AS ready, "
+        + "count(*) FILTER (WHERE failed_at IS NULL AND message_version = 1 AND available_at > CURRENT_TIMESTAMP) AS delayed, "
+        + "count(*) FILTER (WHERE failed_at IS NOT NULL) AS failed, "
+        + "count(*) FILTER (WHERE failed_at IS NULL AND message_version <> 1) AS unsupported "
+        + "FROM task_outbox WHERE kind = 'task.created' AND processed_at IS NULL";
+    when {
+        Ok(Some(row)) <- pool.query_one(sql, []);
+        Ok(ready) <- row.int("ready");
+        Ok(delayed) <- row.int("delayed");
+        Ok(failed_count) <- row.int("failed");
+        Ok(unsupported) <- row.int("unsupported")
+    } else { _ -> failure("Could not read queue depth") };
+    let _printed = println(Json.encode({ready: ready, delayed: delayed, failed: failed_count, unsupported: unsupported}).to_string());
+    true.
+
+/** List failed task events in stable identifier order for operator inspection. */
+failed(pool: Pool): Bool ->
+    let sql = "SELECT COALESCE(json_agg(f ORDER BY f.id), '[]'::json)::text AS jobs FROM "
+        + "(SELECT id, kind, message_version, attempts, failed_at FROM task_outbox WHERE kind = 'task.created' AND failed_at IS NOT NULL) f";
+    when {
+        Ok(Some(row)) <- pool.query_one(sql, []);
+        Ok(jobs) <- row.string("jobs")
+    } else { _ -> failure("Could not read failed jobs") };
+    let _printed = println(jobs);
+    true.
+
+/** Requeue one failed version-one event after an optional nonnegative delay. */
+retry(pool: Pool, input: Input): Bool ->
+    let delay_text = case input.text("delay") { Some(value) -> value; None -> "0" };
+    when {
+        Some(text) <- input.text("id");
+        Some(id) <- Int.from_string(text);
+        Some(delay) <- Int.from_string(delay_text);
+        true <- id > 0 and delay >= 0
+    } else { _ -> failure("Expected a positive job ID and nonnegative delay in milliseconds") };
+    let sql = "UPDATE task_outbox SET attempts = 0, failed_at = NULL, "
+        + "available_at = clock_timestamp() + $2::bigint * interval '1 millisecond' "
+        + "WHERE id = $1 AND kind = 'task.created' AND message_version = 1 AND processed_at IS NULL AND failed_at IS NOT NULL";
+    case pool.execute(sql, [Json.int(id), Json.int(delay)]) {
+        Ok(1) -> let _printed = println("Requeued job " + id.to_string()); true;
+        Ok(_) -> failure("No matching failed job");
+        Err(_) -> failure("Could not requeue failed job")
+    }.
+
+/** Return the first 200 committed events and indicate whether the result was limited.
+ * Parent IDs establish causality even when timestamps have the same resolution.
+ */
+trace(settings: Settings, input: Input): Bool ->
+    when {
+        Some(id) <- input.text("id");
+        Ok(pattern) <- Regex.compile("^[0-9a-f]{32}$");
+        true <- pattern.is_match(id) and id != "00000000000000000000000000000000"
+    } else { _ -> failure("Expected a nonzero trace ID of 32 lowercase hexadecimal digits") };
+    let sql = "WITH sample AS (SELECT span_id,parent_span_id,operation,request_id,actor_id,task_id,run_id,revision,attempt,recorded_at "
+        + "FROM task_spans WHERE trace_id=$1 ORDER BY recorded_at,span_id LIMIT 201) "
+        + "SELECT json_build_object('trace_id',$1::text,'truncated',(SELECT count(*)>200 FROM sample),"
+        + "'spans',coalesce(json_agg(s ORDER BY recorded_at,span_id),'[]'::json))::text AS report "
+        + "FROM (SELECT * FROM sample ORDER BY recorded_at,span_id LIMIT 200) s";
+    when {
+        Some(url) <- settings.database_url;
+        Ok(pool) <- connect(url);
+        Ok(Some(row)) <- pool.query_one(sql, [Json.string(id)]);
+        Ok(report) <- row.string("report")
+    } else { _ -> failure("Could not read the trace from the tasks database") };
+    let _printed = println(report);
+    true.
+
+dispatch_report(results: List[Scheduling.Run]): Bool ->
+    case results {
+        [] -> true;
+        [item | rest] ->
+            let name = item.occurrence.name;
+            let passed = case item.result {
+                Ok(Dispatched) -> let _printed = println("Dispatched " + name); true;
+                Ok(AlreadyDispatched) -> let _printed = println("Already dispatched " + name); true;
+                Err(_) -> failure("Failed to dispatch " + name)
+            };
+            dispatch_report(rest) and passed
+    }.
+
+schedule(settings: Settings, list_only: Bool): Result[Int, Error] ->
+    when { Ok(plan) <- Recurring.schedule() } else { _ -> status(failure("Invalid task schedule")) };
+    if {
+        list_only -> let _printed = println(Json.encode(plan.entries()).to_string()); Ok(0);
+        _ -> database(settings, (pool: Pool) -> dispatch_report(plan.run(TaskDispatch(pool = pool))))
+    }.
+
+number(input: Input, name: String): Option[Int] ->
+    when { Some(text) <- input.text(name); Some(value) <- Int.from_string(text); true <- value > 0 }
+    else { _ -> None };
+    Some(value).
+
+show(result: Result[String, Error]): Bool ->
+    case result {
+        Ok(history) -> let _printed = println(history); true;
+        Err(reason) -> failure(reason.message)
+    }.
+
+report(result: Result[Run, Error]): Bool ->
+    case result {
+        Ok(run) -> let _printed = println("Run " + run.id.to_string() + " revision " + run.revision.to_string()); true;
+        Err(reason) -> failure(reason.message)
+    }.
+
+workflow(pool: Pool, action: String, input: Input): Bool ->
+    let store = Approvals(pool = pool);
+    if {
+        action == "work" -> case store.work() {
+            Ok(None) -> let _printed = println("No workflow timer due"); true;
+            Ok(Some(done)) -> report(Ok(done));
+            Err(reason) -> failure(reason.message)
+        };
+        _ -> when { Some(id) <- number(input, "id") } else { _ -> failure("Expected a positive workflow ID") };
+            case action {
+                "start" -> report(store.start(id));
+                "show" -> show(store.history(id));
+                "cancel" -> report(store.send(id, Cancel));
+                "signal" ->
+                    when { Some(version) <- number(input, "version"); Some(revision) <- number(input, "revision"); Some(name) <- input.text("name") }
+                    else { _ -> failure("Expected a version, revision and signal name") };
+                    report(store.send(id, Signal(version, revision, name)));
+                _ -> failure("Unknown workflow action")
+            }
+    }.
+
+/** Require an explicit polling mode before opening a pool. */
+queue_work(settings: Settings, input: Input): Result[Int, Error] ->
+    when { Some(limit) <- input.number("max-jobs") } else { _ -> Ok(2) };
+    if {
+        input.enabled("once") and limit == 0 -> status(OutboxWorker.run(settings));
+        not input.enabled("once") and limit > 0 -> status(OutboxWorker.run(settings, limit));
+        _ -> let _printed = eprintln("Expected --once or a positive --max-jobs"); Ok(2)
+    }.
+
+workflow_work(settings: Settings, input: Input): Result[Int, Error] ->
+    if {
+        not input.enabled("once") -> let _printed = eprintln("Expected --once"); Ok(2);
+        _ -> database(settings, (pool: Pool) -> workflow(pool, "work", input))
+    }.
+
+approval(action: String): Handler[Settings] ->
+    let base = Signature("Workflow " + action).argument("id");
+    let signature = if {
+        action == "signal" -> base.argument("version").argument("revision").argument("name");
+        _ -> base
+    };
+    signature.handler((settings: Settings, input: Input) ->
+        database(settings, (pool: Pool) -> workflow(pool, action, input))).
+
+/** Register operator commands alongside the shared offline discovery commands.
+ * Invalid usage returns 2 except for the legacy seed status of 1.
+ * Storage and domain errors return 1. */
+pub register(plan: Bootstrap[Settings, Settings]): Bootstrap[Settings, Settings] ->
+    plan.command("seed", seed_command)
+        .command("schedule:list", Signature("List recurring tasks").handler(
+            (settings: Settings, _input: Input) -> schedule(settings, true)))
+        .command("schedule:run", Signature("Dispatch due tasks").handler(
+            (settings: Settings, _input: Input) -> schedule(settings, false)))
+        .command("queue:stats", Signature("Inspect queue depth").handler(
+            (settings: Settings, _input: Input) -> database(settings, stats)))
+        .command("queue:failed", Signature("List failed jobs").handler(
+            (settings: Settings, _input: Input) -> database(settings, failed)))
+        .command("queue:retry", Signature("Retry a failed job").argument("id").optional_argument("delay").handler(
+            (settings: Settings, input: Input) -> database(settings, (pool: Pool) -> retry(pool, input))))
+        .command("queue:work", Signature("Consume task events").flag("once").integer("max-jobs", 0).handler(queue_work))
+        .command("workflow:start", approval("start"))
+        .command("workflow:show", approval("show"))
+        .command("workflow:cancel", approval("cancel"))
+        .command("workflow:signal", approval("signal"))
+        .command("workflow:work", Signature("Process a workflow timer").flag("once").handler(workflow_work))
+        .command("trace:show", Signature("Inspect a trace").argument("id").handler(
+            (settings: Settings, input: Input) -> status(trace(settings, input)))).

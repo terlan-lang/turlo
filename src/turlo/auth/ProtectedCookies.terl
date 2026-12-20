@@ -1,0 +1,93 @@
+/** Encrypt small private cookies with a rotating application key and an authenticated expiry. */
+module turlo.auth.ProtectedCookies.
+
+import std.collections.List.
+import std.core.{Int, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Aead.
+import std.http.{Cookies, Request, Response}.
+import std.time.Clock.
+
+/** Every encryption key must encode 32 random bytes as unpadded base64url. */
+pub type InvalidCookieKey.
+/** The name, lifetime or encoded cookie size is unsuitable. */
+pub type InvalidCookie.
+
+/** Only the current key encrypts values. Older keys remain available for reading. */
+pub struct Keys { #current: String, #previous: List[String] }.
+
+/** Reject invalid retired keys at configuration time. */
+valid(keys: List[String]): Bool ->
+    case keys { [] -> true; [key | rest] -> Aead.valid_key(key) and valid(rest) }.
+
+/** Validate an application-specific encryption key and an ordered list of past keys.
+ * Remove retired keys after the last cookie issued under them expires.
+ */
+pub keys(current: String, previous: List[String]): Result[Keys, InvalidCookieKey] ->
+    if {
+        Aead.valid_key(current) and valid(previous) -> Ok(Keys { #current: current, #previous: previous });
+        _ -> Err(InvalidCookieKey)
+    }.
+
+/** Allow simple application cookie names only. */
+characters(points: List[Int]): Bool ->
+    case points {
+        [] -> true;
+        [c | rest] -> (c == 45 or c == 95 or (c >= 48 and c <= 57) or (c >= 65 and c <= 90)
+            or (c >= 97 and c <= 122)) and characters(rest)
+    }.
+
+/** Reserve the framework's session and readable XSRF cookie names. */
+allowed(name: String): Bool ->
+    name.byte_size() > 0 and name.byte_size() <= 128 and name != "terlan_session" and name != "XSRF-TOKEN"
+        and characters(name.codepoints()).
+
+/** Return an authenticated cookie value for an explicit Unix deadline. Bind its name
+ * as associated data. Never accept a cookie name or expiry chosen by the client.
+ */
+pub (keys: Keys) seal(name: String, value: String, deadline: Int): Result[String, InvalidCookie] ->
+    when { true <- allowed(name) and deadline > 0 and value.byte_size() <= 4096 }
+    else { _ -> Err(InvalidCookie) };
+    let encoded = Aead.seal(keys.#current, "turlo.cookie.v1:" + name, deadline.to_string() + ":" + value);
+    if { encoded.byte_size() + name.byte_size() <= 3950 -> Ok(encoded); _ -> Err(InvalidCookie) }.
+
+/** Try older keys only after authentication with the current key fails. */
+decrypt(keys: List[String], context: String, encoded: String): Option[String] ->
+    case keys {
+        [] -> None;
+        [key | rest] -> case Aead.open(key, context, encoded) {
+            Some(value) -> Some(value);
+            None -> decrypt(rest, context, encoded)
+        }
+    }.
+
+/** Open a cookie using a server-supplied Unix second. Return None for an expired,
+ * altered or unreadable value, including a value copied from a different cookie.
+ */
+pub (keys: Keys) open_at(name: String, encoded: String, now: Int): Option[String] ->
+    when {
+        true <- now >= 0 and allowed(name) and encoded.byte_size() + name.byte_size() <= 3950;
+        Some(text) <- decrypt([keys.#current | keys.#previous], "turlo.cookie.v1:" + name, encoded);
+        Some({expires, value}) <- text.split_once(":");
+        Some(deadline) <- Int.from_string(expires);
+        true <- deadline > now
+    } else { _ -> None };
+    Some(value).
+
+/** Read and authenticate a cookie at the server clock. */
+pub (keys: Keys) read(request: Request, name: String): Option[String] ->
+    when { Some(encoded) <- request.cookie(name) } else { _ -> None };
+    keys.open_at(name, encoded, Clock.unix_time_ns() div 1000000000).
+
+/** Attach a host-only Secure, HttpOnly, SameSite=Lax cookie at the root path.
+ * The encrypted deadline remains effective if a client ignores Max-Age.
+ */
+pub (keys: Keys) write(response: Response, name: String, value: String, seconds: Int): Result[Response, InvalidCookie] ->
+    let now = Clock.unix_time_ns() div 1000000000;
+    when {
+        true <- seconds > 0 and seconds <= 2147483647;
+        Ok(encoded) <- keys.seal(name, value, now + seconds)
+    } else { _ -> Err(InvalidCookie) };
+    let header = Cookies.set_header_with_options(name, encoded, "/", "", seconds, true, "", true, true, "Lax");
+    Ok(response.with_header("Set-Cookie", header)).

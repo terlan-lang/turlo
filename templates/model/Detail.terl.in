@@ -1,0 +1,93 @@
+
+/** Authorize the parent before parsing the member parameter. Never take the
+ * scope from the child key or from the request body.
+ */
+pub route_key[Guard](label: String, guard: ScopePolicy[Guard], request: Request): Result[__MODEL__Key, Response] ->
+    when { Ok(parent) <- Members.authorized_scope(guard, request, "__SCOPE__") }
+    else { Err(response) -> Err(response) };
+    when { Ok(value) <- PathParameter("__KEY__").required(request, __KEY_CODEC__) }
+    else { _ -> Err(Members.invalid(label, "__KEY__").respond()) };
+    Ok({__SCOPE__: parent, __KEY__: value}).
+
+/** Describe an authenticated member operation using the selected public fields. */
+pub member_operation(label: String, id: String, errors: Json): Json ->
+    let codec = __KEY_CODEC__;
+    Members.operation(label, id, "__SCOPE__", "__KEY__", codec.parameter_schema(), public_schema(), errors).
+
+/** Render a scoped lookup. A storage error never reveals driver diagnostics. */
+pub show[Guard](label: String, guard: ScopePolicy[Guard], request: Request,
+    lookup: (__MODEL__Key) -> Result[Option[__MODEL__Record], Error]): Response ->
+    when { Ok(key) <- route_key(label, guard, request) } else { Err(response) -> response };
+    case lookup(key) {
+        Err(_) -> Members.storage_failure();
+        Ok(None) -> Members.missing(label).respond();
+        Ok(Some(record)) -> Response().json(public_json(record))
+    }.
+
+/** Declare a named GET action backed by an injected lookup. Use a singular
+ * label for the operation ID and errors. The contract runs without storage.
+ */
+pub detail[Guard](prefix: String, label: String, guard: ScopePolicy[Guard],
+    lookup: (__MODEL__Key) -> Result[Option[__MODEL__Record], Error]): Resource ->
+    Resource(prefix, "__KEY__").show(
+        (request: Request) -> show(label, guard, request, lookup),
+        () -> member_operation(label, "show" + label, Members.invalid(label, "__KEY__").document(Json.object()))).
+
+/** Start a resource with a session-backed detail action. Add other actions explicitly. */
+pub resource[Guard](prefix: String, label: String, guard: ScopePolicy[Guard], storage: Session): Resource ->
+    detail(prefix, label, guard, (key: __MODEL__Key) -> find_in(storage, key)).
+
+/** Keep the model's page type explicit across the session callback. */
+resource_page(connection: Connection, parent: String, page: Page, events: QueryEvents): Result[PageResult[__MODEL__Record], Error] ->
+    bind(connection, parent).observing(events).query().fetch(page).
+
+/** Authorize the parent and validate paging before opening a database session. */
+pub index[Guard](guard: ScopePolicy[Guard], storage: Session, request: Request): Response ->
+    when { Ok(parent) <- Members.authorized_scope(guard, request, "__SCOPE__") }
+    else { Err(response) -> response };
+    when { Ok(page) <- Pagination().read(request) } else { Err(error) -> error_response(error) };
+    when { Ok(result) <- storage.run[PageResult[__MODEL__Record]](connect,
+        (connection) -> resource_page(connection, parent, page, storage.events)) }
+    else { Err(_) -> Members.storage_failure() };
+    page_response(result.map((item: __MODEL__Record) -> public_json(item)).body()).
+
+/** Expose both collection and detail GET routes. Use resource for detail alone. */
+pub collection[Guard](prefix: String, label: String, guard: ScopePolicy[Guard], storage: Session): Resource ->
+    resource(prefix, label, guard, storage).index(
+        (request: Request) -> index(guard, storage, request),
+        () -> Members.collection_operation(label, "__SCOPE__", public_schema())).
+
+__ROUTE_BINDING__
+/** Resolve :__FIELD__ within the caller's authorized query. Retain all predicates.
+ * Invalid or missing parameters and absent rows return Ok(None). */
+pub (builder: __MODEL__Query) from_route__SUFFIX__(request: Request): Result[Option[__MODEL__Record], Error] ->
+    when { Ok(value) <- PathParameter("__FIELD__").required(request, __FIELD_CODEC__) }
+    else { _ -> Ok(None) };
+    builder.filter(by___FIELD__(value)).first().
+
+/** Authorize :__SCOPE__ before parsing :__FIELD__. Return a typed record or an HTTP failure. */
+pub from_route__SUFFIX__[Guard](guard: ScopePolicy[Guard], request: Request, storage: Session): Result[__MODEL__Record, Response] ->
+    when { Ok(parent) <- Members.authorized_scope(guard, request, "__SCOPE__") }
+    else { Err(response) -> Err(response) };
+    when { Ok(value) <- PathParameter("__FIELD__").required(request, __FIELD_CODEC__) }
+    else { _ -> Err(Members.invalid("__MODEL__", "__FIELD__").respond()) };
+    case storage.run[Option[__MODEL__Record]](connect, (connection) ->
+        session_mapper(storage, connection, parent).query().filter(by___FIELD__(value)).first()) {
+        Err(_) -> Err(Members.storage_failure());
+        Ok(None) -> Err(Members.missing("__MODEL__").respond());
+        Ok(Some(record)) -> Ok(record)
+    }.
+
+/** Supply :__SCOPE__ and :__FIELD__ to RouteSet.url. The router escapes both values. */
+pub route_parameters__SUFFIX__(record: __MODEL__Record): Map[String, String] ->
+    Map({"__SCOPE__", record.key.__SCOPE__}, {"__FIELD__", record.__ROUTE_VALUE__}).
+__ALTERNATE_RESOURCE__
+/** Register a read-only GET by the public, scoped unique field __FIELD__. */
+pub resource_by___FIELD__[Guard](prefix: String, guard: ScopePolicy[Guard], storage: Session): Resource ->
+    Resource(prefix, "__FIELD__").show(
+        (request: Request) -> case from_route_by___FIELD__(guard, request, storage) {
+            Err(response) -> response;
+            Ok(record) -> Response().json(public_json(record))
+        },
+        () -> Members.operation("__MODEL__", "show__MODEL__By__LABEL__", "__SCOPE__", "__FIELD__",
+            __FIELD_CODEC__.parameter_schema(), public_schema(), Members.invalid("__MODEL__", "__FIELD__").document(Json.object()))).

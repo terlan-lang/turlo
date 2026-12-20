@@ -1,0 +1,79 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.{Result, String}.
+import std.data.Json.
+import std.collections.List.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Process}.
+
+fetch(base: String, path: String, trace: String, upgrade: Bool): Json ->
+    let handshake = if {
+        upgrade -> ["--header", "Connection: Upgrade", "--header", "Upgrade: websocket",
+            "--header", "Sec-WebSocket-Version: 13", "--header", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="];
+        _ -> []
+    };
+    when {
+        Ok(output) <- Process.command("curl").with_arguments([
+            "--disable", "--silent", "--show-error", "--fail", "--noproxy", "*", "--max-time", "10",
+            "--header", "X-Request-Id: forged", "--header", "traceparent: " + trace,
+            base + path
+        ].concat(handshake)).with_timeout_ms(12_000).run();
+        true <- output.status == 0;
+        Ok(value) <- Json.parse(output.stdout)
+    } else { _ -> Json.null() };
+    value.
+
+text(value: Json, name: String): String ->
+    when { Ok(field) <- value.get(name); Ok(text) <- field.as_string() }
+    else { _ -> "" };
+    text.
+
+deadline_contract(value: Json): Bool ->
+    when { Ok(before) <- value.get("remaining_before_ns"); Ok(before_ns) <- before.as_int();
+        Ok(remaining_after) <- value.get("remaining_after_ns"); Ok(after_ns) <- remaining_after.as_int();
+        Ok(preserved) <- value.get("deadline_preserved") }
+    else { _ -> false };
+    before_ns > after_ns and after_ns > 0 and before_ns <= 30_000_000_000
+        and preserved.as_bool() == Ok(true).
+
+check_context(base: String, path: String, upgrade: Bool): Bool ->
+        let valid = "00-11111111111111111111111111111111-2222222222222222-01";
+        let first = fetch(base, path, valid, upgrade);
+        let second = fetch(base, path, "invalid", upgrade);
+        let third = fetch(base, path, "00-00000000000000000000000000000000-2222222222222222-01", upgrade);
+        let first_id = text(first, "request_id");
+        let second_id = text(second, "request_id");
+        let valid_handler = if {
+            path == "/verbs/context" -> text(first, "handler").starts_with("middleware.Http.");
+            _ -> text(first, "handler") == "middleware.Http.router"
+        };
+        let valid_contexts = first_id != "" and first_id != "forged" and second_id != "" and first_id != second_id
+            and ambient_contract(first) and ambient_contract(second) and ambient_contract(third)
+            and deadline_contract(first) and deadline_contract(second) and deadline_contract(third)
+            and (case first.get("preserved") { Ok(value) -> value.as_bool() == Ok(true); _ -> false })
+            and (case second.get("preserved") { Ok(value) -> value.as_bool() == Ok(true); _ -> false })
+            and text(first, "route") == path and valid_handler and text(first, "release") != ""
+            and text(first, "handler") == text(second, "handler") and text(first, "handler") == text(third, "handler")
+            and text(first, "source_file") != ""
+            and (case first.get("source_line") { Ok(value) -> case value.as_int() { Ok(line) -> line > 0; _ -> false }; _ -> false })
+            and (case first.get("trace") { Ok(value) -> value.to_string() == Json.encode({trace_id: "11111111111111111111111111111111", parent_span_id: "2222222222222222", sampled: true}).to_string(); _ -> false })
+            and (case second.get("trace") { Ok(value) -> value.to_string() == "null"; _ -> false })
+            and (case third.get("trace") { Ok(value) -> value.to_string() == "null"; _ -> false });
+        if {
+            valid_contexts -> true;
+            _ -> let _printed = eprintln(first.to_string() + "\n" + second.to_string() + "\n" + third.to_string()); false
+        }.
+
+ambient_contract(value: Json): Bool ->
+    text(value, "actor") != ""
+        and (case value.get("ambient_matches") { Ok(field) -> field.as_bool() == Ok(true); _ -> false })
+        and (case value.get("ambient_preserved") { Ok(field) -> field.as_bool() == Ok(true); _ -> false }).
+
+assert(case Arguments.get(0) {
+    Some(base) -> check_context(base, "/verbs/context", false)
+        and check_context(base, "/channel/events", false)
+        and check_context(base, "/channel/socket", true);
+    None -> false
+});
+println("HTTP, SSE and WebSocket admission identity, trace validation, suspension preservation, and request isolation passed").

@@ -1,0 +1,197 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.data.Json.
+import std.io.{Directory, File}.
+import std.io.Console.{eprintln, println}.
+import std.system.{Arguments, Environment, Process}.
+
+check(args: List[String], status: Int, message: String): Bool ->
+    let command = Process.command("../../bin/turlo")
+        .with_arguments(["migrate" | args])
+        .with_working_directory("examples/tasks")
+        .with_timeout_ms(180_000);
+    case command.run() {
+        Err(error) -> let _printed = eprintln(error.message); false;
+        Ok(output) ->
+            if {
+                output.status == status and (output.stdout + output.stderr).contains(message) -> true;
+                _ -> let _printed = eprintln(output.stdout + output.stderr); false
+            }
+    }.
+
+/** A history ahead of the clock exercises the same collision as rapid generation. */
+append_history(root: String): Bool ->
+    let history = root + "/future history";
+    let original = history + "/20991231235959_existing.sql";
+    let sql = "-- +terlan Up\nCREATE TABLE previous (id bigint PRIMARY KEY);\n";
+    when {
+        Ok(_) <- Directory.create_all(history);
+        Ok(_) <- File.write_text(original, sql);
+        true <- check(["generate", "jobs", "../../scripts/Jobs.terls", history], 0, "21000101000000_jobs.sql");
+        true <- check(["validate", history], 0, "");
+        true <- check(["generate", "jobs", "../../scripts/Jobs.terls", history], 1, "already exists");
+        true <- check(["new", "after_jobs", history], 0, "21000101000001_after_jobs.sql");
+        Ok(previous) <- File.read_text(original);
+        Ok(files) <- File.read_text_directory(history)
+    } else { _ -> false };
+    previous == sql and files.length() == 3.
+
+scaffold(root: String): Bool ->
+    let directory = root + "/migration files";
+    when {
+        true <- check(["new", "add_labels", directory], 0, "created migration");
+        Ok([file]) <- File.read_text_directory(directory)
+    } else {
+        _ -> false
+    };
+    file.path.ends_with("_add_labels.sql")
+        and file.contents.contains("-- +terlan Up")
+        and file.contents.contains("-- +terlan Down")
+        and check(["new", "bad-name", directory], 2, "invalid migration name").
+
+plan_command(args: List[String], history: String): Process.Command ->
+    Process.command("../../bin/turlo")
+        .with_arguments(["migrate" | ["plan" | args]])
+        .with_working_directory("examples/tasks")
+        .with_environment([Process.environment_entry("TERLC", "/nonexistent/compiler")])
+        .with_stdin(history)
+        .with_timeout_ms(60_000).
+
+plan_result(args: List[String], history: String, status: Int, message: String): Bool ->
+    case plan_command(args, history).run() {
+        Ok(output) -> output.status == status
+            and (output.stdout + output.stderr).contains(message)
+            and (status == 0 or output.stdout == "");
+        Err(error) -> let _printed = eprintln(error.message); false
+    }.
+
+planning(): Bool ->
+    when {
+        Ok(initial) <- plan_command([], "").run();
+        true <- initial.status == 0;
+        Ok(document) <- Json.parse(initial.stdout);
+        Ok(schema) <- document.get("schema");
+        Ok(pending) <- document.get("pending");
+        Ok(9) <- pending.length();
+        Ok(first) <- pending.at(0);
+        Ok(version_value) <- first.get("version");
+        Ok(version) <- version_value.as_string();
+        Ok(name_value) <- first.get("name");
+        Ok(name) <- name_value.as_string();
+        Ok(checksum_value) <- first.get("checksum");
+        Ok(checksum) <- checksum_value.as_string()
+    } else { _ -> false };
+    let row = Json.encode({version: version, name: name, checksum: checksum,
+        applied_at: "2026-12-11T00:00:00Z"}).to_string();
+    let history = "[" + row + "]";
+    when {
+        Ok(remaining) <- plan_command(["--history", "-"], history).run();
+        true <- remaining.status == 0;
+        Ok(next_document) <- Json.parse(remaining.stdout);
+        Ok(next_pending) <- next_document.get("pending");
+        Ok(8) <- next_pending.length()
+    } else { _ -> false };
+    schema.as_string() == Ok("terlan.migration-plan.v1")
+        and plan_result(["--history", "-", "db/migrations"], history, 0, "task_activity")
+        and plan_result(["db/migrations", "--history", "-"], history, 0, "task_activity")
+        and plan_result(["--history", "-"], "[" + row + "," + row + "]", 1,
+            "duplicate migration history version")
+        and plan_result(["--history", "-"], history.replace(checksum,
+            "0000000000000000000000000000000000000000000000000000000000000000"),
+            1, "error[db.migration.checksum_mismatch]")
+        and plan_result(["--history", "-"], "invalid json", 1, "expected value")
+        and plan_result(["--history"], "", 2, "Usage:")
+        and plan_result(["--history", "-", "--history", "-"], "[]", 2, "Usage:")
+        and plan_result(["--unknown"], "", 2, "Usage:").
+
+offline(): Bool ->
+    case Directory.create_temporary("turlo-migrations") {
+        Err(error) -> let _printed = eprintln(error.message); false;
+        Ok(root) ->
+            let passed = scaffold(root) and append_history(root);
+            let removed = Directory.remove_all(root);
+            passed and removed == Ok(Unit)
+                and check(["validate"], 0, "validated 9 migration file(s)")
+                and check(["status"], 0, "9 pending, 0 applied")
+                and check(["apply"], 1, "set TERLAN_DATABASE_URL")
+                and check(["status", "--database-url"], 2, "Usage:")
+                and check(["status", "db/migrations", "extra"], 2, "Usage:")
+                and check(["rebuild"], 2, "requires --dev and --confirm")
+                and check(["rebuild", "--dev"], 2, "requires --dev and --confirm")
+                and check(["reset", "--confirm"], 2, "requires --dev and --confirm")
+                and check(["apply", "--dev", "--confirm"], 2, "Usage:")
+                and planning()
+                and snapshot_flags()
+    }.
+
+compiler_check(args: List[String], expected: String): Bool ->
+    when {
+        Some(compiler) <- Environment.get("TERLC");
+        Ok(output) <- Process.command(compiler).with_arguments(["db" | args])
+            .with_working_directory("examples/tasks").with_timeout_ms(180_000).run()
+    } else { _ -> false };
+    if {
+        output.status == 0 and output.stdout.contains(expected) -> true;
+        _ -> let _printed = eprintln(output.stdout + output.stderr); false
+    }.
+
+compiler_live(): Bool ->
+    compiler_check(["migrate"], "applied 9 migration file(s)")
+        and compiler_check(["migrate"], "applied 0 migration file(s)")
+        and compiler_check(["rebuild", "--dev", "--confirm"], "applied 9 migration file(s)")
+        and compiler_check(["status"], "0 pending, 9 applied").
+
+snapshot_checks(output: String, comparison: String): Bool ->
+    when {
+        true <- check(["snapshot", "--output", output], 1, "error[db.snapshot.pending_migrations]");
+        true <- check(["apply"], 0, "applied 9 migration file(s)");
+        true <- check(["snapshot", "--output", output], 0, "wrote schema snapshot");
+        true <- compiler_check(["snapshot", "--output", output, "--check"], "validated schema snapshot");
+        true <- compiler_check(["snapshot", "--output", comparison], "wrote schema snapshot");
+        true <- check(["snapshot", "--check", "--output", comparison], 0, "validated schema snapshot");
+        Ok(first) <- File.read_text(output);
+        Ok(second) <- File.read_text(comparison)
+    } else { _ -> false };
+    first == second.
+
+snapshot_live(): Bool ->
+    case Directory.create_temporary("turlo-snapshots") {
+        Err(_) -> false;
+        Ok(root) ->
+            let passed = snapshot_checks(root + "/turlo.json", root + "/compiler.json");
+            let removed = Directory.remove_all(root);
+            passed and removed == Ok(Unit)
+    }.
+
+snapshot_flags(): Bool ->
+    check(["snapshot", "--check", "--check"], 2, "Usage:")
+        and check(["snapshot", "--output"], 2, "Usage:")
+        and check(["snapshot", "--output", "one", "--output", "two"], 2, "Usage:")
+        and check(["apply", "--check"], 2, "Usage:")
+        and check(["status", "--output", "file"], 2, "Usage:")
+        and check(["snapshot", "--dev"], 2, "Usage:").
+
+live(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL") } else { _ -> false };
+    check(["status"], 0, "9 pending, 0 applied")
+        and check([], 0, "applied 9 migration file(s)")
+        and check(["status", "--database-url", url], 0, "0 pending, 9 applied")
+        and check(["apply"], 0, "applied 0 migration file(s)")
+        and check(["rebuild", "--dev"], 2, "requires --dev and --confirm")
+        and check(["rebuild", "--dev", "--confirm"], 0, "applied 9 migration file(s)")
+        and check(["apply"], 0, "applied 0 migration file(s)")
+        and check(["reset", "--confirm", "--dev", "db/migrations"], 0, "applied 9 migration file(s)")
+        and check(["status"], 0, "0 pending, 9 applied").
+
+assert(case Arguments.get(0) {
+    None -> offline();
+    Some("--live") -> live();
+    Some("--compiler-live") -> compiler_live();
+    Some("--snapshot-live") -> snapshot_live();
+    Some("--snapshot-flags") -> snapshot_flags();
+    _ -> false
+});
+println("Turlo migration checks passed").

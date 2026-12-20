@@ -1,0 +1,122 @@
+#!/usr/bin/env -S terlc run
+/** Check explicit template ownership against a real PostgreSQL transaction. */
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.io.Console.println.
+import std.system.{Arguments, Environment}.
+import turlo.database.PostgresSessions.savepoint.
+import turlo.runtime.{Tasks, Work}.
+
+type Abort.
+type Unexpected.
+type TransactionRequired = Atom["transaction_required"].
+type QueryFailed = Atom["query_failed"].
+struct Balance { quantity: Int, description: Option[String] }.
+
+read(pool: Pool, code: String): Result[Option[Balance], Error] ->
+    pool.sql[Balance] {
+        SELECT quantity, product_description AS description FROM products
+        WHERE project = 'gamma' AND code = ${code} LIMIT 1
+    }.
+
+locked(connection: Connection, code: String): Result[Option[Balance], Error] ->
+    connection.sql[Balance] {
+        SELECT quantity, product_description AS description FROM products
+        WHERE project = 'gamma' AND code = ${code} LIMIT 1 FOR UPDATE
+    }.
+
+outside_lock(pool: Pool): Result[List[Balance], Error] ->
+    pool.sql[Balance] {
+        SELECT quantity, product_description AS description FROM products
+        WHERE project = 'gamma' AND code = 'a' FOR UPDATE
+    }.
+
+adjust(connection: Connection, delta: Int): Result[List[Balance], Error] ->
+    connection.sql[Balance] {
+        UPDATE products SET quantity = quantity + ${delta}
+        WHERE project = 'gamma' AND code = 'a'
+        RETURNING quantity, product_description AS description
+    }.
+
+divide(pool: Pool, divisor: Int): Result[List[Balance], Error] ->
+    pool.sql[Balance] {
+        SELECT quantity / ${divisor} AS quantity, product_description AS description
+        FROM products WHERE project = 'gamma' AND code = 'a'
+    }.
+
+/** A failed SQL statement must roll back only the tentative adjustment. */
+fail_after_write(connection: Connection): Result[List[Balance], Error] ->
+    when { Ok([_]) <- adjust(connection, 1) }
+    else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Missing tentative update")) };
+    connection.sql[Balance] {
+        SELECT quantity / 0 AS quantity, product_description AS description
+        FROM products WHERE project = 'gamma' AND code = 'a'
+    }.
+
+/** Observe the outer write after a discarded value and a failed statement. */
+change(connection: Connection, observer: Pool, before: Int, delta: Int, abort: Bool): Result[Unit, Error] ->
+    when {
+        Ok([saved]) <- adjust(connection, delta);
+        Ok([tentative]) <- savepoint[List[Balance]](connection, (tx) -> adjust(tx, 1), (_) -> false);
+        true <- tentative.quantity == saved.quantity + 1;
+        Err(failed) <- savepoint[List[Balance]](connection, fail_after_write, (_) -> true);
+        true <- failed.code == QueryFailed and failed.message.contains("division by zero");
+        Ok(Some(inside)) <- locked(connection, "a");
+        Ok(Some(outside)) <- read(observer, "a");
+        true <- saved == inside and inside.quantity == before + delta and outside.quantity == before
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Unexpected, "Transaction isolation failed")) };
+    if { abort -> Err(Error(Abort, "Rollback requested")); _ -> Ok(Unit) }.
+
+/** A released connection must trigger the VM's stale resource diagnostic. */
+expired(pool: Pool): Bool ->
+    when { Ok(connection) <- transaction[Connection](pool, (tx) -> Ok(tx)) } else { _ -> false };
+    let result = locked(connection, "a");
+    false.
+
+/** Transfer the handle to a task deliberately. The VM must reject the owner. */
+foreign(pool: Pool): Bool ->
+    when {
+        Ok(scope) <- Tasks.parallel(1);
+        Ok(budget) <- Work.within_ms(5000)
+    } else { _ -> false };
+    let result = scope.map[String, Option[Balance]](["a"], budget, (code, _budget) -> read(pool, code));
+    false.
+
+verify(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TURLO_SESSION_URL");
+        Ok(pool) <- connect(url);
+        Ok(observer) <- connect(url)
+    } else { _ -> false };
+    when { None <- Arguments.get(0) }
+    else { Some("expired") -> expired(pool); Some("foreign") -> foreign(pool); _ -> false };
+    when {
+        Ok(None) <- read(pool, "absent");
+        Ok(Some(blank)) <- read(pool, "a");
+        true <- blank.quantity == 5 and blank.description == Some("");
+        Ok(Some(missing)) <- read(pool, "b");
+        None <- missing.description;
+        Err(lock) <- outside_lock(pool);
+        true <- lock.code == TransactionRequired;
+        Err(failed) <- divide(pool, 0);
+        true <- failed.code == QueryFailed and failed.message.contains("division by zero");
+        Ok([original]) <- divide(pool, 1);
+        true <- original == blank;
+        Err(Error {code: Abort, message: _}) <- transaction[Unit](pool, (tx) -> change(tx, observer, 5, 3, true));
+        Ok(Some(rolled_back)) <- read(observer, "a");
+        true <- rolled_back == blank;
+        Ok(_) <- transaction[Unit](pool, (tx) -> change(tx, observer, 5, 3, false));
+        Ok(Some(committed)) <- read(observer, "a");
+        8 <- committed.quantity;
+        Ok(_) <- transaction[Unit](pool, (tx) -> change(tx, observer, 8, -3, false));
+        Ok(Some(restored)) <- read(observer, "a")
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    restored == blank.
+
+assert(verify());
+println("Typed SQL session checks passed").

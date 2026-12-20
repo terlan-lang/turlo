@@ -1,0 +1,19 @@
+#!/usr/bin/env -S terlc run
+/** Deliver one job per process. Use the application's pinned adapter. */
+import legacy.Database.
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- Database.connect_default(url);
+        Ok(count) <- pool.execute("UPDATE delivery_jobs SET delivered=true WHERE id=(SELECT id FROM delivery_jobs WHERE NOT delivered ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)", [])
+    } else { _ -> false };
+    let _printed = println("delivered " + count.to_string());
+    true.
+assert(run());
+Unit.

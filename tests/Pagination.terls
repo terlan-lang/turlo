@@ -1,0 +1,192 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response, Router}.
+import std.io.Console.println.
+import turlo.orm.Pagination.{Pagination, PageLink, InvalidPage, InvalidPageResult, InvalidPaginationConfiguration, error_response}.
+import turlo.testing.TestClient.TestClient.
+
+window(query: String, number: Int, size: Int, offset: Int): Bool ->
+    case Pagination().read(Request(query_string = query)) {
+        Err(_) -> false;
+        Ok(page) -> page.number() == number and page.limit() == size and page.offset() == offset
+    }.
+
+index(pagination: Pagination, request: Request): Response ->
+    case pagination.read(request) {
+        Err(error) -> error_response(error);
+        Ok(page) -> Response().json({page: page.number(), limit: page.limit(), offset: page.offset()})
+    }.
+
+/** A loader failure must arrive unchanged at the caller. */
+type Unavailable.
+
+/** Empty pages should succeed even when this loader would always fail. */
+unavailable_rows(items: List[Int]): Result[List[String], Error] ->
+    Err(Error(Unavailable, "batch unavailable")).
+
+/** Require exactly the visible batch, with no lookahead. */
+names(items: List[Int]): Result[List[String], Error] ->
+    if { items == [3, 4] -> Ok(["three", "four"]); _ -> unavailable_rows(items) }.
+
+/** Retain navigation and reject dropped or extra rows. */
+loaded(): Bool ->
+    when {
+        Ok(page) <- Pagination(2).read(Request(query_string = "page=2"));
+        Ok(full) <- page.result([3, 4], 5);
+        Ok(window) <- page.simple([3, 4, 5]);
+        Ok(simple) <- page.navigation(window);
+        Ok(a) <- full.load(names);
+        Ok(b) <- simple.load(names);
+        true <- a.body().data == ["three", "four"] and a.body().total == 5;
+        true <- b.body().data == a.body().data and b.scroll() == simple.scroll() and a.scroll() == full.scroll();
+        Err(Error {code: InvalidPageResult, message: _}) <- full.load((items: List[Int]) -> Ok(["one"]));
+        Err(Error {code: InvalidPageResult, message: _}) <- simple.load((items: List[Int]) -> Ok(["a", "b", "c"]));
+        Err(reason) <- full.load(unavailable_rows);
+        Err(other) <- simple.load(unavailable_rows);
+        true <- reason == Error(Unavailable, "batch unavailable") and other == reason;
+        Ok(empty) <- page.result[Int]([], 1);
+        Ok(blank) <- page.simple[Int]([]);
+        Ok(navigation) <- page.navigation(blank);
+        Ok(past) <- empty.load(unavailable_rows);
+        Ok(end) <- navigation.load(unavailable_rows)
+    } else { _ -> false };
+    past.body().total == 1 and past.body().data == [] and end.body().data == [].
+
+counted(): Bool ->
+    when {
+        Ok(first_page) <- Pagination(default_size = 2).read(Request());
+        Ok(first_result) <- first_page.result(["first", "second"], 3);
+        Ok(last_page) <- Pagination(default_size = 2).read(Request(query_string = "page=2"));
+        Ok(last_result) <- last_page.result(["third"], 3);
+        Ok(full_result) <- last_page.result(["third", "fourth"], 4);
+        Ok(wide_result) <- first_page.result([1, 2], 9223372036854775807);
+        Ok(empty_result) <- first_page.result[Int]([], 0);
+        Ok(beyond_page) <- Pagination(default_size = 2).read(Request(query_string = "page=10"));
+        Ok(beyond_result) <- beyond_page.result[Int]([], 3);
+        Ok(max_page) <- Pagination(default_size = 1).read(Request(query_string = "page=9223372036854775807"));
+        Ok(max_result) <- max_page.result([1], 9223372036854775807)
+    } else { _ -> false };
+    Json.encode(first_result.body()).to_string() == Json.encode({data: ["first", "second"], page: 1, per_page: 2, total: 3, last_page: 2, has_more: true}).to_string()
+        and Json.encode(last_result.body()).to_string() == Json.encode({data: ["third"], page: 2, per_page: 2, total: 3, last_page: 2, has_more: false}).to_string()
+        and Json.encode(full_result.body()).to_string() == Json.encode({data: ["third", "fourth"], page: 2, per_page: 2, total: 4, last_page: 2, has_more: false}).to_string()
+        and Json.encode(wide_result.body()).to_string() == Json.encode({data: [1, 2], page: 1, per_page: 2, total: 9223372036854775807, last_page: 4611686018427387904, has_more: true}).to_string()
+        and Json.encode(empty_result.body()).to_string() == Json.encode({data: [], page: 1, per_page: 2, total: 0, last_page: 1, has_more: false}).to_string()
+        and Json.encode(beyond_result.body()).to_string() == Json.encode({data: [], page: 10, per_page: 2, total: 3, last_page: 2, has_more: false}).to_string()
+        and first_page.result([], -1) == Err(InvalidPageResult)
+        and first_page.result([1], 3) == Err(InvalidPageResult)
+        and first_page.result([1, 2, 3], 3) == Err(InvalidPageResult)
+        and first_page.result([1], 0) == Err(InvalidPageResult)
+        and last_page.result([1, 2], 3) == Err(InvalidPageResult)
+        and beyond_page.result([1], 3) == Err(InvalidPageResult)
+        and Json.encode(max_result.body()).to_string() == Json.encode({data: [1], page: 9223372036854775807, per_page: 1, total: 9223372036854775807, last_page: 9223372036854775807, has_more: false}).to_string().
+
+/** Lookahead has no count and must be representable even at the integer limit. */
+simple_pages(): Bool ->
+    when {
+        Ok(page) <- Pagination(default_size = 2).read(Request(query_string = "page=3"));
+        Some(3) <- page.fetch_limit();
+        Ok(more) <- page.simple(["a", "b", "c"]);
+        Ok(full) <- page.simple(["a", "b"]);
+        Ok(last) <- page.simple(["a"]);
+        Ok(empty) <- page.simple[String]([]);
+        Err(InvalidPageResult) <- page.simple([1, 2, 3, 4]);
+        Ok(huge) <- Pagination(default_size = 9223372036854775807, max_size = 9223372036854775807).read(Request());
+        Err(InvalidPageResult) <- huge.simple[Int]([])
+    } else { _ -> false };
+    more.data == ["a", "b"] and more.has_more and more.page == 3 and more.per_page == 2
+        and full.data == more.data and not full.has_more
+        and last.data == ["a"] and not last.has_more and empty.data == [] and not empty.has_more.
+
+display(n: Int): String -> n.to_string().
+
+navigation(): Bool ->
+    let policy = Pagination(default_size = 2, name = "stock").with_path("/catalog").with_query_string()
+        .append("q", "cup & 茶").append("q", "red").append("a+b", "#");
+    let prefix = "/catalog?tag=a%26b&tag=c&page=3&q=cup%20%26%20%E8%8C%B6&q=red&a%2Bb=%23&per_page=2&stock=";
+    when {
+        Ok(page) <- policy.read(Request(query_string = "tag=a%26b&tag=c&page=3&%71=old&q=stale&%73tock=12&per_page=2"));
+        Some(url) <- page.url(3);
+        true <- url == prefix + "3";
+        None <- page.url(0);
+        None <- page.url(9223372036854775807);
+        Ok(result) <- page.result([23, 24], 49);
+        Some(11) <- result.scroll().previous_page;
+        Some(13) <- result.scroll().next_page;
+        true <- result.scroll().page_name == "stock";
+        Ok(simple) <- page.simple([23, 24, 25]);
+        Ok(bound) <- page.navigation(simple);
+        Some(13) <- bound.scroll().next_page;
+        Err(InvalidPageResult) <- page.navigation({data: [1], page: 1, per_page: 2, has_more: false});
+        Ok(empty) <- policy.page();
+        Ok(none) <- empty.result([], 0);
+        None <- none.scroll().previous_page;
+        None <- none.scroll().next_page;
+        true <- none.linked_body().from.is_null() and none.linked_body().to.is_null();
+        Ok(past) <- page.result([], 3);
+        Some(2) <- past.scroll().previous_page;
+        Ok(huge) <- Pagination(1).page(9223372036854775807);
+        Ok(end) <- huge.result([1], 9223372036854775807);
+        None <- end.scroll().next_page;
+        true <- end.links().length() == 15;
+        [_, _, _, gap1, _, active, _, gap2, _, _, following] <- result.links(1)
+    } else { _ -> false };
+    let body = result.map(display).linked_body(1);
+    let quick = bound.map(display).body();
+    let links = result.links(1);
+    body.data == ["23", "24"] and quick.data == body.data and body.path == "/catalog"
+        and body.from.to_string() == "23" and body.to.to_string() == "24"
+        and body.last_page_url == prefix + "25" and quick.current_page_url == prefix + "12"
+        and body.next_page_url.to_string() == Json.string(prefix + "13").to_string()
+        and quick.prev_page_url.to_string() == Json.string(prefix + "11").to_string()
+        and links.length() == 11 and active.active and gap1.url == None and gap2.url == None
+        and active.number == Some(12) and following.url == Some(prefix + "13")
+        and Response().json(body).status_code() == 200 and Response().json(quick).status_code() == 200.
+
+assert(navigation());
+assert(Pagination(name = "per_page").page() == Err(InvalidPaginationConfiguration));
+assert(Pagination(name = "stock").page(0) == Err(InvalidPage(field = "stock")));
+assert(Pagination().with_path("//external").page() == Err(InvalidPaginationConfiguration));
+assert(Pagination().with_path("/a/../b").page() == Err(InvalidPaginationConfiguration));
+assert(Pagination().append("page", "1").page() == Err(InvalidPaginationConfiguration));
+assert(Pagination(default_size = 2).page() == Pagination().read(Request(query_string = "per_page=2")));
+assert(Pagination(default_size = 3).page(4) == Pagination().read(Request(query_string = "page=4&per_page=3")));
+assert(Pagination().page(0) == Err(InvalidPage(field = "page")));
+assert(Pagination().page(9223372036854775807) == Err(InvalidPage(field = "page")));
+assert(Pagination(default_size = 101).page() == Err(InvalidPaginationConfiguration));
+assert(simple_pages());
+assert(window("", 1, 20, 0));
+assert(window("page=3&per_page=5", 3, 5, 10));
+assert(window("page=%32&per_page=100", 2, 100, 100));
+assert(window("page=invalid&page=4&per_page=2", 4, 2, 6));
+assert(window("page=9223372036854775807&per_page=1", 9223372036854775807, 1, 9223372036854775806));
+assert(Pagination().read(Request(query_string = "page=9223372036854775807&per_page=2")) == Err(InvalidPage(field = "page")));
+assert(Pagination().read(Request(query_string = "page=9223372036854775808")) == Err(InvalidPage(field = "page")));
+assert(Pagination().read(Request(query_string = "page=0")) == Err(InvalidPage(field = "page")));
+assert(Pagination().read(Request(query_string = "page=-1")) == Err(InvalidPage(field = "page")));
+assert(Pagination().read(Request(query_string = "page=")) == Err(InvalidPage(field = "page")));
+assert(Pagination().read(Request(query_string = "page=1.5")) == Err(InvalidPage(field = "page")));
+assert(Pagination().read(Request(query_string = "per_page=0")) == Err(InvalidPage(field = "per_page")));
+assert(Pagination().read(Request(query_string = "per_page=101")) == Err(InvalidPage(field = "per_page")));
+assert(Pagination().read(Request(query_string = "per_page=")) == Err(InvalidPage(field = "per_page")));
+assert(Pagination(default_size = 0).read(Request()) == Err(InvalidPaginationConfiguration));
+assert(Pagination(max_size = 0).read(Request()) == Err(InvalidPaginationConfiguration));
+assert(Pagination(default_size = 101).read(Request()) == Err(InvalidPaginationConfiguration));
+assert(counted());
+assert(loaded());
+let policy = Pagination(default_size = 5, max_size = 10);
+let client = TestClient(Router().get("/items", (request: Request) -> index(policy, request)));
+let response = client.send(Request(path = "/items", query_string = "page=3"));
+assert(response.status_code() == 200);
+assert(response.body_text() == Some(Json.encode({page: 3, limit: 5, offset: 10}).to_string()));
+let invalid = client.send(Request(path = "/items", query_string = "per_page=11"));
+assert(invalid.status_code() == 422);
+assert(invalid.body_text() == Some(Json.encode({error: "invalid_pagination", field: "per_page"}).to_string()));
+let broken = TestClient(Router().get("/items", (request: Request) -> index(Pagination(max_size = -1), request)));
+let unavailable = broken.send(Request(path = "/items"));
+assert(unavailable.status_code() == 500);
+assert(unavailable.body_text() == Some(Json.encode({error: "pagination_unavailable"}).to_string()));
+println("Pagination decoding, counted results, metadata consistency, integer boundaries, and routed responses passed").

@@ -1,0 +1,205 @@
+#!/usr/bin/env -S terlc run
+/** Exercise typed optimistic updates and protected full replacements. */
+import inventory.{Warehouse, Product, Specification, Profile}.
+import inventory.Warehouse.{NewWarehouse, WarehouseUpdate}.
+import inventory.Profile.{NewProfile, ProfileChange, ProfileUpdate}.
+import std.data.Json.
+import inventory.Product.{ProductRecord, ProductChange, ProductUpdate, NewProduct}.
+import inventory.Specification.{SpecificationRecord, SpecificationCreation, SpecificationUpdate, SpecificationChange,
+    SpecificationByProduct, SpecificationProtectedEdit, NewSpecification}.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Connection, Pool, transaction, batch_execute}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.{PooledSession, TransactionSession, Updating, Updated}.
+import turlo.orm.Records.{Loaded, RevisionConflict, MissingRecord}.
+
+type Rejected.
+type Unexpected.
+type Adjust.
+type Validate.
+type Reject.
+type Revise.
+type Drop.
+type Action = Adjust | Validate | Reject | Revise | Drop.
+struct Rule { action: Action }.
+
+impl Updating[ProductRecord, ProductChange] for Rule {
+    (rule: Rule) updating(connection: Connection, previous: ProductRecord, change: ProductChange): Result[ProductChange, Error] ->
+        let products = Product.bind(connection, previous.key.project);
+        when {
+            Ok(Some(found)) <- products.find(previous.key.code);
+            true <- found == previous
+        } else { _ -> Err(Error(Unexpected, "Expected locked product")) };
+        case rule.action {
+            Adjust -> when {
+                Some(3) <- change.delta_quantity();
+                None <- change.quantity();
+                None <- change.warehouse();
+                Some(None) <- change.description()
+            } else { _ -> Err(Error(Unexpected, "Expected only changed fields and a signed delta")) };
+            Ok(change.without_description().add_quantity(4));
+            Validate -> when { Some(4) <- change.delta_quantity(); None <- change.description() }
+                else { _ -> Err(Error(Unexpected, "Expected transformed fields")) };
+                Ok(change.set_description(Some("checked")));
+            Drop -> Ok(change.without_quantity());
+            Reject -> when { Ok(_) <- Warehouse.bind(connection, "guard-audit").create(NewWarehouse("reject", "Reject")) }
+                else { Err(reason) -> Err(reason) };
+                Err(Error(Rejected, "Rejected before update"));
+            Revise -> when {
+                Ok(_) <- Warehouse.bind(connection, "guard-audit").create(NewWarehouse("revise", "Revise"));
+                Ok(_) <- previous.update(ProductChange().set_quantity(99), products)
+            } else { _ -> Err(Error(Unexpected, "Expected inner edit")) };
+            Ok(change)
+        }.
+}.
+
+struct Audit { reject: Bool }.
+
+impl Updated[ProductRecord] for Audit {
+    (audit: Audit) updated(connection: Connection, previous: ProductRecord, saved: ProductRecord): Result[Unit, Error] ->
+        when {
+            true <- previous.revision + 1 == saved.revision;
+            Ok(Some(found)) <- Product.bind(connection, saved.key.project).find(saved.key.code);
+            true <- found == saved;
+            Ok(_) <- Warehouse.bind(connection, "guard-audit").create(NewWarehouse(saved.revision.to_string(), saved.value.quantity.to_string()))
+        } else { _ -> Err(Error(Unexpected, "Invalid before or after snapshot")) };
+        if { audit.reject -> Err(Error(Rejected, "Rejected listener")); _ -> Ok(Unit) }.
+}.
+
+/** Preserve earlier work even if a preparer invalidates its own locked revision. */
+recover(connection: Connection, original: ProductRecord): Result[Bool, Error] ->
+    let storage = TransactionSession(connection);
+    let edit = ProductChange().set_quantity(12);
+    let reject = ProductUpdate().prepare(Rule(action = Reject));
+    let revising = ProductUpdate().prepare(Rule(action = Revise));
+    let refused = ProductUpdate().listen(Audit(reject = true));
+    when {
+        Ok(_) <- Warehouse.bind(connection, "guard-audit").create(NewWarehouse("earlier", "Keep"));
+        Err(Error {code: Rejected, message: _}) <- reject.update_in(storage, original, edit);
+        Err(RevisionConflict) <- revising.update_in(storage, original, edit);
+        Err(Error {code: Rejected, message: _}) <- refused.update_in(storage, original, edit);
+        Ok(Some(found)) <- Product.bind(connection, "guard").find("mug");
+        true <- original == found;
+        Ok(1) <- Warehouse.bind(connection, "guard-audit").query().count()
+    } else { _ -> Ok(false) };
+    Ok(true).
+
+/** Replacements copy only writable data, even when the source belongs to another scope. */
+verify(pool: Pool): Bool ->
+    let storage = PooledSession(pool);
+    let mapper = Product.bind(pool, "guard");
+    let audit = Audit(reject = false);
+    let hooks = ProductUpdate().prepare(Rule(action = Adjust)).prepare(Rule(action = Validate)).listen(audit);
+    let reject = ProductUpdate().prepare(Rule(action = Reject));
+    let save = ProductUpdate().listen(audit);
+    let change = ProductChange().add_quantity(3).set_warehouse("main").set_description(None);
+    when {
+        Ok(_) <- Warehouse.bind(pool, "guard").create(NewWarehouse("main", "Main"));
+        Ok(_) <- Warehouse.bind(pool, "source").create(NewWarehouse("main", "Other"));
+        Ok(original) <- mapper.create(NewProduct("mug", "main").with_quantity(3));
+        Ok(source) <- Product.bind(pool, "source").create(NewProduct("cup", "main").with_description(None).with_quantity(15));
+        Some(3) <- change.set_quantity(3).quantity();
+        None <- change.set_quantity(3).delta_quantity();
+        None <- change.without_quantity().delta_quantity();
+        Ok(true) <- transaction[Bool](pool, (connection) -> recover(connection, original));
+        Ok(Some(_)) <- Warehouse.bind(pool, "guard-audit").find("earlier");
+        Ok(same) <- reject.update_in(storage, original, ProductChange().set_quantity(3));
+        true <- same == original;
+        Ok(skipped) <- ProductUpdate().prepare(Rule(action = Drop)).listen(audit).update_in(storage, original, ProductChange().add_quantity(1));
+        true <- skipped == original;
+        Ok(saved) <- hooks.update_in(storage, original, change);
+        true <- saved.value.quantity == 7 and saved.value.description == Some("checked") and saved.revision == 2;
+        Err(RevisionConflict) <- reject.update_in(storage, original, change);
+        Ok(copied) <- save.save_in(storage, saved, source.value);
+        true <- copied.key == original.key and copied.value.code == "mug" and copied.value.project == "guard";
+        true <- copied.revision == 3 and copied.value.quantity == 15 and copied.value.description == None;
+        Ok(again) <- save.save_in(storage, copied, source.value);
+        true <- again.revision == 4;
+        Ok(4) <- Warehouse.bind(pool, "guard-audit").query().count();
+        Ok(_) <- source.delete(Product.bind(pool, "source"));
+        Err(MissingRecord) <- reject.update_in(storage, source, change)
+    } else { Err(Error {code: _, message: message}) -> _ <- println(message); false; _ -> false };
+    true.
+
+struct Note { redirect: Bool }.
+impl Updating[SpecificationRecord, SpecificationChange] for Note {
+    (rule: Note) updating(_connection: Connection, _previous: SpecificationRecord, change: SpecificationChange): Result[SpecificationChange, Error] ->
+        when { Some(note) <- change.note() } else { _ -> Err(Error(Unexpected, "Expected note")) };
+        if {
+            rule.redirect -> Ok(change.set_product("other"));
+            _ -> Ok(change.set_note(note.uppercase()))
+        }.
+}.
+
+/** Conditional creation chooses the edit pipeline only on a changed match. */
+conditional(pool: Pool): Bool ->
+    let storage = PooledSession(pool);
+    let create = SpecificationCreation();
+    let update = SpecificationUpdate().prepare(Note(redirect = false));
+    let redirect = SpecificationUpdate().prepare(Note(redirect = true));
+    let initial = NewSpecification("spec", "mug", "before");
+    let changed = NewSpecification("ignored", "mug", "revised");
+    when {
+        Ok(first) <- create.update_prepared(storage, "guard", initial, redirect, SpecificationByProduct);
+        true <- first.created and first.record.value.note == "before";
+        Ok(hit) <- create.update_prepared(storage, "guard", initial, redirect, SpecificationByProduct);
+        true <- not hit.created and hit.record == first.record
+    } else { Err(Error {code: _, message: message}) -> _ <- println(message); false; _ -> _ <- println("Insert or unchanged match failed"); false };
+    when {
+        Err(Error {code: SpecificationProtectedEdit, message: _}) <- create.update_prepared(storage, "guard", changed, redirect, SpecificationByProduct)
+    } else { Err(Error {code: _, message: message}) -> _ <- println(message); false; _ -> _ <- println("Expected selector protection"); false };
+    when {
+        Ok(result) <- create.update_prepared(storage, "guard", changed, update, SpecificationByProduct);
+        true <- not result.created and result.record.key.id == "spec";
+        true <- result.record.value.note == "REVISED" and result.record.revision == 2
+    } else { Err(Error {code: _, message: message}) -> _ <- println(message); false; _ -> _ <- println("Expected transformed note"); false };
+    true.
+
+/** Managed timestamps, read-only columns and null representations survive saves. */
+protected_values(pool: Pool): Bool ->
+    let storage = PooledSession(pool);
+    let warehouses = Warehouse.bind(pool, "protected");
+    let products = Product.bind(pool, "protected");
+    let profiles = Profile.bind(pool, "protected");
+    when {
+        Ok(home) <- warehouses.create(NewWarehouse("home", "Home"));
+        Ok(other) <- warehouses.create(NewWarehouse("other", "Other"));
+        Ok(renamed) <- WarehouseUpdate().save_in(storage, home, other.value);
+        true <- renamed.value.label == "Other" and renamed.key == home.key;
+        true <- renamed.value.created_at == home.value.created_at and renamed.value.updated_at != home.value.updated_at;
+        Ok(_) <- products.create(NewProduct("a", "home"));
+        Ok(source) <- products.create(NewProduct("b", "other"));
+        Ok(_) <- batch_execute(pool, "UPDATE products SET backup='home' WHERE project='protected' AND code='a'");
+        Ok(Some(destination)) <- products.find("a");
+        Ok(saved) <- ProductUpdate().save_in(storage, destination, source.value);
+        true <- saved.value.backup == Some("home") and saved.value.warehouse == "other";
+        Some(team) <- Profile.visibility("team");
+        Ok(initial) <- profiles.create(NewProfile("initial", Json.int(1)).with_notes(None));
+        Ok(document) <- profiles.create(NewProfile("other", Json.int(2)).with_notes(Some(Json.null())).with_visibility(team));
+        Some(None) <- initial.value.replacement().notes();
+        Some(Some(json)) <- document.value.replacement().notes();
+        true <- json.is_null();
+        Some(label) <- document.value.replacement().visibility();
+        true <- label == team;
+        Ok(copied) <- ProfileUpdate().save_in(storage, initial, document.value);
+        true <- copied.key == initial.key and copied.value.visibility == "team";
+        Some(value) <- copied.value.notes;
+        true <- value.is_null();
+        Ok(cleared) <- ProfileUpdate().update_in(storage, copied, ProfileChange().set_notes(None));
+        None <- cleared.value.notes;
+        true <- cleared.revision == 3
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) } else { _ -> false };
+    when { true <- verify(pool) } else { _ -> _ <- println("Direct update checks failed"); false };
+    when { true <- conditional(pool) } else { _ -> false };
+    protected_values(pool).
+
+assert(run());
+println("Typed edits, no-op suppression, guarded saves, conditional changes and rollback passed").

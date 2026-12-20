@@ -1,0 +1,289 @@
+#!/usr/bin/env -S terlc run
+/** Check model assignments with explicit offsets in a non-UTC PostgreSQL session. */
+import inventory.Delivery.
+import inventory.Warehouse.
+import inventory.Warehouse.NewWarehouse.
+import inventory.Delivery.{DeliveryChange, NewDelivery}.
+import postgres.Driver.connect.
+import std.core.Int.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.http.{Request, Router}.
+import std.io.Console.println.
+import std.system.Environment.
+import std.time.Date.
+import turlo.orm.Temporal.{ReferenceTime, TimeOfDay}.
+import turlo.auth.Members.BearerScope.
+import turlo.orm.Pagination.{Pagination, InvalidPageResult}.
+import turlo.database.PostgresSessions.{Session, PooledSession}.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.RouteSet.
+import turlo.testing.TestClient.TestClient.
+import turlo.orm.Timestamps.
+
+/** Typed writes preserve microseconds, compare the UTC projection and support clearing. */
+write(pool: Pool): Bool ->
+    let deliveries = Delivery.bind(pool, "shipments");
+    let utc = "2024-02-29T22:30:45.123456Z";
+    when {
+        Some(sent) <- Timestamps.parse("2024-03-01T00:30:45.123456+02:00");
+        Some(received) <- Timestamps.parse("2024-03-01T10:00:00-03:30");
+        Ok(first) <- deliveries.create(NewDelivery(sent));
+        true <- first.value.sent_at == utc and first.key.tenant == "shipments";
+        None <- first.value.received_at;
+        Ok(updated) <- first.update(DeliveryChange().set_received_at(Some(received)), deliveries);
+        Some("2024-03-01T13:30:00.000000Z") <- updated.value.received_at;
+        Ok(cleared) <- updated.update(DeliveryChange().set_received_at(None), deliveries);
+        None <- cleared.value.received_at;
+        Ok(None) <- Delivery.bind(pool, "other").find(first.key.id);
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- deliveries.query().filter(Delivery.by_sent_at(utc)).fetch(page);
+        [only] <- result.body().data;
+        true <- only.key.id == first.key.id and only.revision == 3;
+        Ok([a, b]) <- Delivery.create_many_in(PooledSession(pool), "shipments",
+            [NewDelivery(sent).with_received_at(Some(received)), NewDelivery(sent).with_received_at(None)]);
+        Some("2024-03-01T13:30:00.000000Z") <- a.value.received_at;
+        None <- b.value.received_at;
+        Ok(cursor) <- Pagination().cursor(Request(query_string = "cursor=" + first.key.id.to_string()));
+        Err(reason) <- deliveries.query().order_by_sent_at().seek(cursor);
+        true <- reason.code == InvalidPageResult;
+        Ok(sorted) <- deliveries.query().order_by_received_at().order_by_sent_at(true).simple(page);
+        [earliest, _, _] <- sorted.data;
+        true <- earliest.key == a.key;
+        Ok(start) <- deliveries.query().order_by_received_at().order_by_sent_at(true).keyset(1);
+        [top] <- start.data;
+        true <- top.key == a.key;
+        Some(_) <- start.next;
+        Ok(end) <- deliveries.query().order_by_received_at().order_by_sent_at(true).keyset(2, start.next);
+        [missing, other] <- end.data;
+        true <- missing.key == first.key and other.key == b.key;
+        None <- end.next;
+        Some(_) <- end.previous;
+        Ok(prior) <- deliveries.query().order_by_received_at().order_by_sent_at(true).keyset_before(2, end.previous);
+        [original] <- prior.data;
+        true <- original.key == a.key;
+        None <- prior.previous;
+        Ok([next, last]) <- deliveries.query().seek(cursor);
+        Ok([filtered]) <- deliveries.query().filter(Delivery.by_id(first.key.id)
+            .or_where(Delivery.by_received_at(None))).seek(cursor);
+        true <- filtered.key == b.key
+    } else { _ -> false };
+    next.key.id == a.key.id and last.key.id == b.key.id and last.value.sent_at == utc.
+
+/** Test leap-day boundaries and a 23-hour local day independently of the server zone. */
+calendar(pool: Pool): Bool ->
+    let deliveries = Delivery.bind(pool, "shipments").query();
+    let spring = Delivery.bind(pool, "spring");
+    when {
+        Some(leap) <- Date.parse_iso("2024-02-29");
+        Some(march) <- Date.parse_iso("2024-03-01");
+        Ok(3) <- deliveries.filter(Delivery.sent_at_on(leap)).count();
+        Ok(0) <- deliveries.filter(Delivery.sent_at_on(leap, zone = "Europe/Riga")).count();
+        Ok(3) <- deliveries.filter(Delivery.sent_at_on(march, zone = "Europe/Riga")).count();
+        Ok(1) <- deliveries.filter(Delivery.received_at_on(march)).count();
+        Err(_) <- deliveries.filter(Delivery.sent_at_on(march, zone = "No/Such_Zone")).count();
+        Some(day) <- Date.parse_iso("2024-03-31");
+        Some(start) <- Timestamps.parse("2024-03-30T22:00:00Z");
+        Some(end) <- Timestamps.parse("2024-03-31T20:59:59.999999Z");
+        Some(midnight) <- Timestamps.parse("2024-03-31T21:00:00Z");
+        Ok(_) <- spring.create(NewDelivery(start));
+        Ok(_) <- spring.create(NewDelivery(end));
+        Ok(_) <- spring.create(NewDelivery(midnight));
+        Ok(2) <- spring.query().filter(Delivery.sent_at_on(day, zone = "Europe/Riga")).count();
+        Ok(1) <- spring.query().filter(Delivery.sent_at_on(day, zone = "Europe/Riga")).filter(Delivery.by_sent_at("2024-03-30T22:00:00.000000Z")).count()
+    } else { _ -> false };
+    true.
+
+/** The fixed sample falls one microsecond before local midnight. The three
+ * spring rows straddle it. UTC and local calendar boundaries differ. */
+relative(pool: Pool): Bool ->
+    let rows = Delivery.bind(pool, "spring").query();
+    let sent = Delivery.sent_at();
+    let local = sent.date("Europe/Riga");
+    let reference = ReferenceTime(1_711_918_799_999_999_999);
+    when {
+        Some(day) <- Date.parse_iso("2024-03-31");
+        Some(offset) <- Timestamps.parse("2024-03-31T23:59:59.999999+03:00");
+        Ok(1) <- rows.filter(sent.less_than(reference)).count();
+        Ok(1) <- rows.filter(sent.greater_than(reference)).count();
+        Ok(2) <- rows.filter(sent.at_most(reference)).count();
+        Ok(2) <- rows.filter(sent.at_least(reference)).count();
+        Ok(1) <- rows.filter(sent.equal_to(reference).and_where(sent.equal_to(offset))).count();
+        Ok(2) <- rows.filter(sent.not_equal_to(offset)).count();
+        Ok(2) <- rows.filter(local.equal_to(reference)).count();
+        Ok(1) <- rows.filter(local.not_equal_to(day)).count();
+        Ok(0) <- rows.filter(local.less_than(reference)).count();
+        Ok(1) <- rows.filter(local.greater_than(reference)).count();
+        Ok(2) <- rows.filter(local.at_most(day)).count();
+        Ok(3) <- rows.filter(local.at_least(day)).count();
+        Ok(1) <- rows.filter(sent.date().less_than(day)).count();
+        Ok(1) <- rows.filter(Delivery.by_revision(1)).filter(local.equal_to(offset)).filter(sent.date().equal_to(day)).count();
+        Ok(0) <- rows.filter(Delivery.received_at().date().not_equal_to(reference)).count();
+        Ok(0) <- rows.filter(Delivery.received_at().not_equal_to(offset)).count();
+        Err(_) <- rows.filter(sent.date("Unknown/Place").greater_than(reference)).count()
+    } else { _ -> false };
+    true.
+
+/** Fall back through a 25-hour day and preserve microseconds before the epoch. */
+boundaries(pool: Pool): Bool ->
+    let autumn = Delivery.bind(pool, "autumn");
+    let epoch = Delivery.bind(pool, "epoch");
+    let local = Delivery.sent_at().date("Europe/Riga");
+    let reference = ReferenceTime(1_729_976_400_000_000_000);
+    when {
+        Some(start) <- Timestamps.parse("2024-10-26T21:00:00Z");
+        Some(end) <- Timestamps.parse("2024-10-27T21:59:59.999999Z");
+        Some(midnight) <- Timestamps.parse("2024-10-27T22:00:00Z");
+        Ok(3) <- autumn.create_many_or_ignore([NewDelivery(start), NewDelivery(end), NewDelivery(midnight)]);
+        Ok(2) <- autumn.query([local.equal_to(reference)]).count();
+        Ok(1) <- autumn.query([local.greater_than(start)]).count();
+        Some(prior) <- Timestamps.parse("1969-12-31T23:59:59.999999Z");
+        Ok(_) <- epoch.create(NewDelivery(prior));
+        Ok(1) <- epoch.query([Delivery.sent_at().equal_to(ReferenceTime(0 - 1))]).count();
+        Ok(1) <- epoch.query([Delivery.sent_at().less_than(ReferenceTime(0))]).count();
+        Ok(1) <- epoch.query([Delivery.sent_at().less_than(ReferenceTime())]).count()
+    } else { _ -> false };
+    true.
+
+/** Keep microseconds beyond the exact integer range of a double. Reuse
+ * the instant and day predicates with a second model's managed columns. */
+precision(pool: Pool): Bool ->
+    let deliveries = Delivery.bind(pool, "precision");
+    let places = Warehouse.bind(pool, "precision");
+    let reference = ReferenceTime(9_025_257_600_000_001_999);
+    when {
+        Some(exact) <- Timestamps.parse("2256-01-01T00:00:00.000001Z");
+        Some(later) <- Timestamps.parse("2256-01-01T00:00:00.000002Z");
+        Ok(2) <- deliveries.create_many_or_ignore([NewDelivery(exact), NewDelivery(later)]);
+        Ok(["2256-01-01T00:00:00.000001Z"]) <- deliveries.query([Delivery.sent_at().equal_to(reference)]).select(Delivery.column_sent_at());
+        Ok(1) <- deliveries.query([Delivery.sent_at().greater_than(reference)]).count();
+        Ok(created) <- places.create(NewWarehouse("a", "Dock"));
+        Some(stamp) <- Timestamps.parse(created.value.created_at);
+        Ok(1) <- places.query().filter(Warehouse.created_at().equal_to(stamp))
+            .filter(Warehouse.updated_at().date("Europe/Riga").equal_to(stamp)).count()
+    } else { _ -> false };
+    true.
+
+/** Extract the year, month and day after crossing the named zone boundary. */
+components(pool: Pool): Bool ->
+    let rows = Delivery.bind(pool, "parts");
+    let sent = Delivery.sent_at();
+    let utc = sent.date();
+    let local = sent.date("Europe/Riga");
+    when {
+        Some(end) <- Timestamps.parse("2023-12-31T21:59:59.999999Z");
+        Some(start) <- Timestamps.parse("2023-12-31T22:00:00Z");
+        Some(leap) <- Timestamps.parse("2024-02-29T22:00:00Z");
+        Ok(3) <- rows.create_many_or_ignore([NewDelivery(end), NewDelivery(start), NewDelivery(leap)]);
+        Ok(1) <- rows.query([utc.year().equal_to(2024)]).count();
+        Ok(2) <- rows.query([local.year().at_least(2024)]).count();
+        Ok(1) <- rows.query([local.year().less_than(2024)]).count();
+        Ok(2) <- rows.query([local.year().equal_to(start)]).count();
+        Ok(1) <- rows.query([utc.month().equal_to(2), utc.day().equal_to(29)]).count();
+        Ok(2) <- rows.query([local.day().equal_to(1), local.month().at_most(3)]).count();
+        Ok(1) <- rows.query([local.year().equal_to(2024), local.month().greater_than(1), local.day().not_equal_to(29)]).count();
+        Ok(1) <- rows.query([local.month().equal_to(ReferenceTime(1_711_918_799_999_999_999))]).count();
+        Ok(0) <- rows.query([Delivery.received_at().date().month().not_equal_to(1)]).count();
+        Err(_) <- rows.query([sent.date("Unknown/Zone").year().equal_to(2024)]).count()
+    } else { _ -> false };
+    true.
+
+/** Both offsets at the repeated hour map to the same local time. */
+wall_time(pool: Pool): Bool ->
+    let rows = Delivery.bind(pool, "repeated");
+    let sent = Delivery.sent_at();
+    let local = sent.time("Europe/Riga");
+    when {
+        None <- TimeOfDay(24);
+        None <- TimeOfDay(0 - 1);
+        None <- TimeOfDay(1, 60);
+        None <- TimeOfDay(1, 30, 60);
+        None <- TimeOfDay(1, 30, 0, 1_000_000);
+        Some(fold) <- TimeOfDay(3, 30);
+        Some(midnight) <- TimeOfDay(0);
+        Some(last) <- TimeOfDay(23, 59, 59, 999999);
+        Some(summer) <- Timestamps.parse("2024-10-27T03:30:00+03:00");
+        Some(winter) <- Timestamps.parse("2024-10-27T03:30:00+02:00");
+        Some(later) <- Timestamps.parse("2024-10-27T03:30:00.000001+02:00");
+        Ok(3) <- rows.create_many_or_ignore([NewDelivery(summer), NewDelivery(winter), NewDelivery(later)]);
+        Ok(2) <- rows.query([local.equal_to(fold)]).count();
+        Ok(2) <- rows.query([local.equal_to(winter)]).count();
+        Ok(1) <- rows.query([sent.equal_to(winter)]).count();
+        Ok(0) <- rows.query([sent.time().equal_to(fold)]).count();
+        Ok(1) <- rows.query([local.greater_than(fold)]).count();
+        Ok(2) <- rows.query([local.at_most(fold)]).count();
+        Ok(3) <- rows.query([local.at_least(fold)]).count();
+        Ok(0) <- rows.query([local.less_than(fold)]).count();
+        Ok(1) <- rows.query([local.not_equal_to(fold)]).count();
+        Ok(0) <- rows.query([Delivery.received_at().time().not_equal_to(fold)]).count();
+        Ok(2) <- Delivery.bind(pool, "spring").query([local.equal_to(midnight)]).count();
+        Ok(1) <- Delivery.bind(pool, "spring").query([local.equal_to(last)]).count()
+    } else { _ -> false };
+    true.
+
+/** The next microsecond after 02:59:59.999999 is 04:00 in Riga on this date. */
+spring_gap(pool: Pool): Bool ->
+    let rows = Delivery.bind(pool, "spring-gap");
+    let local = Delivery.sent_at().time("Europe/Riga");
+    let reference = ReferenceTime(1_711_846_800_000_000_000);
+    when {
+        Some(prior) <- Timestamps.parse("2024-03-31T00:59:59.999999Z");
+        Some(next) <- Timestamps.parse("2024-03-31T01:00:00Z");
+        Some(last) <- TimeOfDay(2, 59, 59, 999999);
+        Some(start) <- TimeOfDay(3);
+        Some(end) <- TimeOfDay(4);
+        Ok(2) <- rows.create_many_or_ignore([NewDelivery(prior), NewDelivery(next)]);
+        Ok(1) <- rows.query([local.equal_to(last)]).count();
+        Ok(0) <- rows.query([local.at_least(start), local.less_than(end)]).count();
+        Ok(1) <- rows.query([local.equal_to(end), local.equal_to(reference)]).count();
+        Err(_) <- rows.query([Delivery.sent_at().time("Unknown/Zone").equal_to(end)]).count()
+    } else { _ -> false };
+    true.
+
+/** A missing zone or impossible date must fail before storage. Accept a valid offset. */
+resource(url: String): Bool ->
+    let guard = BearerScope(Some("http"), Some(Hash.sha256("token")));
+    let routes = RouteSet().resource("/projects/:tenant/deliveries",
+        Delivery.crud("projects.deliveries", "Delivery", guard, Session(Some(url))));
+    let client = TestClient(routes.mount(Router()));
+    let headers = [{"authorization", "Bearer token"}];
+    let path = "/projects/http/deliveries";
+    let local = Json.encode({sent_at: "2024-03-01T12:00:00"});
+    let invalid = Json.encode({sent_at: "2023-02-29T12:00:00Z"});
+    let good = Json.encode({sent_at: "2024-03-01T00:30:45.1+02:00", received_at: Json.null()});
+    let missing = client.send(Request(path = path, method = "POST", headers = headers, body = local.to_string()));
+    let rejected = client.send(Request(path = path, method = "POST", headers = headers, body = invalid.to_string()));
+    let created = client.send(Request(path = path, method = "POST", headers = headers, body = good.to_string()));
+    when {
+        true <- missing.status_code() == 422 and rejected.status_code() == 422 and created.status_code() == 201;
+        Some(body) <- created.body_text();
+        Ok(value) <- Json.parse(body);
+        Ok(raw) <- value.get("sent_at");
+        Ok("2024-02-29T22:30:45.100000Z") <- raw.as_string();
+        Ok(identity) <- value.get("id");
+        Ok(id) <- identity.as_int()
+    } else { _ -> false };
+    let patch = Json.encode({revision: 1, received_at: "2024-03-01T14:00:00Z"});
+    let updated = client.send(Request(path = path + "/" + id.to_string(), method = "PATCH", headers = headers, body = patch.to_string()));
+    when { Some(text) <- updated.body_text() } else { _ -> false };
+    updated.status_code() == 200 and text.contains("2024-03-01T14:00:00.000000Z").
+
+/** Run against a fresh database and keep request pools actor-local. */
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    assert(write(pool));
+    assert(calendar(pool));
+    assert(relative(pool));
+    assert(boundaries(pool));
+    assert(precision(pool));
+    assert(components(pool));
+    assert(wall_time(pool));
+    assert(spring_gap(pool));
+    resource(url).
+
+assert(run());
+println("Ordered instants, calendar components, time of day, DST gaps and folds, offsets, microseconds, scoped identity cursors and HTTP validation passed").

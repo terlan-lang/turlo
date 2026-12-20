@@ -1,0 +1,98 @@
+/** Bind typed JSON actions and deferred OpenAPI descriptions to the same route. */
+module turlo.http.Endpoints.
+
+import std.core.Result.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import turlo.validation.Fields.NonblankText.
+import turlo.routing.Filters.{AccessFilter, JsonFilter, protected_json, read_input}.
+import turlo.validation.Input.{InputError, error_response}.
+import turlo.http.OpenApi.
+import turlo.http.Output.{JsonObject, JsonSuccess}.
+import turlo.http.Problems.JsonProblem.
+import turlo.routing.Routes.{Method, Route}.
+
+/** Decode one parsed JSON body. Supply deferred schema and error response builders
+ * for offline export. Keep these functions independent of live application services.
+ */
+pub struct JsonInput[T] {
+    decode: (Json) -> Result[T, InputError],
+    schema: () -> Json,
+    errors: () -> Json,
+}.
+
+/** Use the contract's decoder with ordinary Turlo JSON filters. */
+pub impl JsonFilter[T] for JsonInput[T] {
+    /** Preserve each decoding or validation error for the normal HTTP renderer. */
+    (input: JsonInput[T]) decode_input(body: Json): Result[T, InputError] ->
+        let decode = input.decode;
+        decode(body).
+}.
+
+/** Derive a decoder, required property and all input errors from a single text rule.
+ * The application maps validated text to its input type and controls normalization.
+ */
+pub type NonblankInput[T] = JsonInput[T].
+
+/** Derive the input schema and error responses from the named field. */
+pub constructor NonblankInput[T] {
+    /** Transform validated text into the application input. */
+    (field: NonblankText, build: (String) -> T): NonblankInput[T] ->
+        JsonInput[T](
+            decode = (body: Json) -> case field.read(body) {
+                Err(error) -> Err(error);
+                Ok(text) -> Ok(build(text))
+            },
+            schema = () -> field.object_schema(),
+            errors = () -> field.error_responses()
+        )
+}.
+
+/** A JSON operation with one typed request and success body. The operation callback
+ * receives the input errors and success response map. It returns an OpenAPI operation
+ * with the operation ID, that map, and any access, middleware or action errors.
+ * The framework adds the request body after this callback returns.
+ */
+pub struct JsonEndpoint[Input, Output] {
+    input: JsonInput[Input],
+    success: JsonSuccess,
+    output: JsonObject[Output],
+    operation: (Json) -> Json,
+}.
+
+/** Export the operation without executing the guard, decoder, selectors or action. */
+pub (endpoint: JsonEndpoint[Input, Output]) describe(): Json ->
+    let schema = endpoint.input.schema;
+    let errors = endpoint.input.errors;
+    let operation = endpoint.operation;
+    let responses = endpoint.success.document(errors(), endpoint.output.schema());
+    operation(responses).put("requestBody", {required: true, content: OpenApi.content(schema())}).
+
+/** Project a successful result or render the application problem with its fixed headers. */
+pub (endpoint: JsonEndpoint[Input, Output]) respond(result: Result[Output, JsonProblem]): Response ->
+    case result {
+        Err(problem) -> problem.respond();
+        Ok(body) -> endpoint.success.respond(endpoint.output.encode(body))
+    }.
+
+/** Bind a public JSON action. Malformed or invalid bodies stop before the action runs. */
+pub (endpoint: JsonEndpoint[Input, Output]) route(
+    method: Method, path: String, action: (Input) -> Result[Output, JsonProblem]
+): Route ->
+    Route(method, path, (request: Request) -> case read_input[JsonInput[Input], Input](endpoint.input, request) {
+        Err(error) -> error_response(error);
+        Ok(value) -> endpoint.respond(action(value))
+    }, () -> endpoint.describe()).
+
+/** Bind an authenticated JSON action. The guard runs before body parsing and supplies
+ * the actor. Describe its possible failures in the operation callback.
+ */
+pub (endpoint: JsonEndpoint[Input, Output]) protected_route[Guard, Actor](
+    method: Method, path: String, guard: AccessFilter[Guard, Actor],
+    action: (Actor, Input) -> Result[Output, JsonProblem]
+): Route ->
+    Route(method, path, (request: Request) ->
+        protected_json[Guard, Actor, JsonInput[Input], Input](guard, endpoint.input, request,
+            (actor: Actor, value: Input) -> endpoint.respond(action(actor, value))),
+        () -> endpoint.describe()).

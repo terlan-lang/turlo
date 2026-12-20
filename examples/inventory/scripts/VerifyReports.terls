@@ -1,0 +1,246 @@
+#!/usr/bin/env -S terlc run
+/** Exercise application-owned SQL expressions through the registered PostgreSQL verifier. */
+import inventory.Reports.{StockTotal, stock}.
+import inventory.BackupNetwork.{Depot, reachable}.
+import inventory.StockLeaders.{Leader, leaders}.
+import inventory.CatalogGaps.{Gap, gaps}.
+import inventory.StockRollup.{Rollup, rollup}.
+import inventory.StockLocations.locations.
+import inventory.ProfileDocuments.items.
+import inventory.CatalogCoverage.{coverage, current_labels, placements, Coverage, CurrentLabel, Placement}.
+import std.core.{Error, Option, Result}.
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.io.Console.println.
+import std.system.Environment.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import postgres.Driver.connect.
+
+struct Document { settings: Json, notes: Option[Json] }.
+
+/** Use a targeted query to check required JSON and both kinds of null. */
+document(pool: Pool, code: String): Result[Option[Document], Error] ->
+    pool.sql[Document] {
+        SELECT settings, notes FROM profiles
+        WHERE project = 'documents' AND code = ${code} LIMIT 1
+    }.
+
+pool_documents(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(Some(a)) <- document(pool, "a");
+        Ok(_) <- a.settings.get("items");
+        Some(notes) <- a.notes;
+        Ok(title) <- notes.get("title");
+        Ok("Shelf") <- title.as_string();
+        Ok(Some(b)) <- document(pool, "b");
+        None <- b.notes;
+        Ok(Some(c)) <- document(pool, "c");
+        Some(value) <- c.notes;
+        true <- value.is_null();
+        Ok(None) <- document(pool, "missing")
+    } else { _ -> false };
+    true.
+
+/** Reuse the same query with changing bounds and with identical local keys across scopes. */
+verify(): Bool ->
+    when {
+        Ok([bulk, small]) <- stock("report-order", 1, "missing", 0);
+        true <- bulk == StockTotal(warehouse = "bulk", lines = 2, units = "10000000000000000000");
+        true <- small == StockTotal(warehouse = "small", lines = 1, units = "9");
+        Ok([west, main]) <- stock("gamma", 5, "missing", 0);
+        true <- west == StockTotal(warehouse = "west", lines = 2, units = "11");
+        true <- main == StockTotal(warehouse = "main", lines = 2, units = "10");
+        Ok([only]) <- stock("gamma", 5, "missing", 11);
+        true <- only == west;
+        Ok([high, exception]) <- stock("gamma", 6, "b", 0);
+        true <- high == StockTotal(warehouse = "west", lines = 1, units = "6");
+        true <- exception == StockTotal(warehouse = "main", lines = 1, units = "5");
+        Ok([north]) <- stock("alpha", 20, "Sam's bolt", 0);
+        Ok([south]) <- stock("beta", 20, "Sam's bolt", 0);
+        Ok([]) <- stock("missing", 20, "Sam's bolt", 0);
+        Ok([]) <- stock("gamma", 20, "Sam's bolt", 0)
+    } else { _ -> false };
+    north.units == "0" and south.units == "9" and north.lines == 1 and south.lines == 1.
+
+/** Verify missing, matched and filtered backups and repeated warehouse keys in different projects. */
+joined(): Bool ->
+    when {
+        Ok([a, b, _, _]) <- locations("gamma", 1);
+        true <- a.code == "a" and a.home == "Annex" and a.effective == "Annex";
+        None <- a.backup;
+        None <- a.version;
+        true <- b.code == "b" and b.home == "Central" and b.effective == "Annex";
+        Some("Annex") <- b.backup;
+        Some(1) <- b.version;
+        Ok([_, filtered, _, _]) <- locations("gamma", 2);
+        None <- filtered.backup;
+        None <- filtered.version;
+        true <- filtered.code == "b" and filtered.effective == "Central";
+        Ok([north]) <- locations("alpha", 1);
+        Ok([south]) <- locations("beta", 1)
+    } else { _ -> false };
+    north.home == "North" and south.home == "South".
+
+/** A merged key survives either missing side. NATURAL also compares revision. */
+catalog(): Bool ->
+    when {
+        Ok([a, b, c, d, e]) <- coverage("gamma");
+        Ok([current]) <- current_labels("gamma");
+        Ok([]) <- current_labels("other-catalog");
+        Ok([other]) <- coverage("other-catalog")
+    } else { _ -> false };
+    a == Coverage(code = "a", units = Some(5), label = Some("Current"))
+        and b == Coverage(code = "b", units = Some(5), label = Some("Stale"))
+        and c == Coverage(code = "c", units = Some(5), label = None)
+        and d == Coverage(code = "d", units = Some(6), label = None)
+        and e == Coverage(code = "e", units = None, label = Some("Incoming"))
+        and other == Coverage(code = "a", units = None, label = Some("Other project"))
+        and current == CurrentLabel(code = "a", label = "Current").
+
+/** A product assigned elsewhere is distinct from an unmatched catalog entry. */
+placement_grid(): Bool ->
+    when {
+        Ok([ma, mb, me, wa, wb, we]) <- placements("gamma");
+        Ok([]) <- placements("other-catalog");
+        Ok([]) <- placements("alpha")
+    } else { _ -> false };
+    ma == Placement(depot = "main", item = "a", assigned = Some(false))
+        and mb == Placement(depot = "main", item = "b", assigned = Some(true))
+        and me == Placement(depot = "main", item = "e", assigned = None)
+        and wa == Placement(depot = "west", item = "a", assigned = Some(true))
+        and wb == Placement(depot = "west", item = "b", assigned = Some(false))
+        and we == Placement(depot = "west", item = "e", assigned = None).
+
+/** Check filtering before and after grouping and missing outer join values. */
+rollups(): Bool ->
+    when {
+        Ok([main, west]) <- rollup("gamma", 5, 2);
+        Ok([empty, one]) <- rollup("gamma", 6, 1);
+        Ok([first, second]) <- rollup("gamma", 6, 2);
+        Ok([]) <- rollup("missing", 5, 1)
+    } else { _ -> false };
+    main == Rollup(depot = "main", lines = Some(2))
+        and west == Rollup(depot = "west", lines = Some(2))
+        and empty == Rollup(depot = "main", lines = None)
+        and one == Rollup(depot = "west", lines = Some(1))
+        and first == empty and second == Rollup(depot = "west", lines = None).
+
+/** Only unmatched codes survive. The same code may match in another project. */
+reconcile(): Bool ->
+    when {
+        Ok([c, d, e]) <- gaps("gamma");
+        Ok([a]) <- gaps("other-catalog");
+        Ok([]) <- gaps("missing")
+    } else { _ -> false };
+    c == Gap(code = "c") and d == Gap(code = "d") and e == Gap(code = "e") and a == Gap(code = "a").
+
+/** The table function emits label first. Decode each requested field by name. */
+struct RankedLabel { rank: Int, label: Option[String] }.
+
+labels(): Result[List[RankedLabel], Error] ->
+    sql[RankedLabel] {
+        SELECT * FROM unnest(ARRAY['main', 'west', NULL]) WITH ORDINALITY AS t(label, rank)
+        ORDER BY rank
+    }.
+
+first_label(): Result[Option[RankedLabel], Error] ->
+    sql[RankedLabel] {
+        SELECT * FROM unnest(ARRAY['main', 'west', NULL]) WITH ORDINALITY AS t(label, rank)
+        ORDER BY rank LIMIT 1
+    }.
+
+/** Exercise both row cardinalities without a snapshot of the function output. */
+function_rows(): Bool ->
+    when {
+        Ok([a, b, empty]) <- labels();
+        Ok(Some(first)) <- first_label()
+    } else { _ -> false };
+    first == a and a == RankedLabel(rank = 1, label = Some("main"))
+        and b == RankedLabel(rank = 2, label = Some("west"))
+        and empty == RankedLabel(rank = 3, label = None).
+
+/** Check per-warehouse limits, ties, missing matches and shared warehouse codes. */
+leading_products(): Bool ->
+    when {
+        Ok([main, west]) <- leaders("gamma", 5);
+        Ok([empty, one]) <- leaders("gamma", 6);
+        Ok([north]) <- leaders("alpha", 1);
+        Ok([south]) <- leaders("beta", 1);
+        Ok([]) <- leaders("missing", 1)
+    } else { _ -> false };
+    main == Leader(depot = "main", product = Some("b"), units = Some(5))
+        and west == Leader(depot = "west", product = Some("d"), units = Some(6))
+        and empty == Leader(depot = "main", product = None, units = None)
+        and one == west and north == empty
+        and south == Leader(depot = "main", product = Some("Sam's bolt"), units = Some(9)).
+
+/** The inner depots reads the later project-scoped definition before hiding it. */
+selected_depot(project: String, origin: String): Result[List[Depot], Error] ->
+    sql[Depot] {
+        WITH RECURSIVE selected AS (
+            WITH depots AS (SELECT code FROM depots WHERE code = ${origin})
+            SELECT code FROM depots
+        ), depots AS (
+            SELECT code FROM warehouses WHERE project = ${project}
+        )
+        SELECT code FROM selected
+    }.
+
+/** Exercise a cycle, an isolated warehouse, duplicate links and an absent origin. */
+backup_network(): Bool ->
+    when {
+        Ok([east, main, west]) <- reachable("network", "main");
+        Ok([south]) <- reachable("network", "south");
+        Ok([home, annex]) <- reachable("gamma", "main");
+        Ok([only]) <- reachable("gamma", "west");
+        Ok([]) <- reachable("gamma", "east");
+        Ok([selected]) <- selected_depot("network", "east");
+        Ok([]) <- selected_depot("gamma", "east")
+    } else { _ -> false };
+    selected == east and east == Depot(code = "east") and main == Depot(code = "main")
+        and west == Depot(code = "west") and south == Depot(code = "south")
+        and home == main and annex == west and only == west.
+
+/** Bound selectors preserve empty arrays, missing keys and project scope. */
+documents(): Bool ->
+    when {
+        Ok([a, b, c]) <- items("documents", "items", 1);
+        true <- a.code == "a" and a.present and a.size == Some(3);
+        Some(entry) <- a.entry;
+        Ok(label) <- entry.get("label");
+        Ok("Cup") <- label.as_string();
+        true <- a.label == Some("Cup") and a.note == Some("Shelf");
+        true <- b.present and b.size == Some(0) and b.entry == None and b.label == None and b.note == None;
+        true <- not c.present and c.size == None and c.entry == None and c.note == None;
+        Ok([last, _, _]) <- items("documents", "items", 2);
+        Some(value) <- last.entry;
+        true <- value.is_null() and last.label == None;
+        Ok([absent, _, _]) <- items("documents", "items' OR true --", 0);
+        true <- not absent.present and absent.entry == None
+    } else { _ -> false };
+    true.
+
+assert(placement_grid());
+println("Warehouse and catalog pairs preserved assigned, elsewhere and missing states");
+assert(backup_network());
+println("Recursive backup routes, cycles and project boundaries passed");
+assert(leading_products());
+println("Lateral warehouse leaders, ties and unmatched warehouses passed");
+assert(function_rows());
+println("Table function rows decoded by declared field names");
+assert(reconcile());
+println("Project-scoped catalog differences passed");
+assert(rollups());
+println("Warehouse rollups passed with scoped counts and missing groups");
+assert(catalog());
+println("Merged project and product keys, unmatched rows and revision matching passed");
+assert(documents());
+assert(pool_documents());
+println("Bound JSON keys, array positions, empty arrays, SQL NULL and JSON null passed");
+assert(joined());
+assert(verify());
+println("Scoped warehouse joins, nullable backup locations, typed PostgreSQL report projections, grouped filters, aggregate bounds and numeric ordering passed").

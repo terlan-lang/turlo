@@ -1,0 +1,93 @@
+module tasks.Http.
+
+import std.collections.Map.
+import std.core.Option.None.
+import std.core.Result.{Err, Ok}.
+import std.core.{Error, Result, String}.
+import turlo.foundation.Application.Bootstrap.
+import std.data.Json.
+import std.http.{Request, Router}.
+import tasks.Access.{ProjectAccess, ProjectEditor}.
+import tasks.Configuration.{Settings}.
+import tasks.Contracts.
+import tasks.Notes.
+import tasks.Listing.
+import tasks.Resource.
+import turlo.database.PostgresSessions.Session.
+import tasks.Store.
+import tasks.Throttle.PreviewLimit.
+import turlo.routing.RouterFilters.RouterFilters.
+import tasks.Store.{CreateTask, ReadTasks}.
+import tasks.Contracts.{TaskDraft, PreviewBody, DraftBody, CreatedBody}.
+import turlo.http.Problems.JsonProblem.
+import turlo.http.OpenApi.
+import turlo.routing.Routes.{Route, RouteSet, Get, Post}.
+
+/** Produce a preview from the normalized input. */
+preview(draft: TaskDraft): Result[PreviewBody, JsonProblem] -> Ok({title: draft.title}).
+
+/** Use only the project authorized by the access filter. */
+project_draft(editor: ProjectEditor, draft: TaskDraft): Result[DraftBody, JsonProblem] ->
+    Ok({project: editor.project, title: draft.title}).
+
+/** Pass the authorized project and validated title to storage. Hide storage diagnostics. */
+pub create_task(writer: CreateTask, editor: ProjectEditor, draft: TaskDraft): Result[CreatedBody, JsonProblem] ->
+    case writer(editor.project, draft.title) {
+        Err(_) -> Err(Contracts.storage_unavailable());
+        Ok(id) -> Ok({id: id, project: editor.project, title: draft.title})
+    }.
+
+project_prefix(): String -> "/projects/:project".
+
+public_routes(): RouteSet ->
+    RouteSet().add(Contracts.preview().route(Post, "/tasks/preview", preview).named("tasks.preview")).
+
+project_routes[Provider](settings: Settings, writer: CreateTask, reader: ReadTasks[Provider]): RouteSet ->
+    let access = ProjectAccess(settings = settings.access);
+    RouteSet()
+        .add(Contracts.draft().protected_route(Post, "/tasks/draft", access, project_draft).named("projects.tasks.draft"))
+        .add(Contracts.create().protected_route(Post, "/tasks", access, (editor: ProjectEditor, draft: TaskDraft) -> create_task(writer, editor, draft)).named("projects.tasks.create"))
+        .add(Route(Get, "/tasks", (request: Request) -> Listing.index(access, reader, request), Listing.describe).named("projects.tasks.index"))
+        .add(Contracts.note().protected_route(Post, "/notes/preview", access, Notes.preview).named("projects.notes.preview"))
+        .group("", Resource.routes(access, Session(url = settings.database_url))).
+
+pub routes_with[Provider](settings: Settings, writer: CreateTask, reader: ReadTasks[Provider]): RouteSet ->
+    public_routes().group(project_prefix(), project_routes(settings, writer, reader)).
+
+pub router_with[Provider](settings: Settings, writer: CreateTask, reader: ReadTasks[Provider]): Router ->
+    let quota = PreviewLimit(url = settings.database_url, per_minute = None);
+    assemble(settings, writer, reader, quota).
+
+assemble[Provider](settings: Settings, writer: CreateTask, reader: ReadTasks[Provider], quota: PreviewLimit): Router ->
+    let public = Router().group("", (router) -> public_routes().mount(router.filter(quota)));
+    RouteSet().group(project_prefix(), project_routes(settings, writer, reader)).mount(public).
+
+pub router(): Router -> offline_router().
+
+pub configure_router(environment: Map[String, String]): Router ->
+    let settings = Configuration.from_environment(environment);
+    let quota = PreviewLimit(url = settings.database_url, per_minute = environment.get("TURLO_PREVIEW_PER_MINUTE"));
+    assemble(settings, Store.writer(settings.database_url), Store.reader(settings.database_url), quota).
+
+pub offline_router(): Router ->
+    router_with(Configuration.parse(None, None, None), Store.writer(None), Store.reader(None)).
+
+/** Build the same route descriptions for both console discovery commands. */
+pub routes(settings: Settings): RouteSet ->
+    routes_with(settings, Store.writer(settings.database_url), Store.reader(settings.database_url)).
+
+/** Describe the tasks API without running handlers or connecting to PostgreSQL. */
+pub document(settings: Settings): Json ->
+    OpenApi.document("Tasks", "0.1.0", OpenApi.paths(Json.object(), routes(settings)), Contracts.components()).
+
+/** Return the offline API document for callers outside the CLI. */
+pub openapi(): Json -> document(Configuration.parse(None, None, None)).
+
+configure(environment: Map[String, String]): Result[Settings, Error] ->
+    Ok(Configuration.from_environment(environment)).
+
+provide(settings: Settings): Result[Settings, Error] -> Ok(settings).
+
+/** Use the server configuration parser for console commands. */
+pub bootstrap(): Bootstrap[Settings, Settings] ->
+    Bootstrap(configure, provide, routes).

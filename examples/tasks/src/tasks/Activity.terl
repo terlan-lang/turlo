@@ -1,0 +1,52 @@
+module tasks.Activity.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.Row.
+import turlo.database.PostgresSessions.query.
+import turlo.orm.PostgresRelationships.grouped.
+import postgres.Driver.Pool.
+import tasks.Records.TaskKey.
+import turlo.orm.Records.{Relationship, BatchRelationship}.
+
+/** A visible outbox event recorded by the worker. */
+pub type Activity = {event_id: Int, kind: String}.
+/** Load worker activity for scoped task keys on the owning actor. */
+pub struct TaskActivity { pool: Pool }.
+
+decode_event(row: Row): Result[Activity, Error] ->
+    when {
+        Ok(id) <- row.int("event_id");
+        Ok(kind) <- row.string("kind")
+    } else { Err(error) -> Err(error) };
+    Ok({event_id: id, kind: kind}).
+
+/** Only activity recorded by the worker is visible. Pending events stay in the outbox. */
+pub impl BatchRelationship[TaskKey, List[Activity]] for TaskActivity {
+    /** Load each task's events in ascending event order in a single scoped query. */
+    (activity: TaskActivity) load_batch(keys: List[TaskKey]): Result[List[List[Activity]], Error] ->
+        when { [_ | _] <- keys } else { _ -> Ok([]) };
+        let sql = "SELECT k.slot AS __slot, a.event_id, o.kind FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS k(item, slot) "
+            + "JOIN tasks t ON t.project = k.item->>'project' AND t.id = (k.item->>'id')::bigint "
+            + "JOIN task_activity a ON a.task_id = t.id JOIN task_outbox o ON o.id = a.event_id AND o.task_id = a.task_id "
+            + "ORDER BY k.slot DESC, a.event_id DESC";
+        when { Ok(rows) <- query(activity.pool, sql, [Json.string(Json.encode(keys).to_string())]) }
+        else { Err(error) -> Err(error) };
+        grouped(rows, keys.length(), decode_event).
+}.
+
+/** Resolve an individual task through the same visibility rules as a page. */
+pub impl Relationship[TaskKey, List[Activity]] for TaskActivity {
+    /** Return an empty list when there are no visible events. */
+    (activity: TaskActivity) load_related(key: TaskKey): Result[List[Activity], Error] ->
+        case activity.load_batch([key]) {
+            Ok([events]) -> Ok(events);
+            Err(error) -> Err(error);
+            _ -> Err(Error(InvalidActivityBatch, "Expected exactly one task activity list"))
+        }.
+}.
+
+/** A single-key load returned an inconsistent number of groups. */
+type InvalidActivityBatch.

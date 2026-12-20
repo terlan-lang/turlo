@@ -1,0 +1,38 @@
+#!/bin/sh
+# Compile the application module and public catalog into a disposable asset tree.
+set -eu
+export LC_ALL=C
+framework=$1
+compiler=$2
+fail() { echo "turlo browser: $*" >&2; exit 1; }
+for path in ui _build _build/turlo-ui db db/resources; do
+    [ ! -L "$path" ] || fail "refusing symlink $path"
+done
+[ -f ui/index.html ] && [ -f ui/Workspace.terl ] || fail 'expected ui/index.html and ui/Workspace.terl'
+[ -z "$(find ui -type l -print -quit)" ] || fail 'refusing symlinks in ui'
+mkdir -p _build
+stage=_build/.turlo-browser
+mkdir "$stage" || fail 'another browser build is running'
+cleanup() {
+    if [ -d "$stage/previous" ] && [ ! -e _build/turlo-ui ]; then mv -T "$stage/previous" _build/turlo-ui || return; fi
+    rm -r -- "$stage"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+names=
+for file in db/resources/*.model; do
+    [ ! -L "$file" ] || fail "refusing symlink $file"
+    [ -f "$file" ] || continue
+    model=${file##*/}
+    model=${model%.model}
+    case $model in ''|[!A-Z]*|*[!a-zA-Z0-9_]*) fail "invalid resource name $model" ;; esac
+    names=$names$model,
+done
+mkdir "$stage/assets"
+cp ui/index.html "$stage/assets/"
+"$compiler" emit-js ui/Workspace.terl --out-dir "$stage/assets"
+[ -f "$stage/assets/browser.Workspace.js" ] || fail 'expected module browser.Workspace in ui/Workspace.terl'
+"$compiler" run "$framework/scripts/Catalog.terls" --out-dir "$stage/run" -- "$stage/assets/catalog.json" "$names"
+cp "$framework/browser/workspace.js" "$stage/assets/index.js"
+if [ -d _build/turlo-ui ]; then mv -T _build/turlo-ui "$stage/previous"; fi
+mv -T "$stage/assets" _build/turlo-ui

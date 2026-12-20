@@ -1,0 +1,83 @@
+/** Compose plain text and typed HTML mail and submit it to a caller-selected transport. */
+module turlo_mail.Mail.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.Err.
+import std.template.Template.Html.
+import std.vm.Bytes.
+
+/** One recipient, one subject and an unencoded text body. The transport supplies the sender. */
+pub struct Letter { recipient: String, subject: String, body: String }.
+
+/** A missing recipient or subject, or an unsafe header line, prevented submission. */
+pub type InvalidHeader.
+
+/** An application-selected submission backend. Keep message content out of logs. */
+pub trait Transport[Driver] {
+    /** Validate the mailbox, encode the envelope and accept the letter or report failure.
+     * Acceptance does not guarantee delivery to the recipient.
+     */
+    (driver: Driver) submit(letter: Letter): Result[Unit, Error].
+}.
+
+/** A selectable text mail transport. Different implementations share one
+ * value type so an application can choose a driver at startup. */
+pub struct Mailer { #submit: (Letter) -> Result[Unit, Error] }.
+
+/** Bind a transport for runtime selection without submitting a letter. */
+pub transport(driver: Transport): Mailer ->
+    Mailer { #submit: (letter: Letter) -> driver.submit(letter) }.
+
+/** Keep the usual Letter.send validation and propagate the selected backend's result. */
+pub impl Transport for Mailer {
+    /** Forward one validated letter without retries. */
+    (mailer: Mailer) submit(letter: Letter): Result[Unit, Error] ->
+        let submit = mailer.#submit;
+        submit(letter).
+}.
+
+/** Reject missing or multiline headers before handing data to any transport. */
+valid_header(value: String): Bool ->
+    value.trim() != "" and [point | point <- value.codepoints(), point < 32 or point == 127].length() == 0.
+
+/** Submit once. InvalidHeader skips the transport. Backend errors propagate without retry. */
+pub (letter: Letter) send(transport: Transport): Result[Unit, Error] ->
+    if {
+        valid_header(letter.recipient) and valid_header(letter.subject) -> transport.submit(letter);
+        _ -> Err(Error(InvalidHeader, "Invalid mail header"))
+    }.
+
+/** An in-memory binary part. The transport encodes the display name and chooses the MIME type. */
+pub struct Attachment { name: String, data: Bytes }.
+
+/** A letter with a required text alternative, rendered Terlan HTML and ordered attachments. */
+pub struct Multipart { text: Letter, html: Html, attachments: List[Attachment] }.
+
+/** Add the result of a typed .terl.html template to a plain text letter. */
+pub (letter: Letter) html(fragment: Html): Multipart ->
+    Multipart(text = letter, html = fragment, attachments = []).
+
+/** Append a binary attachment without interpreting its display name as a file path. */
+pub (mail: Multipart) attach(name: String, data: Bytes): Multipart ->
+    let part = Attachment(name = name, data = data);
+    Multipart(text = mail.text, html = mail.html, attachments = mail.attachments.concat([part])).
+
+/** A provider that accepts both alternatives and the complete set of binary parts. */
+pub trait MultipartTransport[Driver] {
+    /** Validate the mailbox and encode headers, filenames, text, HTML and bytes for the provider. */
+    (driver: Driver) submit_multipart(mail: Multipart): Result[Unit, Error].
+}.
+
+/** Accept single-line display names without any path components. */
+valid_name(name: String): Bool ->
+    valid_header(name) and name != "." and name != ".." and not name.contains("/") and not name.contains("\\").
+
+/** Check all headers before submitting the complete message once. */
+pub (mail: Multipart) send(transport: MultipartTransport): Result[Unit, Error] ->
+    if {
+        valid_header(mail.text.recipient) and valid_header(mail.text.subject)
+            and [part | part <- mail.attachments, not valid_name(part.name)].length() == 0 ->
+                transport.submit_multipart(mail);
+        _ -> Err(Error(InvalidHeader, "Invalid mail header or attachment name"))
+    }.

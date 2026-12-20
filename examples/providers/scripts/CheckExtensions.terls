@@ -1,0 +1,55 @@
+#!/usr/bin/env -S terlc run
+/** Verify the dependency through a consuming application. */
+import std.collections.Map.
+import std.core.Option.Some.
+import std.core.Unit.
+import std.core.Result.{Err, Ok}.
+import std.http.Request.
+import std.io.Console.println.
+import providers.Startup.
+import turlo.orm.Factories.{Factory, Fake}.
+import turlo.orm.FixtureDefaults.FixtureDefaults.
+import turlo.orm.Temporal.ReferenceTime.
+import turlo.testing.TestClient.TestClient.
+
+/** Bind the application's sampled clock to every row in the batch. */
+visits(settings: FixtureDefaults, _seed: Int): Factory[{code: String, at: Int}] ->
+    Factory((fake: Fake) -> {code: fake.numbered("visit"), at: settings.clock.unix_milliseconds()}).
+
+run(): Bool ->
+    let environment = Map({"STATUS_LABEL", "testing"});
+    let invalid = Map({"STATUS_LABEL", "two\nlines"});
+    when {
+        Ok(rejected) <- Startup.application(invalid);
+        Err(reason) <- rejected.boot(invalid);
+        true <- reason.message == "STATUS_LABEL must fit on one line";
+        Ok(plan) <- Startup.application(environment);
+        Ok(app) <- plan.fixture_defaults((_routes) -> FixtureDefaults(ReferenceTime(42000000))).boot(environment);
+        Ok(batch) <- app.fixtures().take(visits, 2);
+        true <- batch.values == [{code: "visit1", at: 42}, {code: "visit2", at: 42}];
+        Ok(paths) <- Startup.document(app.services).get("paths");
+        Ok(_) <- paths.get("/status");
+        Ok(_) <- paths.get("/release");
+        Ok(html) <- paths.get("/about");
+        Ok(css) <- paths.get("/vendor/release/release.css");
+        true <- html.to_string().contains("text/html") and css.to_string().contains("text/css");
+        true <- app.services.value.matches("0.1.0");
+        Ok(0) <- app.dispatch("release:check", ["0.1.0"]);
+        Ok(1) <- app.dispatch("release:check", ["0.2.0"]);
+        Ok(second) <- Startup.application(environment, "0.2.0");
+        Ok(other) <- second.boot(environment);
+        true <- other.services.value.matches("0.2.0");
+        Ok(0) <- other.dispatch("release:check", ["0.2.0"]);
+        true <- TestClient(other.router()).send(Request(path = "/release")).body_text() == Some("{\"version\":\"0.2.0\"}");
+        Ok(Unit) <- other.shutdown()
+    } else { _ -> false };
+    let client = TestClient(app.router());
+    assert(client.send(Request(path = "/release")).body_text() == Some("{\"version\":\"0.1.0\"}"));
+    assert(client.send(Request(path = "/status")).header_values("cache-control") == ["no-store"]);
+    assert(client.send(Request(path = "/status")).body_text() == Some("{\"status\":\"testing\"}"));
+    assert(app.dispatch("status:show", ["invalid"]) == Ok(2));
+    assert(app.dispatch("status:show") == Ok(0));
+    app.shutdown() == Ok(Unit).
+
+assert(run());
+println("Optional dependency settings, route, document and command passed").

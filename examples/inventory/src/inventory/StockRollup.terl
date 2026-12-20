@@ -1,0 +1,24 @@
+/** Count qualifying products while retaining every warehouse in a project. */
+module inventory.StockRollup.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+
+/** Lines is absent when the warehouse has no group meeting the threshold. */
+pub struct Rollup { depot: String, lines: Option[Int] }.
+
+/** Filter products by minimum quantity before applying the warehouse line threshold. */
+pub rollup(project: String, minimum: Int, threshold: Int): Result[List[Rollup], Error] ->
+    sql[Rollup] {
+        WITH eligible AS (
+            SELECT warehouse FROM products WHERE project = ${project} AND quantity >= ${minimum}
+        ), totals(depot, lines) AS (
+            SELECT warehouse, count(*) AS n FROM eligible GROUP BY warehouse
+        )
+        SELECT w.code AS depot, ranked.lines
+        FROM warehouses w
+        LEFT JOIN (SELECT depot, lines FROM totals WHERE lines >= ${threshold}) ranked
+            ON ranked.depot = w.code
+        WHERE w.project = ${project}
+        ORDER BY w.code
+    }.

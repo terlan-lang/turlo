@@ -1,0 +1,81 @@
+#!/usr/bin/env -S terlc run
+/** Cancel only this test's blocked fetch from an independent PostgreSQL session. */
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, batch_execute, execute, query_one}.
+import std.io.Console.println.
+import std.system.Environment.
+import std.time.Clock.
+import std.vm.{Message, Process}.
+import std.vm.Process.Process.
+import turlo.database.PostgresSessions.transaction.
+import turlo.database.PostgresStreams.stream.
+import turlo.orm.QueryEvents.QueryEvents.
+
+type UnexpectedStream.
+struct Cancel { url: String, backend: Int, reply: Process[Bool] }.
+
+/** Observe an active FETCH waiting inside pg_sleep before issuing cancellation. */
+interrupt(pool: Pool, backend: Int, tries: Int): Bool ->
+    when { true <- tries > 0 } else { _ -> false };
+    let sql = "SELECT pg_cancel_backend(pid) AS sent FROM pg_stat_activity WHERE pid = $1::int"
+        + " AND datname = current_database() AND state = 'active' AND wait_event = 'PgSleep'"
+        + " AND query LIKE 'FETCH FORWARD 1 FROM \"turlo_stream_%'";
+    case query_one(pool, sql, [Json.int(backend)]) {
+        Ok(Some(row)) -> row.bool("sent") == Ok(true);
+        Ok(_) -> let _delay = Clock.sleep_ms(25);
+            interrupt(pool, backend, tries - 1);
+        Err(reason) -> _ <- println(reason.message); false
+    }.
+
+pub spawn_816(): Unit ->
+    let target = Message.unwrap[Cancel](Process.receive[Cancel]());
+    let sent = case connect(target.url) { Ok(pool) -> interrupt(pool, target.backend, 180); _ -> false };
+    Process.send[Bool](target.reply, Message.wrap[Bool](sent)).
+
+unexpected(item: Json): Result[Bool, Error] ->
+    Err(Error(UnexpectedStream, "Cancelled fetch delivered a record")).
+
+/** A bounded timeout protects the test if the observer fails to signal. */
+blocked(connection: Connection, url: String, expected: Int): Result[Int, Error] ->
+    when {
+        Ok(_) <- batch_execute(connection, "SET LOCAL statement_timeout = '8s'");
+        Ok(1) <- execute(connection, "INSERT INTO warehouses(project, code, display_name) VALUES ('cancel-test','one','Pending')", []);
+        Ok(Some(row)) <- query_one(connection, "SELECT pg_backend_pid()::bigint AS backend", []);
+        Ok(backend) <- row.int("backend");
+        true <- backend == expected
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(UnexpectedStream, "Missing test backend")) };
+    let worker = Process.entry[Cancel](816).spawn();
+    let command = Cancel(url = url, backend = backend, reply = Process.current[Bool]());
+    _ <- Process.send[Cancel](worker, Message.wrap[Cancel](command));
+    let result = stream(connection, QueryEvents(), "SELECT 1 AS n FROM pg_sleep(12)", [], "entry.n", 8, unexpected);
+    when { true <- Message.unwrap[Bool](Process.receive[Bool]()) }
+    else { _ -> Err(Error(UnexpectedStream, "Observer missed the blocked fetch")) };
+    result.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    when {
+        Ok(Some(start)) <- query_one(pool, "SELECT pg_backend_pid()::bigint AS backend", []);
+        Ok(backend) <- start.int("backend");
+        Err(reason) <- transaction[Int](pool, (connection) -> blocked(connection, url, backend));
+        true <- reason.message.contains("canceling statement due to user request") or failed(reason.message);
+        Ok(Some(row)) <- query_one(pool, "SELECT count(*) AS stored FROM warehouses WHERE project = 'cancel-test'", []);
+        Ok(0) <- row.int("stored");
+        Ok(Some(cursors)) <- query_one(pool, "SELECT pg_backend_pid()::bigint AS backend, count(*) AS active FROM pg_cursors WHERE name LIKE 'turlo_stream_%'", []);
+        Ok(reused) <- cursors.int("backend");
+        true <- reused == backend;
+        Ok(0) <- cursors.int("active")
+    } else { _ -> false };
+    true.
+
+failed(message: String): Bool ->
+    _ <- println(message);
+    false.
+
+assert(run());
+println("External cancellation interrupted an active FETCH, preserved the error and rolled back the pending insert").

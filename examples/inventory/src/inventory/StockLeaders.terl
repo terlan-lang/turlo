@@ -1,0 +1,24 @@
+/** Compare the best-stocked products across warehouses in one project. */
+module inventory.StockLeaders.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+
+/** Both product fields are absent when no product meets the minimum. */
+pub struct Leader { depot: String, product: Option[String], units: Option[Int] }.
+
+/** Keep every warehouse and break quantity ties by ascending product code. */
+pub leaders(project: String, minimum: Int): Result[List[Leader], Error] ->
+    sql[Leader] {
+        SELECT w.code AS depot, best.code AS product, best.quantity AS units
+        FROM warehouses w
+        LEFT JOIN LATERAL (
+            SELECT p.code, p.quantity
+            FROM products p
+            WHERE p.project = w.project AND p.warehouse = w.code AND p.quantity >= ${minimum}
+            ORDER BY p.quantity DESC, p.code
+            LIMIT 1
+        ) best ON true
+        WHERE w.project = ${project}
+        ORDER BY w.code
+    }.

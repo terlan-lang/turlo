@@ -1,0 +1,69 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.http.{Request, Response}.
+import std.http.Router.{Continue, Respond, run_request_pipeline, run_response_pipeline}.
+import std.io.Console.println.
+import middleware.Http.{RequiredHeader, ResponseLabel}.
+import turlo.routing.Middleware.{RequestFilter, ResponseFilter}.
+import std.service.Context.{RequestContext, Source, Trace}.
+
+let first = RequiredHeader(name = "X-First", value = "first", status = 401);
+let second = RequiredHeader(name = "X-Second", value = "second", status = 403);
+let empty = Request();
+assert(empty.context() == None);
+let identity = RequestContext(request_id = "fixture", connection_id = "fixture-connection",
+    route_id = "/fixture", handler_id = "fixture.handler", release_id = "test", actor_id = None,
+    source = Source(module_name = "fixture", function_name = "handler", file = "fixture.terl", line = 1),
+    trace = Some(Trace(trace_id = "11111111111111111111111111111111", parent_span_id = "2222222222222222", sampled = true)));
+let contextual = Request().with_context(identity);
+assert(identity.deadline == None);
+assert(contextual.context() == Some(identity));
+assert(empty.context() == None);
+let partial = Request(headers = [{"X-FIRST", "first"}]);
+let accepted = Request(headers = [{"X-First", "first"}, {"X-Second", "second"}]);
+assert(case first.inspect(empty) { Respond(response) -> response.status_code() == 401; _ -> false });
+assert(first.inspect(partial) == Continue);
+assert(case second.inspect(partial) { Respond(response) -> response.status_code() == 403; _ -> false });
+assert(second.inspect(accepted) == Continue);
+
+let filters = [(request: Request) -> first.inspect(request), (request: Request) -> second.inspect(request)];
+assert(case run_request_pipeline(filters, empty) {
+    Respond(response) -> response.status_code() == 401 and response.body_text() == Some("{\"error\":\"X-First\"}");
+    _ -> false
+});
+assert(case run_request_pipeline(filters, partial) {
+    Respond(response) -> response.status_code() == 403 and response.body_text() == Some("{\"error\":\"X-Second\"}");
+    _ -> false
+});
+assert(run_request_pipeline(filters, accepted) == Continue);
+assert(case run_request_pipeline(filters, empty) { Respond(response) -> response.status_code() == 401; _ -> false });
+
+let outer = ResponseLabel(value = "outer");
+let inner = ResponseLabel(value = "inner");
+let response_filters = [
+    (request: Request, response: Response) -> outer.transform(request, response),
+    (request: Request, response: Response) -> inner.transform(request, response),
+];
+let result = run_response_pipeline(response_filters, accepted, Response().json({accepted: true}).with_status(201));
+assert(result.status_code() == 201);
+assert(result.content_type() == "application/json; charset=utf-8");
+assert(result.body_text() == Some("{\"accepted\":true}"));
+assert(result.header_values("x-filter-order") == ["inner", "outer"]);
+assert(result.header_values("X-Content-Type-Options") == ["nosniff"]);
+assert(result.header_values("missing") == []);
+assert(Response.file("missing-file").body_text() == None);
+assert(Response.stream(["one", "two"]).body_text() == None);
+
+let metadata = Request(method = "POST", path = "/items/42", params = [{"id", "42"}],
+    query_string = "page=2", headers = [{"COOKIE", "session=first"}, {"Cookie", "session=second"}, {"X-Value", "a"}, {"x-value", "b"}], body = "payload");
+assert(metadata.method() == "POST" and metadata.path() == "/items/42");
+assert(metadata.param("id") == Some("42") and metadata.query("page") == Some("2"));
+assert(metadata.header("X-VALUE") == Some("b"));
+assert(metadata.cookie("session") == Some("first"));
+assert(metadata.body_text() == "payload" and metadata.body_file_path() == "");
+let attributed = metadata.with_context(identity);
+assert(attributed.context() == Some(identity) and metadata.context() == None);
+assert(attributed.method() == "POST" and attributed.body_text() == "payload"
+    and attributed.param("id") == Some("42") and attributed.header("X-VALUE") == Some("b"));
+assert(empty.method() == "GET" and empty.path() == "/" and empty.header("X-First") == None);
+println("In-memory requests, isolated filters, pipeline order, and response inspection passed").

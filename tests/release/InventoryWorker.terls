@@ -1,0 +1,92 @@
+#!/usr/bin/env -S terlc run
+/** Rehearse a delayed stock notice, a channel outage and recovery across a framework upgrade. */
+import inventory.{Database, Widget}.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, execute, query_one}.
+import std.io.Console.println.
+import std.system.{Arguments, Environment}.
+import std.time.Clock.
+import turlo.queue.{PostgresJobs, Queue}.
+import turlo.runtime.Work.
+import turlo.queue.PostgresJobs.Jobs.
+import turlo.queue.Queue.{Idle, Quarantined, Processed}.
+import turlo.runtime.Work.Budget.
+import turlo_notifications.Delivery.
+import turlo_notifications.Delivery.{Channels, Submission}.
+import turlo_notifications.Notifications.Notice.
+
+struct Inbox { available: Bool }.
+type Offline.
+
+impl Channels for Inbox {
+    (target: Inbox) allows(connection: Connection, item: Submission): Result[Bool, Error] ->
+        Ok(item.channel == "inbox" and item.notice.recipient == "demo" and item.notice.topic == "inventory").
+
+    (target: Inbox) deliver(connection: Connection, item: Submission, budget: Budget): Result[Unit, Error] ->
+        when { true <- target.available and budget.active() } else { _ -> Err(Error(Offline, "Inbox unavailable")) };
+        case execute(connection, "INSERT INTO stock_notices VALUES ($1,$2)", [Json.encode(item.key), Json.encode(item.notice.body)]) {
+            Ok(_) -> Ok(Unit);
+            Err(reason) -> Err(reason)
+        }.
+}.
+
+prepare(pool: Pool, jobs: Jobs): Bool ->
+    when {
+        Ok(None) <- Widget.bind(pool, "other").find("w1");
+        Ok(Some(record)) <- Widget.bind(pool, "demo").find("w1");
+        true <- record.revision == 3 and record.value.quantity == 9;
+        Ok(worker) <- Queue.worker(1, 0);
+        Ok(policy) <- Queue.retry_policy(1, 0);
+        Ok(budget) <- Work.within_ms(30000)
+    } else { _ -> false };
+    let notice = Notice(recipient = record.value.project, topic = "inventory", event_id = "w1:3",
+        title = "Stock updated", body = record.value.quantity.to_string());
+    let source = jobs.consumer(Delivery.handler(Inbox(available = false)), policy);
+    when {
+        Ok(_) <- notice.queue(jobs, ["inbox"], 1000);
+        Ok(Idle) <- worker.once(source, budget)
+    } else { _ -> false };
+    let _wait = Clock.sleep_ms(1100);
+    when {
+        Ok(Quarantined) <- worker.once(source, budget);
+        Ok(Some(_)) <- jobs.failed_after(0);
+        Ok(None) <- query_one(pool, "SELECT * FROM public.turlo_notification_receipts", [])
+    } else { _ -> false };
+    true.
+
+recover(pool: Pool, jobs: Jobs): Bool ->
+    when {
+        Ok(Some(job)) <- jobs.failed_after(0);
+        Ok(true) <- jobs.replay(job.id);
+        Ok(worker) <- Queue.worker(1, 0);
+        Ok(policy) <- Queue.retry_policy(1, 0);
+        Ok(budget) <- Work.within_ms(30000)
+    } else { _ -> false };
+    let source = jobs.consumer(Delivery.handler(Inbox(available = true)), policy);
+    when {
+        Ok(Processed) <- worker.once(source, budget);
+        Ok(Idle) <- worker.once(source, budget);
+        Ok(None) <- jobs.failed_after(0);
+        Ok(Some(row)) <- query_one(pool, "SELECT count(*) AS n FROM stock_notices JOIN public.turlo_notification_receipts USING(delivery_key) WHERE accepted AND body='9'", []);
+        Ok(1) <- row.int("n")
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- Database.connect_default(url);
+        Ok(jobs) <- PostgresJobs.named(pool, "inventory")
+    } else { _ -> false };
+    case Arguments.get(0) {
+        Some("prepare") -> prepare(pool, jobs);
+        Some("recover") -> recover(pool, jobs);
+        _ -> false
+    }.
+
+assert(run());
+println("Inventory worker stage passed").

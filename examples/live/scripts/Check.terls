@@ -1,0 +1,80 @@
+#!/usr/bin/env -S terlc run
+/** Exercise the same HTTP session store and opaque links as the browser. */
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.io.Console.println.
+import std.system.{Arguments, Process}.
+import std.time.Clock.
+
+struct Reply { status: String, headers: String, body: String }.
+
+between(text: String, start: String, end: String): String ->
+    when { Some({_, rest}) <- text.split_once(start); Some({value, _}) <- rest.split_once(end) }
+    else { _ -> "" };
+    value.
+
+fetch(url: String, cookie: String, method: String, proof: String): Reply ->
+    when {
+        Ok(output) <- Process.command("curl").with_arguments([
+            "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "10",
+            "--request", method, "--header", "Cookie: " + cookie, "--header", "X-XSRF-TOKEN: " + proof,
+            "--dump-header", "-", "--write-out", "\nHTTP %{http_code}", url
+        ]).with_timeout_ms(15000).run();
+        0 <- output.status;
+        Some({headers, payload}) <- output.stdout.split_once("\r\n\r\n");
+        Some({body, status}) <- payload.split_once("\nHTTP ")
+    } else { _ -> Reply(status = "failed", headers = "", body = "") };
+    Reply(status = status, headers = headers, body = body).
+
+deplete(url: String, cookie: String, proof: String, count: Int): Bool ->
+    let reply = fetch(url, cookie, "POST", proof);
+    if {
+        count == 0 -> reply.status == "409" and reply.body == "{\"error\":\"sold_out\"}";
+        reply.status == "200" -> deplete(url, cookie, proof, count - 1);
+        _ -> false
+    }.
+
+check(base: String): Bool ->
+    let input = fetch(base + "/product?title=%3Cb%3E%7B%7B3%2B4%7D%7D%3C%2Fb%3E", "", "GET", "");
+    assert(input.body.contains("<h1 ng-non-bindable=\"\">&lt;b&gt;{{3+4}}&lt;&#47;b&gt;</h1>"));
+    let first = fetch(base + "/product", "", "GET", "");
+    let html = first.body;
+    assert(first.status == "200" and first.headers.contains("text/html; charset=utf-8"));
+    assert(first.headers.contains("private, no-store"));
+    assert(html.contains("Blue&#32;mug") and html.contains("Stoneware,")
+        and html.contains("ng-app") and html.contains("ng-cloak")
+        and html.contains("ng-model=\"compact\"") and html.contains("ng-hide=\"compact\"")
+        and html.contains("src=\"/static/js/static/index.js\""));
+    let one = "terlan_session=" + between(first.headers, "terlan_session=", ";");
+    let two = "terlan_session=" + between(input.headers, "terlan_session=", ";");
+    let proof = between(first.headers, "XSRF-TOKEN=", ";");
+    let other = between(input.headers, "XSRF-TOKEN=", ";");
+    assert(one != two and proof != "" and other != "" and proof != other);
+    let stock = base + between(html, "ng-get=\"", "\"");
+    let reserve = base + between(html, "ng-post=\"", "\"");
+    assert(stock.starts_with(base + "/_turlo/events/") and reserve.starts_with(base + "/_turlo/events/"));
+    assert(stock != reserve);
+    assert(not stock.contains("check_stock") and not reserve.contains("reserve"));
+    assert(fetch(stock, one, "GET", "").body == "{\"quantity\":7}");
+    assert(fetch(reserve, one, "GET", "").status == "403");
+    assert(fetch(stock, one, "POST", proof).status == "403");
+    assert(fetch(reserve, one, "POST", "").status == "403");
+    assert(fetch(reserve + "X", one, "POST", proof).status == "403");
+    assert(fetch(stock, two, "GET", "").status == "403");
+    assert(fetch(reserve, two, "POST", other).status == "403");
+    assert(fetch(reserve, one, "POST", other).status == "403");
+    assert(fetch(stock, one, "GET", "").body == "{\"quantity\":7}");
+    assert(fetch(reserve + "?code=other", one, "POST", proof).body == "{\"reserved\":true}");
+    assert(fetch(stock, one, "GET", "").body == "{\"quantity\":6}");
+    _ <- Clock.sleep_ms(5100);
+    assert(fetch(stock, one, "GET", "").status == "403");
+    assert(fetch(reserve, one, "POST", proof).status == "403");
+    let renewed = fetch(base + "/product", one, "GET", "");
+    let next = base + between(renewed.body, "ng-get=\"", "\"");
+    let write = base + between(renewed.body, "ng-post=\"", "\"");
+    assert(fetch(next, one, "GET", "").body == "{\"quantity\":6}");
+    assert(deplete(write, one, proof, 6));
+    fetch(next, one, "GET", "").body == "{\"quantity\":0}".
+
+assert(case Arguments.get(0) { Some(base) -> check(base); None -> false });
+println("Product card, opaque GET and POST, CSRF, session isolation, bound key, expiry and sold-out response passed").

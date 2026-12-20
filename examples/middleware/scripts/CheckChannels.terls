@@ -1,0 +1,48 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.data.Json.
+import std.io.Console.println.
+import std.system.{Arguments, Process}.
+
+first_event(lines: List[String]): Json ->
+    case lines {
+        [] -> Json.null();
+        [line | rest] -> case line.split_once("data: ") {
+            Some({"", data}) -> case Json.parse(data) { Ok(event) -> event; Err(_) -> Json.null() };
+            _ -> first_event(rest)
+        }
+    }.
+
+fetch(base: String, topic: String): Json ->
+    when { Ok(output) <- Process.command("curl").with_arguments([
+        "--disable", "--silent", "--show-error", "--fail", "--noproxy", "*",
+        "--max-time", "1", base + "/live/feed/" + topic
+    ]).with_timeout_ms(3000).run(); true <- output.status == 28 }
+    else { _ -> Json.null() };
+    first_event(output.stdout.split("\n")).
+
+text(value: Json, name: String): String ->
+    when { Ok(field) <- value.get(name); Ok(text) <- field.as_string() }
+    else { _ -> "" };
+    text.
+
+valid(value: Json, topic: String): Bool ->
+    text(value, "topic") == topic and text(value, "label") == "updates"
+        and text(value, "message") == "event" and text(value, "route") == "/live/feed/:topic"
+        and text(value, "request_id") != ""
+        and (case value.get("cancelled") { Ok(field) -> field.as_bool() == Ok(false); _ -> false })
+        and (case value.get("ambient") { Ok(field) -> field.as_bool() == Ok(true); _ -> false })
+        and (case value.get("has_deadline") { Ok(field) -> field.as_bool() == Ok(true); _ -> false }).
+
+assert(case Arguments.get(0) {
+    Some(base) ->
+        let first = fetch(base, "news");
+        let second = fetch(base, "builds");
+        valid(first, "news") and valid(second, "builds")
+            and text(first, "request_id") != text(second, "request_id");
+    None -> false
+});
+println("Per-request channel factories preserve captured context across suspension and isolate connections").

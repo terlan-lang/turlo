@@ -1,0 +1,343 @@
+#!/usr/bin/env -S terlc run
+/** Check forward eager paths, optional intermediates and query counts in PostgreSQL. */
+import inventory.{Reservation, Product, Warehouse}.
+import inventory.Product.ProductDescending.
+import inventory.Reservation.ReservationDescending.
+import inventory.Reservation.ReservationRelations.
+import inventory.Warehouse.WarehouseChange.
+import postgres.Driver.connect.
+import std.core.{Unit, Error, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.http.Request.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.PathExtensions.PathStep.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Write a single line per completed statement with its placeholder count. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** The trace contains one line for each SQL statement plus a trailing newline. */
+reads(path: String, expected: Int): Bool ->
+    when { Ok(sql) <- File.read_text(path) } else { _ -> false };
+    sql.split("\n").length() == expected + 1.
+
+/** Two references to one product must keep their original slots across both steps. */
+forward(pool: Pool, trace: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = trace));
+    let reservations = Reservation.bind(pool, "path-a").observing(events);
+    let path = Reservation.product_path().through(Product.warehouse_path());
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(past) <- Pagination().read(Request(query_string = "page=2"));
+        false <- File.exists(trace);
+        Ok(result) <- reservations.query().fetch_path(page, path);
+        [a, b, c, d] <- result.body().data;
+        true <- reads(trace, 3) and result.body().total == 4;
+        Some(first) <- a.related;
+        None <- b.related;
+        Some(other) <- c.related;
+        Some(repeated) <- d.related;
+        Some(north) <- first.related;
+        Some(west) <- other.related;
+        true <- a.record.key.code == "a" and b.record.key.code == "b" and c.record.key.code == "c" and d.record.key.code == "d";
+        true <- first.record.key.code == "one" and other.record.key.code == "two" and repeated == first;
+        true <- north.value.label == "North" and west.value.label == "Annex";
+        Ok(empty) <- reservations.query().fetch_path(past, path);
+        true <- empty.body().data == [] and empty.body().total == 4 and reads(trace, 4);
+        Ok([missing]) <- reservations.load_path([b.record], path);
+        None <- missing.related;
+        Ok([]) <- reservations.load_path([], path);
+        true <- reads(trace, 4);
+        Ok([x, y, z]) <- reservations.load_path([d.record, b.record, d.record], path);
+        true <- x.related == d.related and y.related == None and z.related == x.related and reads(trace, 6);
+        Ok(beta) <- Reservation.bind(pool, "path-b").query().fetch_path(page, path);
+        [outside] <- beta.body().data;
+        Some(product) <- outside.related;
+        Some(place) <- product.related;
+        Ok([foreign]) <- reservations.load_path([outside.record], path)
+    } else { _ -> false };
+    place.value.label == "South" and foreign.related == None and reads(trace, 7).
+
+/** A missing link is different from a link we have never requested. */
+extend(pool: Pool, trace: String): Bool ->
+    let reservations = Reservation.bind(pool, "path-a").observing(QueryEvents().listen(Capture(path = trace)));
+    let selected = Reservation.product_link([Product.by_quantity(4)]);
+    let path = Product.warehouse_path();
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- reservations.query().include([selected]).fetch(page);
+        [a, b, c, d] <- result.body().data;
+        true <- reads(trace, 2);
+        Ok(beta) <- Reservation.bind(pool, "path-b").query().include([selected]).fetch(page);
+        [outside] <- beta.body().data;
+        Some(_) <- outside.product;
+        Ok([]) <- reservations.extend_product([], path);
+        Ok([missing, excluded, foreign]) <- reservations.extend_product([b, c, outside], path);
+        true <- missing.related == None and excluded.related == None and foreign.related == None and reads(trace, 2);
+        Ok([first, gap, last, copy]) <- reservations.extend_product([a, c, d, a], path);
+        Some(product) <- first.related;
+        Some(north) <- product.related;
+        true <- north.value.label == "North" and gap.related == None and last.related == first.related and copy == first and reads(trace, 3);
+        Ok([kept, loaded, skipped]) <- reservations.extend_product([a, ReservationRelations(c.record), c],
+            Product.warehouse_path([Warehouse.by_label("Annex")]));
+        Some(one) <- kept.related;
+        None <- one.related;
+        Some(two) <- loaded.related;
+        Some(west) <- two.related
+    } else { _ -> false };
+    west.value.label == "Annex" and skipped.related == None and reads(trace, 5).
+
+/** Stop after an excluded step and preserve parents when only the leaf is filtered. */
+filtered(pool: Pool, trace: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = trace));
+    let query = Reservation.bind(pool, "path-a").observing(events).query();
+    let empty = Reservation.product_path([Product.by_quantity(99)]).through(Product.warehouse_path());
+    let path = Reservation.product_path([Product.by_quantity(4)]).through(Product.backup_path([Warehouse.by_label("North")]));
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(excluded) <- query.fetch_path(page, empty);
+        [a, b, c, d] <- excluded.body().data;
+        true <- a.related == None and b.related == None and c.related == None and d.related == None and reads(trace, 2);
+        Ok(result) <- query.fetch_path(page, path);
+        [one, missing, two, repeated] <- result.body().data;
+        Some(product) <- one.related;
+        None <- product.related;
+        true <- missing.related == None and two.related == None and repeated.related == one.related;
+        true <- reads(trace, 5);
+        Ok(sql) <- File.read_text(trace);
+        true <- sql.contains("quantity IS NOT DISTINCT FROM $3") and sql.contains("display_name IS NOT DISTINCT FROM $3") and not sql.contains("North");
+        Ok(backup) <- query.fetch_path(page, Reservation.product_path().through(Product.backup_path()));
+        [first, _, third, _] <- backup.body().data;
+        Some(has_backup) <- first.related;
+        Some(west) <- has_backup.related;
+        Some(no_backup) <- third.related
+    } else { _ -> false };
+    no_backup.related == None and west.value.label == "Annex" and reads(trace, 8).
+
+/** Measure duplicate references, nullable keys and all six count comparisons. */
+thresholds(pool: Pool, trace: String): Bool ->
+    let products = Product.bind(pool, "path-a").observing(QueryEvents().listen(Capture(path = trace))).query();
+    let code = Product.field_code();
+    let names = Product.column_code();
+    let matches = code.matches_in(Reservation.field_product().values());
+    let partial = code.matches_in(Reservation.field_product().values([Reservation.by_code("d")]));
+    when {
+        false <- File.exists(trace);
+        Ok(["one"]) <- products.filter(matches.equal_to(2)).select(names);
+        Ok(["two"]) <- products.filter(matches.not_equal_to(2)).select(names);
+        Ok(["two"]) <- products.filter(matches.less_than(2)).select(names);
+        Ok(["two"]) <- products.filter(matches.at_most(1)).select(names);
+        Ok(["one"]) <- products.filter(matches.greater_than(1)).select(names);
+        Ok(["one"]) <- products.filter(matches.at_least(2)).select(names);
+        Ok(2) <- products.filter(matches.any()).count();
+        Ok(0) <- products.filter(matches.none()).count();
+        Ok(["one"]) <- products.filter(partial.any()).select(names);
+        Ok(["two"]) <- products.filter(partial.none()).select(names);
+        Ok(2) <- products.filter(partial.equal_to(0).or_where(Product.by_code("one"))).count();
+        Ok(1) <- products.filter(partial.at_most(0)).count();
+        Ok(1) <- products.filter(partial.less_than(1)).count();
+        Ok(1) <- products.filter(partial.not_equal_to(0)).count();
+        Ok(1) <- products.filter(partial.at_least(1)).count();
+        Ok(1) <- products.filter(partial.greater_than(0)).count();
+        Ok(2) <- products.filter(matches.greater_than(-1)).count();
+        Ok(sql) <- File.read_text(trace)
+    } else { _ -> false };
+    reads(trace, 17) and sql.contains("NOT EXISTS") and sql.contains("SELECT count(*) FROM (SELECT product AS __value")
+        and not sql.contains("path-a").
+
+/** Test absence of a full path separately from a missing final link on an existing intermediate. */
+traversal(pool: Pool, trace: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = trace));
+    let reservations = Reservation.bind(pool, "path-a").observing(events).query();
+    let codes = Reservation.column_code();
+    let stores = Warehouse.bind(pool, "path-a").observing(events).query();
+    let depots = Warehouse.column_depot();
+    let annex = Product.has_backup([Warehouse.by_label("Annex")]);
+    let repeated = Product.field_code().matches_in(Reservation.field_product().values([Reservation.by_code("a")
+        .or_where(Reservation.by_code("d")).or_where(Reservation.by_project("path-b"))])).at_least(2);
+    let locations = Warehouse.field_depot().matches_in(Product.field_warehouse().values([repeated]));
+    let backup = Warehouse.field_depot().matches_in(Product.field_backup().values());
+    when {
+        Ok(["a", "d"]) <- reservations.filter(Reservation.has_product([annex])).select(codes);
+        Ok(["b", "c"]) <- reservations.filter(Reservation.without_product([annex])).select(codes);
+        Ok(["c"]) <- reservations.filter(Reservation.has_product([Product.without_backup()])).select(codes);
+        Ok(["b"]) <- reservations.filter(Reservation.without_product()).select(codes);
+        Ok(["a", "b", "d"]) <- reservations.filter(Reservation.has_product([annex]).or_where(Reservation.without_product())).select(codes);
+        Ok(["a", "b", "c"]) <- reservations.filter(Reservation.by_code("a").or_where(Reservation.without_product([annex]))).select(codes);
+        Ok(["a", "d"]) <- reservations.filter(Reservation.has_product([repeated])).select(codes);
+        Ok(["main"]) <- stores.filter(Warehouse.by_label("North")).filter(locations.any()).select(depots);
+        Ok(["west"]) <- stores.filter(locations.none()).select(depots);
+        Ok(["main"]) <- stores.filter(backup.none()).select(depots);
+        Ok(["west"]) <- stores.filter(backup.any()).select(depots);
+        Ok(2) <- stores.filter(backup.none().or_where(locations.none())).count();
+        Ok(sql) <- File.read_text(trace)
+    } else { _ -> false };
+    reads(trace, 12) and sql.contains("6 SELECT") and sql.contains(">= $6")
+        and not sql.contains("path-b") and not sql.contains("Annex") and not sql.contains("North").
+
+/** Pick the first matching child by ordered fields, with the key breaking ties. */
+one_of_many(pool: Pool, trace: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = trace));
+    let products = Product.bind(pool, "gamma").observing(events).query();
+    let main = {tenant: "gamma", depot: "main"};
+    let west = {tenant: "gamma", depot: "west"};
+    let foreign = {tenant: "alpha", depot: "main"};
+    let keys = [main, west, foreign, main, {tenant: "gamma", depot: "absent"}];
+    let best = products.order_by_quantity(true).via_warehouse();
+    when {
+        Ok([]) <- best.first([]);
+        false <- File.exists(trace);
+        Ok([Some(b), Some(d), None, Some(copy), None]) <- best.first(keys);
+        true <- b.key.code == "b" and d.key.code == "d" and copy == b and reads(trace, 1);
+        Ok(Some(c)) <- products.order_by_quantity(true).order_by(ProductDescending).via_warehouse().find(main);
+        true <- c.key.code == "c";
+        Ok(Some(a)) <- products.order_by_quantity().via_warehouse().find(west);
+        true <- a.key.code == "a";
+        Ok([None, Some(filtered)]) <- products.filter(Product.field_quantity().greater_than(5)).via_warehouse().first([main, west]);
+        true <- filtered == d;
+        Ok([None, Some(backup)]) <- products.via_backup().first([main, west]);
+        true <- backup == b;
+        Ok(log) <- File.read_text(trace)
+    } else { _ -> false };
+    reads(trace, 5) and log.contains("PARTITION BY k.slot ORDER BY s.quantity DESC, s.code ASC")
+        and log.contains("__position -") and not log.contains("gamma").
+
+/** Keep terminal ordering across all intermediate matches, including duplicate parent slots. */
+via(pool: Pool, trace: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = trace));
+    let reservations = Reservation.bind(pool, "through").observing(events).query();
+    let main = {tenant: "through", depot: "main"};
+    let west = {tenant: "through", depot: "west"};
+    let keys = [main, {tenant: "path-a", depot: "main"}, west, main, {tenant: "through", depot: "missing"}];
+    let chain = reservations.via_product().through(Product.from_warehouse());
+    let latest = reservations.order_by(ReservationDescending).via_product().through(Product.from_warehouse());
+    let filtered = reservations.filter(Reservation.by_code("b")).via_product()
+        .through(Product.from_warehouse([Product.by_code("one")]));
+    when {
+        Ok([]) <- chain.all([]);
+        false <- File.exists(trace);
+        Ok([[a, b, d], [], [c], copy, []]) <- chain.all(keys);
+        true <- a.key.code == "a" and b.key.code == "b" and c.key.code == "c" and d.key.code == "d" and copy == [a, b, d];
+        true <- reads(trace, 1);
+        Ok([Some(pick), None, Some(only), Some(repeat), None]) <- latest.first(keys);
+        true <- pick == d and only == c and repeat == d and reads(trace, 2);
+        Ok(window) <- Pagination(1).page(2);
+        Ok([[second], [], [], [duplicate], []]) <- chain.page(keys, window);
+        true <- second == b and duplicate == b and reads(trace, 3);
+        Ok(Some(found)) <- filtered.find(main);
+        true <- found == b;
+        Ok([[], [left, right]]) <- reservations.via_product().through(Product.from_backup()).all([main, west]);
+        true <- left == b and right == d;
+        Ok(log) <- File.read_text(trace)
+    } else { _ -> false };
+    reads(trace, 5) and log.contains("6 SELECT") and log.contains("code IS NOT DISTINCT FROM $3")
+        and log.contains("code IS NOT DISTINCT FROM $4") and not log.contains("path-a") and not log.contains("through").
+
+/** Continue from two loaded levels, preserving filters, duplicates and gaps. */
+resume(pool: Pool, trace: String): Bool ->
+    let reservations = Reservation.bind(pool, "path-a");
+    let observed = reservations.observing(QueryEvents().listen(Capture(path = trace)));
+    let first = Reservation.product_path();
+    let warehouse = Product.warehouse_path([Warehouse.by_label("North")]);
+    let children = Product.children_via_warehouse();
+    let step = Product.loaded_node(children.extension());
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- reservations.query().fetch_path(page, first);
+        [a, b, c, d] <- result.body().data;
+        Ok(beta) <- Reservation.bind(pool, "path-b").query().fetch_path(page, first);
+        [outside] <- beta.body().data;
+        Ok([foreign, absent]) <- observed.extend_path([outside, b], warehouse.extension());
+        true <- foreign.related == None and absent.related == None and not File.exists(trace);
+        Ok(loaded) <- observed.extend_path([d, b, c, a, d], warehouse.extension());
+        [one, gap, excluded, _, copy] <- loaded;
+        true <- reads(trace, 1) and one == copy;
+        Ok([_, filtered]) <- observed.extend_path([gap, excluded], step);
+        Some(hidden) <- filtered.related;
+        true <- hidden.related == None and reads(trace, 1);
+        Ok(extended) <- observed.extend_path(loaded, step);
+        true <- reads(trace, 2);
+        Ok(expected) <- reservations.load_path([d.record, b.record, c.record, a.record, d.record],
+            first.through(warehouse.through(children)))
+    } else { _ -> false };
+    extended == expected and reads(trace, 2).
+
+/** Reuse groups across multiple parents and load all new leaves in one batch. */
+resume_groups(pool: Pool, trace: String): Bool ->
+    let places = Warehouse.bind(pool, "path-a");
+    let observed = places.observing(QueryEvents().listen(Capture(path = trace)));
+    let children = Product.children_via_warehouse([Product.by_code("one")]);
+    let reservations = Reservation.children_via_product();
+    let step = Product.loaded_node(Reservation.product_path().per_group()).per_group();
+    when {
+        Ok(Some(main)) <- places.find("main");
+        Ok(Some(west)) <- places.find("west");
+        Ok([empty]) <- places.load_path([west], children);
+        Ok([skipped]) <- observed.extend_path([empty], reservations.per_group());
+        true <- skipped.related == Some([]) and not File.exists(trace);
+        Ok(groups) <- places.load_path([main, west, main], children);
+        Ok(loaded) <- observed.extend_path(groups, reservations.per_group());
+        true <- reads(trace, 1);
+        Ok(extended) <- observed.extend_path(loaded, step);
+        Ok(expected) <- places.load_path([main, west, main], children.each(reservations.each(Reservation.product_path())))
+    } else { _ -> false };
+    extended == expected and reads(trace, 2).
+
+/** Roll back only after a new path read observes an uncommitted warehouse edit. */
+type UndoPathEdit.
+type UnexpectedPath.
+
+resume_transaction(connection: Connection, trace: String): Result[Unit, Error] ->
+    let reservations = Reservation.bind(connection, "path-a");
+    let warehouses = Warehouse.bind(connection, "path-a");
+    let observed = reservations.observing(QueryEvents().listen(Capture(path = trace)));
+    when {
+        Ok(Some(parent)) <- reservations.find("a");
+        Ok(nodes) <- reservations.load_path([parent], Reservation.product_path());
+        Ok(Some(main)) <- warehouses.find("main");
+        Ok(_) <- main.update(WarehouseChange().set_label("Pending"), warehouses);
+        Ok([extended]) <- observed.extend_path(nodes, Product.warehouse_path().extension());
+        Some(item) <- extended.related;
+        Some(place) <- item.related;
+        true <- place.value.label == "Pending" and reads(trace, 1)
+    } else { _ -> Err(Error(UnexpectedPath, "Expected the transaction's pending warehouse")) };
+    Err(Error(UndoPathEdit, "Undo the warehouse change")).
+
+/** The outer transaction owns rollback and the original label survives. */
+rollback(pool: Pool, trace: String): Bool ->
+    when {
+        Err(reason) <- transaction[Unit](pool, (connection) -> resume_transaction(connection, trace));
+        true <- reason.code == UndoPathEdit;
+        Ok(Some(place)) <- Warehouse.bind(pool, "path-a").find("main")
+    } else { _ -> false };
+    place.value.label == "North".
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-paths")
+    } else { _ -> false };
+    assert(resume(pool, root + "/resume"));
+    assert(resume_groups(pool, root + "/resume-groups"));
+    assert(rollback(pool, root + "/rollback"));
+    let passed = one_of_many(pool, root + "/one") and via(pool, root + "/via")
+        and thresholds(pool, root + "/thresholds") and traversal(pool, root + "/traversal")
+        and forward(pool, root + "/forward") and extend(pool, root + "/extend") and filtered(pool, root + "/filtered");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Stored nodes and groups, transaction visibility and rollback, through paths, deterministic one-of-many, typed count thresholds, nested absence, forward eager paths, missing intermediates, scoped duplicate keys, target filters and bounded reads passed").

@@ -1,0 +1,110 @@
+/** Combine package and application handlers without retaining a worker connection. */
+module turlo.foundation.Background.
+
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Connection.
+import turlo.queue.PostgresJobs.{Consumer, JobHandler, Jobs, QueuedJob}.
+import turlo.queue.Queue.RetryPolicy.
+import turlo.runtime.Work.Budget.
+import turlo.scheduling.PostgresSchedules.{Attempt, Runner, ScheduleHandler}.
+import turlo.scheduling.Scheduling.{Schedule, ScheduleError}.
+
+/** A malformed or repeated job contract or scheduled task. */
+pub type InvalidRegistration.
+/** The worker has no handler for this queue or message version. */
+pub type UnknownJob.
+
+/** Preserve the exact durable message identity and the handler's transaction boundary. */
+type Binding = {queue: String, kind: String, version: Int, invoke: (Connection, QueuedJob, Budget) -> Result[Unit, Error]}.
+/** Dispatch a set of rules through the selected runner, including completion hooks. */
+type Calendar = {rules: Result[Schedule, ScheduleError], invoke: (Runner, Schedule, Int) -> List[Attempt]}.
+
+/** Immutable declarations collected before the worker or scheduler starts. */
+pub struct Background { #jobs: List[Binding], #tasks: List[Calendar] }.
+
+/** Declare background work independently of the database pool. */
+pub constructor Background {
+    /** Start without registered handlers or schedules. */
+    (): Background -> Background { #jobs: [], #tasks: [] }
+}.
+
+/** Route exactly one queue, kind and positive version to a typed handler. */
+pub (work: Background) job(queue: String, kind: String, version: Int, handler: JobHandler): Background ->
+    let entry = {queue: queue, kind: kind, version: version,
+        invoke: (connection: Connection, job: QueuedJob, budget: Budget) -> handler.perform(connection, job, budget)};
+    Background { #jobs: work.#jobs.concat([entry]), #tasks: work.#tasks }.
+
+/** Keep invalid calendar declarations visible until startup validation. */
+pub (work: Background) schedule(rules: Result[Schedule, ScheduleError], handler: ScheduleHandler): Background ->
+    let entry = {rules: rules, invoke: (runner: Runner, schedule: Schedule, minute: Int) -> runner.run_at(schedule, minute, handler)};
+    Background { #jobs: work.#jobs, #tasks: work.#tasks.concat([entry]) }.
+
+/** Preserve package order and append application declarations last. */
+pub (work: Background) then(next: Background): Background ->
+    Background { #jobs: work.#jobs.concat(next.#jobs), #tasks: work.#tasks.concat(next.#tasks) }.
+
+/** Check the three identity fields separately so names need no escaping. */
+validate_jobs(items: List[Binding]): Result[Unit, Error] ->
+    when { [item | rest] <- items } else { _ -> Ok(Unit) };
+    if {
+        item.queue == "" or item.queue.trim() != item.queue or item.kind == "" or item.kind.trim() != item.kind or item.version < 1 ->
+            Err(Error(InvalidRegistration, "Invalid queue, job kind or version"));
+        not [other | other <- rest, other.queue == item.queue and other.kind == item.kind and other.version == item.version].is_empty() ->
+            Err(Error(InvalidRegistration, "Duplicate job " + item.queue + " " + item.kind + " " + item.version.to_string()));
+        _ -> validate_jobs(rest)
+    }.
+
+/** Check names across independently constructed schedules. */
+validate_tasks(tasks: List[Calendar], names: List[String]): Result[Unit, Error] ->
+    when { [item | rest] <- tasks } else { _ -> Ok(Unit) };
+    when { Ok(schedule) <- item.rules } else { _ -> Err(Error(InvalidRegistration, "Invalid package schedule")) };
+    let added = [rule.name | rule <- schedule.rules()];
+    when { [] <- [name | name <- added, existing <- names, existing == name] }
+    else { [name | _] -> Err(Error(InvalidRegistration, "Duplicate schedule " + name)) };
+    validate_tasks(rest, names.concat(added)).
+
+/** A validated set of handlers for one application. */
+pub struct Handlers { #jobs: List[Binding], #tasks: List[Calendar] }.
+
+/** Check all identities before accepting work or invoking any handlers. */
+pub (work: Background) resolve(): Result[Handlers, Error] ->
+    when {
+        Ok(_) <- validate_jobs(work.#jobs);
+        Ok(_) <- validate_tasks(work.#tasks, [])
+    } else { Err(reason) -> Err(reason) };
+    Ok(Handlers { #jobs: work.#jobs, #tasks: work.#tasks }).
+
+/** Limit a worker to the queue selected by its calling actor. */
+struct Selected { jobs: List[Binding] }.
+
+/** Unknown messages follow the queue's ordinary retry and quarantine policy. */
+impl JobHandler for Selected {
+    /** Forward the worker transaction and remaining budget to the matching version. */
+    (selected: Selected) perform(connection: Connection, job: QueuedJob, budget: Budget): Result[Unit, Error] ->
+        when { [entry] <- [item | item <- selected.jobs, item.kind == job.kind and item.version == job.version] }
+        else { _ -> Err(Error(UnknownJob, "Unregistered job kind or version")) };
+        let invoke = entry.invoke;
+        invoke(connection, job, budget).
+}.
+
+/** Create the ordinary middleware-capable consumer using the worker's own queue and policy.
+ * An unregistered queue fails before any claim can be made. */
+pub (handlers: Handlers) consumer(jobs: Jobs, policy: RetryPolicy): Result[Consumer, Error] ->
+    let queue = jobs.name();
+    let items = [entry | entry <- handlers.#jobs, entry.queue == queue];
+    if {
+        items.is_empty() -> Err(Error(UnknownJob, "Unregistered queue " + queue));
+        _ -> Ok(jobs.consumer(Selected(jobs = items), policy))
+    }.
+
+/** Run one validated calendar at a time, retaining every decision in order. */
+run_all(tasks: List[Calendar], runner: Runner, minute: Int, results: List[Attempt]): List[Attempt] ->
+    when { [item | rest] <- tasks; Ok(schedule) <- item.rules } else { _ -> results };
+    let invoke = item.invoke;
+    run_all(rest, runner, minute, results.concat(invoke(runner, schedule, minute))).
+
+/** Run all matching UTC rules through the runner's transaction, locks and hooks. */
+pub (handlers: Handlers) run_at(runner: Runner, minute: Int): List[Attempt] ->
+    run_all(handlers.#tasks, runner, minute, []).

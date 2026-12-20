@@ -1,0 +1,404 @@
+#!/usr/bin/env -S terlc run
+/** Check polymorphic subjects and query counts in PostgreSQL. */
+import inventory.{Annotation, Product, Reservation, Specification, Warehouse, Tag, Tagging}.
+import inventory.Tag.NewTag.
+import inventory.Tagging.{TaggingSubjectKey, ItemSubjectKey, LocationSubjectKey, ItemSubject, LocationSubject}.
+import inventory.Annotation.AnnotationRelations.
+import inventory.Product.ProductForWarehouse.
+import inventory.Specification.SpecificationForProduct.
+import inventory.Annotation.{AnnotationForProduct, AnnotationForWarehouse}.
+import inventory.Reservation.NewReservation.
+import turlo.orm.Records.{MissingRecord, RevisionConflict}.
+import inventory.Annotation.{NewAnnotation, ProductSubject, WarehouseSubject, ProductSubjectKey, WarehouseSubjectKey}.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.{Connection, Pool}.
+import turlo.database.PostgresSessions.transaction.
+import std.http.Request.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Write a single line per completed statement with its placeholder count. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** The trace contains one line for each SQL statement plus a trailing newline. */
+reads(path: String, expected: Int): Bool ->
+    when { Ok(sql) <- File.read_text(path) } else { _ -> false };
+    sql.split("\n").length() == expected + 1.
+
+/** Two independent links to Warehouse must use the selected foreign key.
+ * Both the parent's scope and local key stay inside each OR branch. */
+ownership(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma").query();
+    let code = Product.column_code();
+    when {
+        Ok(Some(west)) <- Warehouse.bind(pool, "gamma").find("west");
+        Ok(Some(other)) <- Warehouse.bind(pool, "alpha").find("main")
+    } else { _ -> false };
+    let primary = Product.belongs_to_warehouse(west);
+    let backup = Product.belongs_to_backup(west);
+    let foreign = Product.belongs_to_warehouse(other);
+    let selected = products.filter(Product.by_quantity(5)).filter(primary.or_where(backup));
+    let plan = selected.statement();
+    assert(not plan.sql.contains("JOIN") and not plan.sql.contains("west"));
+    when {
+        Ok(["a", "d"]) <- products.filter(primary).select(code);
+        Ok(["b", "c"]) <- products.filter(backup).select(code);
+        Ok(["a", "b", "c"]) <- selected.select(code);
+        Ok([]) <- products.filter(foreign).select(code);
+        Ok(["a"]) <- products.filter(Product.by_code("a").or_where(foreign)).select(code);
+        Ok(["Sam's bolt"]) <- Product.bind(pool, "alpha").query().filter(foreign).select(code)
+    } else { _ -> false };
+    true.
+
+/** The same code identifies different products and warehouses across projects. */
+verify(pool: Pool, trace: String): Bool ->
+    let base = Annotation.bind(pool, "notes-a");
+    let other = Annotation.bind(pool, "notes-b");
+    let notes = base.observing(QueryEvents().listen(Capture(path = trace)));
+    let draft = NewAnnotation("a", "count").with_product_key(Some("same"));
+    when {
+        Err(_) <- base.create(NewAnnotation("invalid", "absent"));
+        Err(_) <- base.create(draft.with_warehouse_key(Some("same")));
+        Ok(a) <- base.create(draft);
+        Ok(b) <- base.create(NewAnnotation("b", "location").with_warehouse_key(Some("same")));
+        Ok(c) <- other.create(draft);
+        Ok([]) <- notes.load_subject([]);
+        false <- File.exists(trace);
+        Ok([Some(ProductSubject(product)), Some(WarehouseSubject(place)), Some(ProductSubject(again)), None])
+            <- notes.load_subject([a, b, a, c]);
+        true <- product.value.quantity == 7 and place.value.label == "North" and again == product and reads(trace, 2);
+        Ok([Some(ProductSubject(south))]) <- other.load_subject([c]);
+        true <- south.value.quantity == 9;
+        Ok(["a"]) <- base.query().filter(Annotation.belongs_to_subject(ProductSubject(product))).select(Annotation.column_code());
+        Ok(["b"]) <- base.query().filter(Annotation.belongs_to_subject(WarehouseSubject(place))).select(Annotation.column_code());
+        Ok(0) <- base.query().filter(Annotation.belongs_to_subject(ProductSubject(south))).count();
+        Ok(2) <- base.query().filter(Annotation.belongs_to_product(product).or_where(Annotation.belongs_to_warehouse(place))).count();
+        Ok([None, Some(WarehouseSubject(kept))]) <- notes.load_subject([a, b], for_product = [Product.by_quantity(9)]);
+        true <- kept == place and reads(trace, 4);
+        Ok([Some(ProductSubject(single))]) <- notes.load_subject([a]);
+        true <- single == product and reads(trace, 5);
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- notes.query().fetch_path(page, Annotation.subject_path());
+        [first, second] <- result.body().data;
+        Some(ProductSubject(p)) <- first.related;
+        Some(WarehouseSubject(w)) <- second.related;
+        true <- p == product and w == place and reads(trace, 8);
+        Ok(past) <- Pagination().read(Request(query_string = "page=2"));
+        Ok(empty) <- notes.query().fetch_path(past, Annotation.subject_path());
+        true <- empty.body().data == [] and empty.body().total == 2 and reads(trace, 9);
+        Ok([[left], [repeated], []]) <- notes.for_product([product.key, product.key, south.key]);
+        Ok([[right]]) <- notes.for_warehouse([place.key]);
+        true <- left == a and repeated == a and right == b and reads(trace, 11);
+        true <- a.value.product_key() == Some(product.key) and a.value.warehouse_key() == None;
+        Err(MissingRecord) <- notes.associate_product(b, south.key);
+        Err(MissingRecord) <- notes.associate_warehouse(c, place.key);
+        true <- reads(trace, 11);
+        Ok(moved) <- notes.associate_warehouse(a, place.key);
+        true <- reads(trace, 12) and moved.revision == 2 and moved.value.product_key() == None;
+        true <- moved.value.warehouse_key() == Some(place.key);
+        Err(RevisionConflict) <- notes.associate_product(a, product.key);
+        Ok([Some(WarehouseSubject(selected))]) <- base.load_subject([moved]);
+        true <- selected == place and reads(trace, 13);
+        Ok(restored) <- notes.associate_product(moved, product.key)
+    } else { _ -> false };
+    restored.value.product_key() == Some(product.key) and restored.value.warehouse_key() == None
+        and restored.revision == 3 and reads(trace, 14).
+
+/** Bind optional and required references using the parent's scoped key. */
+ordinary(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let orders = Reservation.bind(pool, "notes-a");
+    let reservations = orders.observing(events);
+    let products = Product.bind(pool, "notes-a").observing(events);
+    let product = {project: "notes-a", code: "same"};
+    let warehouse = {tenant: "notes-a", depot: "same"};
+    when {
+        Ok(draft) <- orders.create(NewReservation("association"));
+        true <- draft.value.product_key() == None;
+        Err(MissingRecord) <- reservations.associate_product(draft, {project: "notes-b", code: "same"});
+        false <- File.exists(path);
+        Ok(linked) <- reservations.associate_product(draft, product);
+        true <- linked.value.product_key() == Some(product) and linked.revision == 2 and reads(path, 1);
+        Ok([Some(record)]) <- orders.load_product([linked]);
+        true <- record.value.warehouse_key() == warehouse and record.value.backup_key() == None;
+        Err(RevisionConflict) <- reservations.detach_product(draft);
+        Ok(cleared) <- reservations.detach_product(linked);
+        true <- cleared.value.product_key() == None and cleared.revision == 3 and reads(path, 3);
+        Err(MissingRecord) <- products.associate_warehouse(record, {tenant: "notes-b", depot: "same"});
+        Ok(saved) <- products.associate_warehouse(record, warehouse)
+    } else { _ -> false };
+    saved.value.warehouse_key() == warehouse and saved.revision == record.revision + 1 and reads(path, 4).
+
+/** Derive aliased keys and scope from a parent, preserving defaults and draft order. */
+children(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let products = Product.bind(pool, "notes-a");
+    let observed = products.observing(events);
+    let specs = Specification.bind(pool, "notes-a").observing(events);
+    let notes = Annotation.bind(pool, "notes-a").observing(events);
+    let north = {tenant: "notes-a", depot: "same"};
+    let south = {tenant: "notes-b", depot: "same"};
+    let cup = ProductForWarehouse("cup").with_quantity(8);
+    let mug = ProductForWarehouse("mug").with_description(Some("blue"));
+    let pending = cup.relate(north);
+    when {
+        true <- pending.project == "notes-a";
+        Err(_) <- observed.create_for_warehouse(south, cup);
+        Err(_) <- observed.create_many_for_warehouse(south, [cup, mug]);
+        Ok([]) <- observed.create_many_for_warehouse(north, []);
+        false <- File.exists(path);
+        Err(_) <- products.create_many_for_warehouse(north, [mug, cup, mug]);
+        Ok(None) <- products.find("cup");
+        Ok(None) <- products.find("mug");
+        Ok([first, second]) <- observed.create_many_for_warehouse(north, [mug, cup]);
+        true <- first.key.code == "mug" and first.value.quantity == 0 and first.value.description == Some("blue");
+        true <- second.key.code == "cup" and second.value.quantity == 8 and second.value.warehouse_key() == north and reads(path, 1);
+        Ok(spec) <- specs.create_for_product(first.key, SpecificationForProduct("size", "small"));
+        true <- spec.value.product_key() == first.key and spec.key.tenant == "notes-a" and reads(path, 2);
+        Ok(note) <- notes.create_for_product(second.key, AnnotationForProduct("cup-note", "new"));
+        true <- note.value.warehouse_key() == None and note.value.product_key() == Some(second.key);
+        Ok([location]) <- notes.create_many_for_warehouse(north, [AnnotationForWarehouse("location", "blue")])
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    location.value.product_key() == None and location.value.warehouse_key() == Some(north) and reads(path, 4).
+
+/** Equal local IDs in different branches remain distinct even in mixed inverse reads. */
+mixed(pool: Pool, path: String): Bool ->
+    let notes = Annotation.bind(pool, "notes-a").observing(QueryEvents().listen(Capture(path = path)));
+    let product = ProductSubjectKey({project: "notes-a", code: "same"});
+    let warehouse = WarehouseSubjectKey({tenant: "notes-a", depot: "same"});
+    let foreign = ProductSubjectKey({project: "notes-b", code: "same"});
+    let absent = WarehouseSubjectKey({tenant: "notes-a", depot: "absent"});
+    let keys = [warehouse, foreign, product, absent, warehouse];
+    let north = Annotation.has_warehouse([Warehouse.by_label("North")]);
+    let available = Annotation.has_product([Product.by_quantity(7)]);
+    let matching = available.or_where(north);
+    let other = Annotation.bind(pool, "notes-b");
+    when {
+        Ok([]) <- notes.for_subjects([]);
+        Ok([]) <- notes.count_for_subjects([]);
+        Ok(None) <- notes.find_subject(foreign);
+        false <- File.exists(path);
+        Ok(Some(ProductSubject(item))) <- notes.find_subject(product);
+        Ok(Some(WarehouseSubject(place))) <- notes.find_subject(warehouse);
+        Ok(None) <- notes.find_subject(absent);
+        true <- item.value.quantity == 7 and place.value.label == "North" and reads(path, 3);
+        Ok([[b, location], [], [a], [], copies]) <- notes.for_subjects(keys);
+        true <- copies == [b, location] and b.key.code == "b" and location.key.code == "location" and reads(path, 4);
+        true <- b.value.subject_key() == Some(warehouse) and a.value.subject_key() == Some(product);
+        Ok([2, 0, 1, 0, 2]) <- notes.count_for_subjects(keys);
+        Ok([0, 0, 1, 0, 0]) <- notes.count_for_subjects(keys, [available]);
+        Ok([[selected], [], [], [], [duplicate]]) <- notes.for_subjects(keys, [Annotation.by_message("blue")]);
+        true <- selected == location and duplicate == location and reads(path, 7);
+        Ok(["a", "b", "location"]) <- notes.query([matching]).select(Annotation.column_code());
+        Ok(["location"]) <- notes.query([matching, Annotation.by_message("blue")]).select(Annotation.column_code());
+        Ok(["a"]) <- other.query().select(Annotation.column_code());
+        Ok([]) <- other.query([matching]).select(Annotation.column_code())
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    reads(path, 9).
+
+type UndoReport.
+
+/** The report sees uncommitted annotations through the mapper's borrowed connection. */
+pending_report(connection: Connection): Result[Unit, Error] ->
+    let notes = Annotation.bind(connection, "notes-a");
+    let product = ProductSubjectKey({project: "notes-a", code: "same"});
+    let place = WarehouseSubjectKey({tenant: "notes-a", depot: "same"});
+    when {
+        Ok(_) <- notes.create(NewAnnotation("temporary", "before").with_product_key(Some("same")));
+        Ok([item, warehouse]) <- notes.load_subject_stats([product, place], Annotation.field_message().stats_for_subjects())
+    } else { Err(reason) -> Err(reason) };
+    assert(item.stats.count == 2 and item.stats.minimum == Some("before") and warehouse.stats.count == 2);
+    Err(Error(UndoReport, "Undo temporary annotation")).
+
+/** Identical local keys in distinct branches remain separate. Repeated slots
+ * share an aggregate and a nullable measure still counts its child rows. */
+reports(pool: Pool, path: String): Bool ->
+    let notes = Annotation.bind(pool, "notes-a").observing(QueryEvents().listen(Capture(path = path)));
+    let product = ProductSubjectKey({project: "notes-a", code: "same"});
+    let warehouse = WarehouseSubjectKey({tenant: "notes-a", depot: "same"});
+    let foreign = ProductSubjectKey({project: "notes-b", code: "same"});
+    let missing = WarehouseSubjectKey({tenant: "notes-a", depot: "absent"});
+    let keys = [warehouse, foreign, product, missing, warehouse];
+    let revisions = Annotation.field_revision().stats_for_subjects();
+    let available = Annotation.has_product([Product.by_quantity(7)]);
+    when {
+        Ok([]) <- notes.load_subject_stats([], revisions);
+        false <- File.exists(path);
+        Err(undo) <- transaction[Unit](pool, pending_report);
+        true <- undo.code == UndoReport;
+        Ok([site, outside, item, absent, again]) <- notes.load_subject_stats(keys, revisions);
+        true <- site == again and site.record == warehouse and item.record == product;
+        true <- outside.record == foreign and absent.record == missing and outside.stats == absent.stats;
+        true <- not outside.stats.exists and outside.stats.count == 0 and absent.stats.average == None;
+        true <- site.stats.count == 2 and site.stats.sum == Some(2) and item.stats.sum == Some(3);
+        true <- item.stats.minimum == Some(3) and item.stats.maximum == Some(3) and item.stats.average == Some(3.0);
+        Ok([text, other]) <- notes.load_subject_stats([warehouse, product], Annotation.field_warehouse().stats_for_subjects());
+        true <- text.stats.minimum == Some("same") and text.stats.maximum == Some("same");
+        true <- other.stats.exists and other.stats.count == 1 and other.stats.minimum == None and other.stats.maximum == None;
+        Ok([empty, match]) <- notes.load_subject_stats([warehouse, product], Annotation.field_revision().stats_for_subjects([available]).exact());
+        true <- empty.stats.summary == None and empty.stats.count == 0;
+        Some(summary) <- match.stats.summary;
+        true <- summary.total() == Ok(3) and match.stats.count == 1;
+        Ok(log) <- File.read_text(path);
+        false <- log.contains("notes-a") or log.contains("notes-b") or log.contains("same")
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    reads(path, 3).
+
+/** Only projected target fields may cross the response boundary. */
+serialization(pool: Pool, path: String): Bool ->
+    let notes = Annotation.bind(pool, "notes-a");
+    let observed = notes.observing(QueryEvents().listen(Capture(path = path)));
+    when {
+        Ok(Some(a)) <- notes.find("a");
+        Ok(Some(b)) <- notes.find("b");
+        true <- AnnotationRelations(a).subject_json().is_null() and not File.exists(path);
+        Ok([hidden, visible]) <- observed.load_links([a, b], [Annotation.product_link([Product.by_quantity(99)]), Annotation.warehouse_link()]);
+        true <- hidden.subject_json().is_null() and reads(path, 2);
+        Ok(kind) <- visible.subject_json().get("kind");
+        Ok("warehouse") <- kind.as_string();
+        Ok(place) <- visible.subject_json().get("data");
+        Err(_) <- place.get("tenant");
+        Ok(label) <- place.get("label");
+        Ok("North") <- label.as_string();
+        Ok([loaded]) <- observed.load_links([a], [Annotation.product_link()]);
+        Ok(data) <- loaded.subject_json().get("data");
+        Ok(code) <- data.get("code");
+        Ok("same") <- code.as_string();
+        Err(_) <- data.get("project");
+        Err(_) <- data.get("warehouse");
+        Err(_) <- data.get("backup")
+    } else { _ -> false };
+    reads(path, 3).
+
+/** Follow selected subjects across both tags while keeping unrelated variants. */
+branch_path(pool: Pool, trace: String): Bool ->
+    let tags = Tag.bind(pool, "notes-a").observing(QueryEvents().listen(Capture(path = trace)));
+    let stock = Tagging.subject_path().through(Tagging.on_item(Product.warehouse_path()));
+    let contents = Tagging.subject_path().through(Tagging.on_location(Product.children_via_warehouse([Product.by_code("same")])));
+    let path = Tagging.children_via_tag().each(stock);
+    let inverse = Tagging.children_via_tag().each(contents);
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- tags.query().fetch_path(page, path);
+        [blue, red] <- result.body().data;
+        Some([one]) <- blue.related;
+        Some([two, three]) <- red.related;
+        Some(product) <- one.related;
+        ItemSubject(item) <- product.record;
+        Some(warehouse) <- product.related;
+        Some(location) <- three.related;
+        LocationSubject(place) <- location.record;
+        None <- location.related;
+        true <- warehouse == place and two.related == one.related and reads(trace, 5);
+        Ok([only]) <- tags.load_path([blue.record], inverse);
+        Some([skipped]) <- only.related;
+        Some(other) <- skipped.related;
+        true <- other.record == product.record and other.related == None and reads(trace, 7);
+        Ok([a, b]) <- tags.load_path([red.record, red.record], inverse);
+        Some([_, last]) <- a.related;
+        Some(site) <- last.related;
+        Some([stored]) <- site.related
+    } else { _ -> false };
+    a == b and stored == item and site.record == location.record and reads(trace, 11).
+
+/** A tag page loads join records once and resolves only populated subject types. */
+tag_path(pool: Pool, trace: String): Bool ->
+    let tags = Tag.bind(pool, "notes-a").observing(QueryEvents().listen(Capture(path = trace)));
+    let path = Tagging.children_via_tag().each(Tagging.subject_path());
+    let filtered = Tagging.children_via_tag().each(Tagging.subject_path(for_item = [Product.by_quantity(99)]));
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- tags.query().fetch_path(page, path);
+        [blue, red] <- result.body().data;
+        true <- result.body().total == 2 and reads(trace, 4);
+        Some([one]) <- blue.related;
+        Some([two, three]) <- red.related;
+        Some(ItemSubject(item)) <- one.related;
+        Some(LocationSubject(place)) <- three.related;
+        true <- one.related == two.related and item.key.code == place.key.depot;
+        true <- one.record.value.tag == "blue" and two.record.value.tag == "red";
+        Ok([selected]) <- tags.load_path([blue.record], filtered);
+        Some([link]) <- selected.related;
+        None <- link.related;
+        true <- link.record == one.record and reads(trace, 6);
+        Ok(past) <- Pagination().read(Request(query_string = "page=2"));
+        Ok(empty) <- tags.query().fetch_path(past, path)
+    } else { _ -> false };
+    empty.body().data == [] and empty.body().total == 2 and reads(trace, 7).
+
+/** Bind both kinds with the same local ID to several tags in one project. */
+tagging(pool: Pool, path: String, item: TaggingSubjectKey, place: TaggingSubjectKey,
+    foreign: TaggingSubjectKey, absent: TaggingSubjectKey): Bool ->
+    let pair = [ItemSubjectKey({project: "notes-a", code: "same"}), LocationSubjectKey({tenant: "notes-a", depot: "same"})];
+    let tags = Tag.bind(pool, "notes-a");
+    let links = Tagging.bind(pool, "notes-a");
+    let observed = links.observing(QueryEvents().listen(Capture(path = path)));
+    when {
+        Ok(red) <- tags.create(NewTag("red", "Red"));
+        Ok(blue) <- tags.create(NewTag("blue", "Blue"));
+        Err(_) <- observed.attach(red.key, [item, foreign]);
+        Err(_) <- observed.sync({project: "notes-b", code: "red"}, [place]);
+        Ok([]) <- observed.subjects_for_tag([]);
+        Ok([]) <- observed.tag_for_subjects([]);
+        false <- File.exists(path);
+        Ok(changes) <- observed.attach(red.key, [place, item, item]);
+        true <- changes.attached == [item, place] and reads(path, 1);
+        Ok(same) <- links.attach(red.key, pair);
+        true <- same.attached == [];
+        Ok(_) <- links.attach(blue.key, [item]);
+        true <- tag_path(pool, path + "-inverse");
+        true <- branch_path(pool, path + "-branch");
+        Ok([[ItemSubject(product), LocationSubject(warehouse)], [ItemSubject(other)], repeated, []]) <-
+            observed.subjects_for_tag([red.key, blue.key, red.key, {project: "notes-b", code: "red"}]);
+        true <- reads(path, 4) and product == other and repeated == [ItemSubject(product), LocationSubject(warehouse)];
+        Ok([[LocationSubject(only)]]) <- links.subjects_for_tag([red.key], for_item = [Product.by_quantity(99)]);
+        true <- only == warehouse;
+        Ok([[a], [b, c], [], [], again]) <- observed.tag_for_subjects([place, item, absent, foreign, item]);
+        true <- a == red and b == red and c == blue and again == [b, c] and reads(path, 6);
+        Ok([[], [match]]) <- links.tag_for_subjects([place, item], [Tag.by_label("Blue")]);
+        true <- match == blue;
+        Err(_) <- links.sync(red.key, [absent]);
+        Ok([2, 1]) <- links.count_for_subjects([item, place]);
+        Ok([tags_on_item, tags_on_place]) <- links.load_subject_stats([item, place], Tagging.field_tag().stats_for_subjects());
+        true <- tags_on_item.stats.minimum == Some("blue") and tags_on_item.stats.maximum == Some("red");
+        true <- tags_on_place.stats.count == 1 and tags_on_place.stats.minimum == Some("red");
+        Ok(flipped) <- observed.toggle(blue.key, [place, item, item]);
+        true <- flipped.attached == [place] and flipped.detached == [item] and reads(path, 7);
+        Ok(kept) <- observed.sync(red.key, [item]);
+        true <- kept.detached == [place] and kept.attached == [] and reads(path, 8);
+        Ok(cleared) <- observed.sync(blue.key, []);
+        true <- cleared.detached == [place] and reads(path, 9);
+        Ok(removed) <- observed.detach(red.key, [item, place]);
+        true <- removed.detached == [item] and reads(path, 10);
+        Ok([0, 0]) <- links.count_for_subjects([item, place])
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-subjects")
+    } else { _ -> false };
+    let passed = ownership(pool) and verify(pool, root + "/reads") and ordinary(pool, root + "/ordinary") and children(pool, root + "/children")
+        and mixed(pool, root + "/mixed") and reports(pool, root + "/reports") and serialization(pool, root + "/json") and tagging(pool, root + "/tags",
+            ItemSubjectKey({project: "notes-a", code: "same"}), LocationSubjectKey({tenant: "notes-a", depot: "same"}),
+            LocationSubjectKey({tenant: "notes-b", depot: "same"}), ItemSubjectKey({project: "notes-a", code: "absent"}));
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Subject filters, atomic child writes, stale revisions, typed lookups, safe projections, polymorphic tags, mixed aggregates, transaction rollback and query counts passed").

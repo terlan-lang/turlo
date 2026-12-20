@@ -1,0 +1,60 @@
+/** A local mail transport for actor-isolated application tests. */
+module turlo_mail.Testing.
+
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.vm.{Message, Process}.
+import std.vm.Process.Process.
+import turlo_mail.Mail.{Letter, Multipart, MultipartTransport, Transport}.
+
+/** Mail capture bound to the creating actor. Use a dedicated test actor with a live mailbox. */
+pub struct Inbox { #recipient: Process[Letter] }.
+
+/** Capture future submissions in this actor's mailbox without external delivery. */
+pub constructor Inbox {
+    /** Deliver to the current process. */
+    (): Inbox ->
+        Inbox { #recipient: Process.current[Letter]() }
+}.
+
+/** A local transport that copies submitted letters into the test mailbox. */
+pub impl Transport for Inbox {
+    /** Enqueue the complete letter for the creating actor and return immediately. */
+    (inbox: Inbox) submit(letter: Letter): Result[Unit, Error] ->
+        let _sent = Process.send[Letter](inbox.#recipient, Message.wrap[Letter](letter));
+        Ok(Unit).
+}.
+
+/** Wait for the next letter in this test actor. Call only when a delivery is expected. */
+pub next_letter(): Letter -> Message.unwrap[Letter](Process.receive[Letter]()).
+
+/** A controlled transport outage for checking error handling without network access. */
+pub type MailOffline.
+
+/** Reject every submission deterministically. */
+pub impl Transport for MailOffline {
+    /** Return MailOffline without enqueueing or exposing the submitted letter. */
+    (driver: MailOffline) submit(letter: Letter): Result[Unit, Error] ->
+        Err(Error(MailOffline, "Test mail transport unavailable")).
+}.
+
+/** Capture multipart deliveries in a dedicated test actor with an otherwise empty mailbox. */
+pub struct MultipartInbox { #recipient: Process[Multipart] }.
+
+/** Bind a multipart test transport to the current actor. */
+pub constructor MultipartInbox {
+    /** Deliver multipart messages to the current process. */
+    (): MultipartInbox ->
+        MultipartInbox { #recipient: Process.current[Multipart]() }
+}.
+
+/** Preserve the complete alternatives and attachment order for assertions. */
+pub impl MultipartTransport for MultipartInbox {
+    /** Copy one accepted message to the test actor without contacting a provider. */
+    (inbox: MultipartInbox) submit_multipart(mail: Multipart): Result[Unit, Error] ->
+        let _sent = Process.send[Multipart](inbox.#recipient, Message.wrap[Multipart](mail));
+        Ok(Unit).
+}.
+
+/** Wait for one accepted multipart delivery in the capturing actor. */
+pub next_multipart(): Multipart -> Message.unwrap[Multipart](Process.receive[Multipart]()).

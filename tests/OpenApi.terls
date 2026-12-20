@@ -1,0 +1,211 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.io.Console.{eprintln, println}.
+import std.system.Process.
+import std.regex.Regex.
+
+field(value: Json, path: List[String]): Json ->
+    case path {
+        [] -> value;
+        [key | rest] ->
+            case value.get(key) {
+                Ok(child) -> field(child, rest);
+                Err(_) -> Json.null()
+            }
+    }.
+
+resource_contract(doc: Json): Bool ->
+    let path = field(doc, ["paths", "/projects/{project}/tasks/{id}"]);
+    let edit = field(path, ["patch"]);
+    let input = field(edit, ["requestBody", "content", "application/json", "schema", "allOf"]);
+    when { Ok(title_schema) <- input.at(0); Ok(revision_schema) <- input.at(1) }
+    else { _ -> false };
+    nonblank_schema(title_schema, "title")
+        and matches(path, ["get", "operationId"], "\"showTask\"")
+        and matches(edit, ["operationId"], "\"editTask\"")
+        and matches(edit, ["security"], "[{\"bearer\":[]}]")
+        and matches(revision_schema, ["required"], "[\"revision\"]")
+        and matches(revision_schema, ["properties", "revision", "maximum"], "9223372036854775806")
+        and matches(edit, ["responses", "409", "content", "application/json", "schema", "properties", "error", "enum"], "[\"revision_conflict\"]")
+        and matches(edit, ["responses", "404", "content", "application/json", "schema", "properties", "error", "enum"], "[\"task_not_found\"]")
+        and matches(edit, ["responses", "200", "content", "application/json", "schema", "required"], "[\"id\",\"project\",\"title\",\"revision\"]").
+
+matches(value: Json, path: List[String], expected: String): Bool ->
+    let actual = field(value, path).to_string();
+    if {
+        actual == expected -> true;
+        _ -> let _printed = eprintln("Expected " + expected + ", got " + actual);
+        false
+    }.
+
+nonblank_schema(schema: Json, name: String): Bool ->
+    when {
+        Ok(pattern) <- field(schema, ["properties", name, "pattern"]).as_string();
+        Ok(regex) <- Regex.compile(pattern);
+        Ok(next_line_json) <- Json.parse("\"\\u0085\"");
+        Ok(next_line) <- next_line_json.as_string();
+        Ok(bom_json) <- Json.parse("\"\\ufeff\"");
+        Ok(bom) <- bom_json.as_string()
+    } else {
+        _ -> false
+    };
+    not regex.is_match(" \t\n") and not regex.is_match(next_line)
+        and regex.is_match(bom) and regex.is_match("  note  ").
+
+includes_body(bodies: Json, expected: Json, index: Int): Bool ->
+    case bodies.at(index) {
+        Err(_) -> false;
+        Ok(body) ->
+            if {
+                body.to_string() == Json.object().put("const", expected).to_string() -> true;
+                _ -> includes_body(bodies, expected, index + 1)
+            }
+    }.
+
+input_errors(doc: Json, path: String, name: String): Bool ->
+    let responses = field(doc, ["paths", path, "post", "responses"]);
+    let malformed = field(responses, ["400", "content", "application/json", "schema"]);
+    let invalid = field(responses, ["422", "content", "application/json", "schema"]);
+    let bodies = field(invalid, ["oneOf"]);
+    matches(malformed, ["const"], Json.encode({error: "malformed_json"}).to_string())
+        and matches(invalid, ["required"], "[\"error\"]")
+        and matches(invalid, ["properties", "field", "enum"], Json.encode([name]).to_string())
+        and bodies.length() == Ok(5)
+        and includes_body(bodies, Json.encode({error: "expected_object"}), 0)
+        and includes_body(bodies, Json.encode({error: "missing_field", field: name}), 0)
+        and includes_body(bodies, Json.encode({error: "null_field", field: name}), 0)
+        and includes_body(bodies, Json.encode({error: "expected_string", field: name}), 0)
+        and includes_body(bodies, Json.encode({error: "blank_field", field: name}), 0).
+
+success_contract(
+    doc: Json, path: String, status: String, description: String, required: List[String], properties: Json,
+): Bool ->
+    let responses = field(doc, ["paths", path, "post", "responses"]);
+    let success = field(responses, [status]);
+    let schema = field(success, ["content", "application/json", "schema"]);
+    matches(success, ["description"], Json.encode(description).to_string())
+        and matches(schema, ["type"], "\"object\"")
+        and matches(schema, ["required"], Json.encode(required).to_string())
+        and matches(schema, ["properties"], properties.to_string()).
+
+protected_errors(doc: Json, path: String, unavailable: List[String]): Bool ->
+    let responses = field(doc, ["paths", path, "post", "responses"]);
+    let codes = ["content", "application/json", "schema", "properties", "error", "enum"];
+    let unauthorized = field(responses, ["401"]);
+    let forbidden = field(responses, ["403"]);
+    let failure = field(responses, ["503"]);
+    matches(unauthorized, codes, "[\"unauthenticated\"]")
+        and matches(unauthorized, ["headers", "WWW-Authenticate", "schema", "enum"], "[\"Bearer\"]")
+        and matches(forbidden, codes, "[\"forbidden\"]")
+        and matches(forbidden, ["headers"], "null")
+        and matches(failure, codes, Json.encode(unavailable).to_string())
+        and matches(failure, ["headers"], "null").
+
+listing_contract(doc: Json): Bool ->
+    let operation = field(doc, ["paths", "/projects/{project}/tasks", "get"]);
+    let variants = field(operation, ["responses", "200", "content", "application/json", "schema", "oneOf"]);
+    when { Ok(success) <- variants.at(0); Ok(cursor) <- variants.at(1) } else { _ -> false };
+    let errors = field(operation, ["responses", "422", "content", "application/json", "schema", "oneOf"]);
+    when { Ok(pagination) <- errors.at(0); Ok(sort) <- errors.at(1) } else { _ -> false };
+    matches(operation, ["operationId"], "\"listTasks\"")
+        and matches(operation, ["security"], "[{\"bearer\":[]}]")
+        and matches(operation, ["requestBody"], "null")
+        and matches(cursor, ["required"], "[\"data\",\"per_page\",\"next_cursor\"]")
+        and matches(cursor, ["properties", "next_cursor", "type"], "[\"integer\",\"null\"]")
+        and matches(pagination, ["properties", "field", "enum"], "[\"page\",\"per_page\",\"cursor\"]")
+        and matches(success, ["required"], "[\"data\",\"page\",\"per_page\",\"total\",\"last_page\",\"has_more\"]")
+        and matches(success, ["properties", "total"], Json.encode({"type": "integer", minimum: 0}).to_string())
+        and matches(success, ["properties", "last_page"], Json.encode({"type": "integer", minimum: 1}).to_string())
+        and matches(success, ["properties", "has_more"], Json.encode({"type": "boolean"}).to_string())
+        and matches(success, ["properties", "data", "items", "required"], "[\"id\",\"project\",\"title\"]")
+        and matches(operation, ["parameters"], Json.encode([
+            Json.encode({name: "project", required: true, schema: {"type": "string"}}).put("in", "path"),
+            Json.encode({name: "page", schema: {"type": "integer", minimum: 1, "default": 1}}).put("in", "query"),
+            Json.encode({name: "cursor", description: "Use start or the last returned ID. Omit page and keep the same filters and sort.", schema: {"type": "string", pattern: "^(start|[1-9][0-9]*)$"}}).put("in", "query"),
+            Json.encode({name: "per_page", schema: {"type": "integer", minimum: 1, maximum: 100, "default": 20}}).put("in", "query"),
+            Json.encode({name: "title", description: "Case-sensitive literal substring", schema: {"type": "string"}}).put("in", "query"),
+            Json.encode({name: "sort", schema: {"type": "string", "enum": ["id", "-id"], "default": "id"}}).put("in", "query")
+        ]).to_string())
+        and matches(pagination, ["properties", "error", "const"], "\"invalid_pagination\"")
+        and matches(sort, ["properties", "error", "const"], "\"invalid_sort\"")
+        and matches(sort, ["properties", "field", "const"], "\"sort\"")
+        and matches(operation, ["responses", "503", "content", "application/json", "schema", "properties", "error", "enum"], "[\"auth_unavailable\",\"storage_unavailable\"]").
+
+contract(doc: Json): Bool ->
+    let path = "/projects/{project}/tasks";
+    let operation = field(doc, ["paths", path, "post"]);
+    let responses = field(operation, ["responses"]);
+    let preview_responses = field(doc, ["paths", "/tasks/preview", "post", "responses"]);
+    let input = field(operation, ["requestBody", "content", "application/json", "schema"]);
+    let text = Json.object().put("type", "string");
+    let integer = Json.object().put("type", "integer");
+    resource_contract(doc) and listing_contract(doc) and matches(doc, ["openapi"], "\"3.1.0\"")
+        and matches(doc, ["components", "securitySchemes", "bearer", "scheme"], "\"bearer\"")
+        and matches(
+    operation,
+    ["parameters"],
+    "[{\"in\":\"path\",\"name\":\"project\",\"required\":true,\"schema\":{\"type\":\"string\"}}]",
+)
+        and input_errors(doc, path, "title")
+        and input_errors(doc, "/tasks/preview", "title")
+        and input_errors(doc, "/projects/{project}/tasks/draft", "title")
+        and input_errors(doc, "/projects/{project}/notes/preview", "text")
+        and matches(operation, ["security"], "[{\"bearer\":[]}]")
+        and matches(operation, ["requestBody", "required"], "true")
+        and nonblank_schema(input, "title")
+        and nonblank_schema(field(doc, ["paths", "/projects/{project}/notes/preview", "post", "requestBody", "content", "application/json", "schema"]), "text")
+        and matches(input, ["required"], "[\"title\"]")
+        and matches(input, ["properties", "title", "type"], "\"string\"")
+        and success_contract(doc, path, "201", "Task committed", ["id", "project", "title"],
+            Json.encode({id: integer, project: text, title: text}))
+        and success_contract(doc, "/tasks/preview", "200", "Task preview", ["title"],
+            Json.encode({title: text}))
+        and success_contract(doc, "/projects/{project}/tasks/draft", "200", "Project task draft",
+            ["project", "title"], Json.encode({project: text, title: text}))
+        and success_contract(doc, "/projects/{project}/notes/preview", "200", "Project note preview",
+            ["project", "text"], Json.encode({project: text, text: text}))
+        and matches(responses, ["400", "description"], "\"Malformed JSON\"")
+        and protected_errors(doc, path, ["auth_unavailable", "storage_unavailable"])
+        and protected_errors(doc, "/projects/{project}/tasks/draft", ["auth_unavailable"])
+        and protected_errors(doc, "/projects/{project}/notes/preview", ["auth_unavailable"])
+        and matches(preview_responses, ["401"], "null")
+        and matches(preview_responses, ["403"], "null")
+        and matches(preview_responses, ["429", "headers", "Retry-After", "schema", "minimum"], "1")
+        and matches(preview_responses, ["429", "content", "application/json", "schema", "properties", "error", "enum"], "[\"rate_limited\"]")
+        and matches(preview_responses, ["503", "content", "application/json", "schema", "properties", "error", "enum"], "[\"rate_limit_unavailable\"]")
+        and matches(responses, ["403", "description"], "\"Project access denied\"")
+        and matches(responses, ["422", "description"], "\"Invalid input\"")
+        and matches(responses, ["200"], "null")
+        and matches(doc, ["paths", "/tasks/preview", "post", "operationId"], "\"previewTask\"")
+        and matches(doc, ["paths", "/projects/{project}/tasks/draft", "post", "operationId"], "\"draftTask\"")
+        and matches(
+    doc,
+    ["paths", "/projects/{project}/notes/preview", "post", "operationId"],
+    "\"previewNote\"",
+).
+
+export_contract(): Bool ->
+    let command =
+        Process.command("../../bin/turlo")
+            .with_arguments(["openapi", "export"])
+            .with_working_directory("examples/tasks")
+            .with_timeout_ms(180_000);
+    case command.run() {
+        Err(reason) ->
+            let _printed = eprintln(reason.message);
+            false;
+        Ok(output) ->
+            if {
+                output.status != 0 -> let _printed = eprintln(output.stderr);
+                false;
+                _ -> case Json.parse(output.stdout) {
+                    Ok(document) -> contract(document);
+                    Err(_) -> false
+                }
+            }
+    }.
+
+assert(export_contract());
+println("Turlo CLI OpenAPI contract passed").

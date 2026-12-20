@@ -1,0 +1,55 @@
+/** Attach typed Turlo filters to standard HTTP routers. */
+module turlo.routing.RouterFilters.
+
+import std.http.Router.
+import turlo.routing.Middleware.{RequestFilter, ResponseFilter}.
+
+/** Adds trait-constrained filter composition to a router. */
+pub trait RouterFilters[Routes] {
+    /** Register a request filter in this router scope and return the updated routes. */
+    (router: Routes) filter(filter: RequestFilter): Routes.
+    /** Register a response transformer in this scope. Transformers run in reverse registration
+     * order.
+     */
+    (router: Routes) response_filter(filter: ResponseFilter): Routes.
+}.
+
+/** Adapt typed filters to the standard router callbacks while retaining router scoping. */
+pub impl RouterFilters for Router {
+    /** Capture the filter and delegate each request to its inspect method before handler
+     * dispatch.
+     */
+    (router: Router) filter(filter: RequestFilter): Router ->
+        router.use((request) -> filter.inspect(request)).
+    /** Apply the filter to the request and current response as the response pipeline unwinds. */
+    (router: Router) response_filter(filter: ResponseFilter): Router ->
+        router.map_response((request, response) -> filter.transform(request, response)).
+}.
+
+/** An immutable sequence of typed filters for one application router. */
+pub struct Filters { #attach: (Router) -> Router }.
+
+/** Build a filter sequence without constructing a router or running a filter. */
+pub constructor Filters {
+    /** Start with no middleware. */
+    (): Filters -> Filters { #attach: (router: Router) -> router }
+}.
+
+/** Register the sequence in declaration order before mounting routes. */
+pub (filters: Filters) mount(router: Router): Router ->
+    let attach = filters.#attach;
+    attach(router).
+
+/** Append a sequence without changing either original declaration. */
+pub (filters: Filters) then(next: Filters): Filters ->
+    Filters { #attach: (router: Router) -> next.mount(filters.mount(router)) }.
+
+/** Defer the ordinary router operations until application boot. */
+pub impl RouterFilters for Filters {
+    /** Check admission in declaration order. */
+    (filters: Filters) filter(filter: RequestFilter): Filters ->
+        Filters { #attach: (router: Router) -> filters.mount(router).filter(filter) }.
+    /** Transform responses in reverse order, including early responses. */
+    (filters: Filters) response_filter(filter: ResponseFilter): Filters ->
+        Filters { #attach: (router: Router) -> filters.mount(router).response_filter(filter) }.
+}.

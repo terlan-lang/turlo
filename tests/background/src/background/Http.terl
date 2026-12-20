@@ -1,0 +1,57 @@
+/** Demonstrate independent request children and background work on a live VM. */
+module background.Http.
+
+import std.collections.Map.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Err, Ok}.
+import std.http.{Request, Response, Router}.
+import std.io.File.
+import std.service.Context.
+import std.vm.Process.
+import turlo.runtime.{Tasks, Work}.
+import turlo.runtime.Work.Budget.
+
+type MissingContext.
+
+/** Keep the independent callback blocked until the client has seen HTTP 202. */
+finish(root: String, tries: Int): Unit ->
+    if {
+        tries == 0 -> Unit;
+        File.exists(root + "/release") ->
+            when {
+                Some(context) <- Context.current();
+                true <- context.request_id.is_empty() and context.connection_id.is_empty();
+                None <- context.trace;
+                None <- context.deadline;
+                false <- Context.cancelled()
+            } else { _ -> let _failure = File.write_text(root + "/result", "unexpected context"); Unit };
+            let _written = File.write_text(root + "/result", "finished"); Unit;
+        _ -> Process.sleep(Process.timer(10)); finish(root, tries - 1)
+    }.
+
+start(root: String): Response ->
+    when { true <- not root.is_empty() } else { _ -> Response.text("missing fixture", 500) };
+    _ <- Tasks.background(() -> finish(root, 500));
+    Response.text("accepted", 202).
+
+double(value: Int, budget: Budget): Result[Int, Error] ->
+    when { Some(context) <- Context.current(); true <- not context.request_id.is_empty() and budget.active() }
+    else { _ -> Err(Error(MissingContext, "Missing request context")) };
+    Ok(value * 2).
+
+parallel(_request: Request): Response ->
+    when {
+        Ok(scope) <- Tasks.parallel(2);
+        Ok(budget) <- Work.within_ms(2000);
+        Ok(values) <- scope.map([1,2,3], budget, double)
+    } else { _ -> Response.text("task failed", 500) };
+    Response().json(values).
+
+/** Keep the test path in the host configuration. */
+pub configure_router(environment: Map[String, String]): Router ->
+    let root = case environment.get("TURLO_TASK_ROOT") { Some(path) -> path; None -> "" };
+    Router().get("/parallel", parallel).get("/start", (_request: Request) -> start(root)).
+
+/** Declare the same routes for offline discovery. */
+pub router(): Router -> configure_router(Map()).

@@ -1,0 +1,6 @@
+template Inventory { initial: String, } -> html {
+    <main ng-app>
+        <stock-list search={initial}></stock-list>
+        <stock-list search="B"></stock-list>
+    </main>
+}.

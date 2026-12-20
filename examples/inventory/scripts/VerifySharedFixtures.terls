@@ -1,0 +1,60 @@
+#!/usr/bin/env -S terlc run
+/** Two depots share a finite product series using independent database sessions. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.NewProduct.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.{Error, Result}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.PooledSession.
+import turlo.orm.Factories.{Factory, Fake, Fixtures, SharedFixtures, Codes, Numbers, UniqueExhausted}.
+import turlo.runtime.{Tasks, Work}.
+import turlo.runtime.Work.Budget.
+
+type Failed.
+type Depot = {url: String, code: String}.
+
+/** Four possible keys with the same ordering for both providers. */
+products(code: String, seed: Int): Factory[NewProduct] ->
+    Codes(1, "abcd").unique().combine(Numbers(1, 50).sample(seed),
+        (fake: Fake, key: String, quantity: Int) -> NewProduct(key, code).with_quantity(quantity)).
+
+/** Each actor opens its own connection and inserts its allocated batch once. */
+stock(shared: SharedFixtures[String], depot: Depot, _budget: Budget): Result[String, Error] ->
+    let local = shared.using(depot.code);
+    when { Ok(drafts) <- local.draw(products, 2) }
+    else { _ -> Err(Error(Failed, "expected a unique pair")) };
+    when {
+        Ok(pool) <- connect(depot.url);
+        Ok(2) <- Product.insert_many_in(PooledSession(pool), "shared-fixtures", drafts)
+    } else { Err(reason) -> Err(reason); _ -> Err(Error(Failed, "expected two stored rows")) };
+    Ok(depot.code).
+
+verify(): Bool ->
+    let project = "shared-fixtures";
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(2) <- Warehouse.insert_many_in(PooledSession(pool), project, [NewWarehouse("east", "First"), NewWarehouse("west", "Second")]);
+        Ok(workers) <- Tasks.parallel(2);
+        Ok(budget) <- Work.within_ms(10000)
+    } else { _ -> false };
+    let depots = [{url: url, code: "east"}, {url: url, code: "west"}];
+    let selected = Product.bind(pool, project).query();
+    when {
+        Ok(done) <- Fixtures("east", 37).parallel(workers, depots, budget, stock);
+        true <- done.values == ["east", "west"];
+        Err(UniqueExhausted) <- done.rest.take(products);
+        Ok(["a", "b", "c", "d"]) <- selected.select(Product.column_code());
+        Ok(2) <- selected.filter(Product.by_warehouse("east")).count();
+        Ok(2) <- selected.filter(Product.by_warehouse("west")).count();
+        Ok(values) <- selected.select(Product.column_quantity());
+        true <- Numbers(1, 50).sample(37).drafts(4) == Ok(values)
+    } else { _ -> false };
+    true.
+
+assert(verify());
+println("Independent workers persisted four distinct keys and one seeded quantity sequence").

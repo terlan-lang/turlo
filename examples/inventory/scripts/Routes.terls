@@ -1,0 +1,5 @@
+#!/usr/bin/env -S terlc run
+import inventory.Http.
+import turlo.routing.Routes.list_routes.
+
+list_routes(Http.router()).

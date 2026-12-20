@@ -1,0 +1,71 @@
+#!/usr/bin/env -S terlc run
+import std.collections.{List, Map}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import std.io.Console.println.
+import middleware.Configuration.
+import middleware.Configuration.ConfigurationError.
+import middleware.Greetings.{GreetingSource, PrefixGreeting}.
+import middleware.Http.
+import middleware.Http.Application.
+import turlo.routing.Routes.Route.
+
+struct FixedGreeting { message: String }.
+impl GreetingSource for FixedGreeting {
+    (source: FixedGreeting) greet(name: String): String -> source.message.
+}.
+
+greeting(routes: List[Route], request: Request): Response ->
+    case routes {
+        [] -> Response().with_status(404);
+        [route | rest] -> if {
+            route.name == "greet" -> let handler = route.handler; handler(request);
+            _ -> greeting(rest, request)
+        }
+    }.
+
+matches(response: Response, application: String, message: String): Bool ->
+    response.status_code() == 200
+        and response.body_text() == Some(Json.encode({application: application, message: message}).to_string()).
+
+capture_json(request: Request): Json ->
+    let captured = case request.param("file") {
+        Some(value) -> Some(value);
+        None -> request.param("*")
+    };
+    case captured {
+        Some(value) -> Json.encode(value);
+        None -> Json.null()
+    }.
+
+assert(capture_json(Request(params = [{"file", "report"}, {"*", "fallback"}])).to_string() == "\"report\"");
+assert(capture_json(Request(params = [{"*", "fallback"}])).to_string() == "\"fallback\"");
+assert(capture_json(Request()).to_string() == "null");
+
+let alpha = Application(settings = Configuration.from_environment(Map({"TURLO_APPLICATION_NAME", " alpha "})));
+let beta = Application(settings = Configuration.from_environment(Map({"TURLO_APPLICATION_NAME", "beta"})));
+let request = Request(params = [{"name", "Ada"}]);
+let hello = PrefixGreeting(prefix = "Hello");
+let welcome = PrefixGreeting(prefix = "Welcome");
+let fake = FixedGreeting(message = "test service");
+assert(matches(alpha.greet(request, hello), "alpha", "Hello, Ada"));
+assert(matches(beta.greet(request, welcome), "beta", "Welcome, Ada"));
+assert(matches(alpha.greet(request, fake), "alpha", "test service"));
+let alpha_routes = alpha.routes(hello);
+let beta_routes = beta.routes(fake);
+assert(matches(greeting(beta_routes.entries, request), "beta", "test service"));
+assert(matches(greeting(alpha_routes.entries, request), "alpha", "Hello, Ada"));
+assert(matches(greeting(beta_routes.entries, request), "beta", "test service"));
+assert(alpha.router(hello).routes() == beta.router(fake).routes());
+assert(Http.router().routes() == Http.configure_router(Map({"TURLO_APPLICATION_NAME", "beta"})).routes());
+assert(Configuration.from_environment(Map[String, String]()).name == Ok("middleware"));
+let invalid = Configuration.from_environment(Map({"TURLO_APPLICATION_NAME", "  "}));
+assert(invalid.name == Err(ConfigurationError(name = "TURLO_APPLICATION_NAME", problem = "empty")));
+let unavailable = Application(settings = invalid).greet(request, hello);
+assert(unavailable.status_code() == 503 and unavailable.body_text() == Some("{\"error\":\"configuration_unavailable\"}"));
+let missing = alpha.greet(Request(), hello);
+assert(missing.status_code() == 400 and missing.body_text() == Some("{\"error\":\"missing_name\"}"));
+assert(matches(alpha.greet(request, hello), "alpha", "Hello, Ada"));
+println("Independent application settings, service implementations, and captured route handlers passed").

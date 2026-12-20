@@ -1,0 +1,56 @@
+#!/usr/bin/env -S terlc run
+/** Verify scoped, required and optional parent links without extra handlers. */
+import inventory.Product.
+import std.collections.Map.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.crypto.Hash.
+import std.data.Json.
+import std.http.{Request, Router}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.auth.Members.BearerScope.
+import turlo.http.OpenApi.
+import turlo.database.PostgresSessions.Session.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.RouteSet.
+import turlo.testing.TestClient.TestClient.
+
+routes(storage: Session): RouteSet ->
+    let access = BearerScope(Some("path-a"), Some(Hash.sha256("nested-token")));
+    RouteSet().resource("/projects/:project/warehouses/:warehouse/products",
+        Product.under_warehouse("warehouses.products", access, storage))
+        .resource("/projects/:project/backups/:backup/products",
+            Product.under_backup("backups.products", access, storage)).
+
+run(): Bool ->
+    let headers = [{"authorization", "Bearer nested-token"}];
+    let offline = routes(Session(None));
+    let params = Map({"project", "path-a"}, {"warehouse", "main"}, {"code", "one"});
+    let path = "/projects/path-a/warehouses/main/products/one";
+    assert(offline.url("warehouses.products.show", params) == Ok(path));
+    let unavailable = TestClient(offline.mount(Router()));
+    assert(unavailable.send(Request(path = path)).status_code() == 401);
+    assert(unavailable.send(Request(path = "/projects/path-b/warehouses/main/products/one", headers = headers)).status_code() == 403);
+    assert(unavailable.send(Request(path = path, headers = headers)).status_code() == 503);
+    when {
+        Ok(entry) <- OpenApi.paths(Json.object(), offline).get("/projects/{project}/warehouses/{warehouse}/products/{code}");
+        Ok(operation) <- entry.get("get");
+        Ok(parameters) <- operation.get("parameters");
+        Ok(parent) <- parameters.at(2);
+        Ok(name) <- parent.get("name");
+        Ok("warehouse") <- name.as_string();
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL")
+    } else { _ -> false };
+    let client = TestClient(routes(Session(Some(url))).mount(Router()));
+    assert(client.send(Request(path = path, headers = headers)).status_code() == 200);
+    let unrelated = client.send(Request(path = "/projects/path-a/warehouses/west/products/one", headers = headers));
+    let missing = client.send(Request(path = "/projects/path-a/warehouses/main/products/absent", headers = headers));
+    assert(unrelated.status_code() == 404 and missing.status_code() == 404);
+    assert(unrelated.body_text() == missing.body_text());
+    assert(client.send(Request(path = "/projects/path-a/backups/west/products/one", headers = headers)).status_code() == 200);
+    assert(client.send(Request(path = "/projects/path-a/backups/main/products/one", headers = headers)).status_code() == 404);
+    client.send(Request(path = "/projects/path-a/backups/west/products/two", headers = headers)).status_code() == 404.
+
+assert(run());
+println("Nested product binding, access order, optional parents, URL and OpenAPI passed").

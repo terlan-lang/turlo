@@ -1,0 +1,197 @@
+/** Immutable loaded values with explicit, optimistic persistence operations. */
+module turlo.orm.Records.
+
+import std.core.{Error, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.collections.List.
+
+/** An immutable snapshot of a value, its scoped key and the revision used for optimistic
+ * writes.
+ */
+pub struct Loaded[Key, Value] {
+    key: Key,
+    value: Value,
+    revision: Int,
+}.
+
+/** Compare complete scoped keys of two snapshots of the same model.
+ * Revisions and field changes do not affect identity. No SQL runs. */
+pub (record: Loaded[Key, Value]) same_record(other: Loaded[Key, Value]): Bool ->
+    record.key == other.key.
+
+/** A typed field before and after a stored update. Nullable fields retain both options. */
+pub type FieldChange[T] = {previous: T, current: T}.
+
+/** Compare a field or derived value on two snapshots of the same scoped record.
+ * Return None for a different identity or an unchanged value. Select the text
+ * representation of a JSON document when comparing its serialized content. */
+pub (record: Loaded[Key, Value]) changed[T](original: Loaded[Key, Value], select: (Value) -> T): Option[FieldChange[T]] ->
+    when { true <- record.same_record(original) } else { _ -> None };
+    let before = select(original.value);
+    let current = select(record.value);
+    if { before == current -> None; _ -> Some({previous: before, current: current}) }.
+
+/** Extract scoped keys in input order without dropping repeated records. */
+pub keys[Key, Value](rows: List[Loaded[Key, Value]]): List[Key] ->
+    [record.key | record <- rows].
+
+/** No record matches the key or selection within the provider's scope. */
+pub type MissingRecord.
+/** The stored revision changed since this snapshot was loaded. Reload before deciding
+ * whether to retry.
+ */
+pub type RevisionConflict.
+/** The revision is nonpositive or cannot be incremented within the integer range. */
+pub type InvalidRevision.
+/** A missing record, revision failure or provider error from an explicit update. */
+pub type UpdateError = MissingRecord | RevisionConflict | InvalidRevision | Error.
+
+/** Related values are read by key at call time, independently of the loaded revision. */
+pub trait Relationship[Provider, Key, Related] {
+    /** Fetch related values for the supplied key. Apply the key's access scope and report
+     * storage failures.
+     */
+    (provider: Provider) load_related(key: Key): Result[Related, Error].
+}.
+
+/** Read related values now through the provider using this record's key. The loaded snapshot
+ * stays unchanged.
+ */
+pub (record: Loaded[Key, Value]) related[Provider, Related](
+    provider: Relationship[Provider, Key, Related],
+): Result[Related, Error] ->
+    provider.load_related(record.key).
+
+/** Return one result per input position, including repeated and absent keys. */
+pub trait BatchRelationship[Provider, Key, Related] {
+    /** Resolve the keys in order. Include one result for every input, using the provider's empty
+     * representation for missing relationships.
+     */
+    (provider: Provider) load_batch(keys: List[Key]): Result[List[Related], Error].
+}.
+
+/** The batch provider returned a different number of values than requested keys. */
+type RelationshipCountMismatch.
+
+/** Skip the provider for empty input. Otherwise load one batch, check its length and
+ * propagate storage or count errors. The provider owns ordering.
+ */
+pub related_many[Provider, Key, Related](
+    keys: List[Key], provider: BatchRelationship[Provider, Key, Related],
+): Result[List[Related], Error] ->
+    case keys {
+        [] -> Ok([]);
+        _ -> when { Ok(values) <- provider.load_batch(keys) } else { Err(error) -> Err(error) };
+            if {
+                values.length() == keys.length() -> Ok(values);
+                _ -> Err(Error(RelationshipCountMismatch, "Expected one relationship result per key"))
+            }
+    }.
+
+/** Atomically compare the expected revision and apply the change. On success return a new
+ * loaded value and leave the input record unchanged.
+ */
+pub trait UpdateProvider[Provider, Key, Value, Change] {
+    /** Update only the matching key and revision. Distinguish absence, a stale revision and
+     * storage failure in the returned error.
+     */
+    (provider: Provider) update_record(key: Key, revision: Int, change: Change): Result[Loaded[Key, Value], UpdateError].
+}.
+
+/** Reject nonpositive and maximum integer revisions before calling the provider. On success
+ * use the returned snapshot for subsequent updates.
+ */
+pub (record: Loaded[Key, Value]) update[Provider, Change](
+    change: Change,
+    provider: UpdateProvider[Provider, Key, Value, Change],
+): Result[Loaded[Key, Value], UpdateError] ->
+    if {
+        record.revision <= 0 or record.revision == 9223372036854775807 -> Err(InvalidRevision);
+        _ -> provider.update_record(record.key, record.revision, change)
+    }.
+
+/** Delete a scoped record only if its revision still matches. */
+pub trait DeleteProvider[Provider, Key, Value] {
+    /** Return the deleted snapshot. Distinguish stale revisions, missing keys and driver failures. */
+    (provider: Provider) delete_record(key: Key, revision: Int): Result[Loaded[Key, Value], UpdateError].
+}.
+
+/** Explicitly remove this revision through the provider. The snapshot stays readable.
+ * Deletion does not increment the revision, so the maximum positive revision is valid.
+ */
+pub (record: Loaded[Key, Value]) delete[Provider](
+    provider: DeleteProvider[Provider, Key, Value],
+): Result[Loaded[Key, Value], UpdateError] ->
+    if {
+        record.revision <= 0 -> Err(InvalidRevision);
+        _ -> provider.delete_record(record.key, record.revision)
+    }.
+
+/** Preserve expected optimistic failures as values inside a transaction. Driver and
+ * decoding errors must reach the transaction boundary so the write rolls back.
+ */
+pub for_commit[T](outcome: Result[T, UpdateError]): Result[Result[T, UpdateError], Error] ->
+    case outcome {
+        Err(Error {code: code, message: message}) -> Err(Error(code, message));
+        _ -> Ok(outcome)
+    }.
+
+/** Extract present foreign keys in reverse order for a single batch read. */
+present_keys[Key](keys: List[Option[Key]], found: List[Key]): List[Key] ->
+    case keys {
+        [] -> found;
+        [slot | rest] -> case slot {
+            Some(key) -> present_keys(rest, [key | found]);
+            None -> present_keys(rest, found)
+        }
+    }.
+
+/** Consume the reversed batch and restore null positions and input order. */
+restore_links[Key, Value](keys: List[Option[Key]], values: List[Value], result: List[Value], missing: Value): Result[List[Value], Error] ->
+    case keys {
+        [] -> if {
+            values.is_empty() -> Ok(result);
+            _ -> Err(Error(RelationshipCountMismatch, "Unexpected extra relationship result"))
+        };
+        [slot | rest] -> case slot {
+            None -> restore_links(rest, values, [missing | result], missing);
+            Some(_) -> case values {
+                [value | tail] -> restore_links(rest, tail, [value | result], missing);
+                [] -> Err(Error(RelationshipCountMismatch, "Missing relationship result"))
+            }
+        }
+    }.
+
+/** Load a nullable relationship in one batch. Null keys receive the supplied missing value and
+ * never reach the provider. Empty and all-null inputs skip storage entirely.
+ */
+pub optional_many[Provider, Key, Value](
+    keys: List[Option[Key]], provider: BatchRelationship[Provider, Key, Value], missing: Value,
+): Result[List[Value], Error] ->
+    // Keep Key explicit across imported generic calls so present string keys survive specialization.
+    let present = present_keys[Key](keys, []);
+    if {
+        present.is_empty() -> Ok([missing | _key <- keys]);
+        _ -> case provider.load_batch(present) {
+            Err(error) -> Err(error);
+            Ok(values) -> restore_links(reverse_keys[Key](keys, []), values, [], missing)
+        }
+    }.
+
+/** Reverse input slots to align them with the compacted batch. */
+reverse_keys[Key](keys: List[Option[Key]], result: List[Option[Key]]): List[Option[Key]] ->
+    case keys {
+        [] -> result;
+        [key | rest] -> reverse_keys(rest, [key | result])
+    }.
+
+/** Transform the present records in one batch and restore absent slots.
+ * The callback must return one item per supplied record in callback order.
+ * Empty and all-absent inputs never invoke the callback.
+ */
+pub map_present[Key, Value](keys: List[Option[Key]], transform: (List[Key]) -> Result[List[Value], Error], missing: Value): Result[List[Value], Error] ->
+    let present = present_keys[Key](keys, []);
+    when { false <- present.is_empty() } else { _ -> Ok([missing | _key <- keys]) };
+    when { Ok(values) <- transform(present) } else { Err(reason) -> Err(reason) };
+    restore_links[Key, Value](reverse_keys[Key](keys, []), values, [], missing).

@@ -1,0 +1,213 @@
+/** Generate absolute links from named routes and authenticate exact request targets. */
+module turlo.routing.Links.
+
+import std.collections.{List, Map}.
+import std.core.{Int, Option, Result, String}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.data.Json.JsonEncodable.
+import std.http.{Request, Response}.
+import std.http.Router.{Continue, MiddlewareResult, Respond}.
+import std.net.Uri.
+import std.time.Clock.
+import turlo.routing.Middleware.RequestFilter.
+import turlo.routing.Routes.{RouteSet, Route, UrlError, InvalidPattern}.
+
+/** The public origin or backend host is not a canonical HTTP authority. */
+pub type InvalidOrigin.
+/** Provide at least 32 bytes of independently generated secret material. */
+pub type InvalidSecret.
+/** The key must be an object with string, integer or boolean values. */
+pub type InvalidKey.
+/** Expiration must be a positive Unix timestamp in seconds. */
+pub type InvalidExpiry.
+/** Preserve the named-route error, including a missing capture or ambiguous name. */
+pub struct RouteFailure { reason: UrlError }.
+/** Named-route resolution, capture validation or link input failure. */
+pub type LinkError = RouteFailure | InvalidKey | InvalidExpiry.
+
+/** A fixed public origin. Forwarded headers never select a destination. */
+pub struct Origin { #base: String, #scheme: String, #host: String, #backend: String }.
+
+/** Require an exact canonical origin without credentials, path, query or fragment.
+ * Supply lowercase HTTP or HTTPS and omit the trailing slash and default port.
+ */
+pub origin(base: String): Result[Origin, InvalidOrigin] ->
+    when {
+        Some({scheme, host}) <- base.split_once("://");
+        true <- scheme == "https" or scheme == "http";
+        false <- host.contains("@") or host.contains("/") or host.contains("?") or host.contains("#");
+        Ok(uri) <- Uri.parse(base);
+        Some(_) <- uri.host();
+        true <- uri.to_string() == base + "/"
+    } else { _ -> Err(InvalidOrigin) };
+    Ok(Origin { #base: base, #scheme: scheme, #host: host, #backend: "" }).
+
+/** Require the configured backend Host and a single matching X-Forwarded-Host
+ * and X-Forwarded-Proto. Use only on a listener restricted to a trusted proxy
+ * that replaces these headers. No header can change the configured public URL.
+ */
+pub (site: Origin) behind_proxy(backend: String): Result[Origin, InvalidOrigin] ->
+    when { Ok(_) <- origin("http://" + backend) } else { _ -> Err(InvalidOrigin) };
+    Ok(Origin { #base: site.#base, #scheme: site.#scheme, #host: site.#host, #backend: backend }).
+
+/** Bind an independent random secret for this application to the validated origin. */
+pub (site: Origin) signing(secret: String): Result[SignedLinks, InvalidSecret] ->
+    if {
+        secret.byte_size() < 32 -> Err(InvalidSecret);
+        _ -> Ok(SignedLinks { #origin: site, #secret: secret })
+    }.
+
+/** A signer and router admission filter bound to one public origin. */
+pub struct SignedLinks { #origin: Origin, #secret: String }.
+
+/** A filter that captures configuration at startup and validates the origin during dispatch.
+ * The source server permits URI parsing inside requests. Invalid configuration returns 503.
+ */
+pub struct LinkFilter { #base: String, #secret: String, #backend: Option[String] }.
+
+/** Protect a router with an absolute public origin and a secret from configuration. */
+pub constructor LinkFilter {
+    /** Require the configured origin and secret. */
+    (base: String, secret: String): LinkFilter ->
+        LinkFilter { #base: base, #secret: secret, #backend: None }
+}.
+
+/** Require the backend authority and matching forwarded host and protocol.
+ * Restrict the listener to the proxy and have it replace both headers.
+ */
+pub (filter: LinkFilter) behind_proxy(backend: String): LinkFilter ->
+    LinkFilter { #base: filter.#base, #secret: filter.#secret, #backend: Some(backend) }.
+
+/** Validate an explicitly configured proxy even when its authority is empty. */
+configured(site: Origin, backend: Option[String]): Result[Origin, InvalidOrigin] ->
+    case backend { None -> Ok(site); Some(host) -> site.behind_proxy(host) }.
+
+/** Defer URI parsing until request handling on the source server. */
+pub impl RequestFilter for LinkFilter {
+    /** Reject invalid configuration before attempting to admit a signed request. */
+    (filter: LinkFilter) inspect(request: Request): MiddlewareResult ->
+        when {
+            Ok(site) <- origin(filter.#base);
+            Ok(selected) <- configured(site, filter.#backend);
+            Ok(signer) <- selected.signing(filter.#secret)
+        } else { _ -> Respond(Response.text("Unavailable", 503)) };
+        signer.inspect(request).
+}.
+
+/** Format typed key fields without converting nested values or null to path text. */
+scalar(value: Json): Result[String, InvalidKey] ->
+    case value.as_string() {
+        Ok(text) -> Ok(text);
+        Err(_) -> case value.as_int() {
+            Ok(number) -> Ok(number.to_string());
+            Err(_) -> case value.as_bool() {
+                Ok(flag) -> Ok(if { flag -> "true"; _ -> "false" });
+                Err(_) -> Err(InvalidKey)
+            }
+        }
+    }.
+
+/** Convert a generated scoped key into the parameter map expected by Route.url. */
+parameters(key: Json, names: List[String], values: Map[String, String]): Result[Map[String, String], InvalidKey] ->
+    case names {
+        [] -> Ok(values);
+        [name | rest] ->
+            when { Ok(value) <- key.get(name); Ok(text) <- scalar(value) } else { _ -> Err(InvalidKey) };
+            _ <- values.put(name, text);
+            parameters(key, rest, values)
+    }.
+
+/** Preserve the route's method and reject paths that a URL parser would normalize. */
+target(site: Origin, route: Route, key: Json): Result[String, LinkError] ->
+    when {
+        Ok(names) <- key.keys();
+        Ok(values) <- parameters(key, names, Map[String, String]())
+    } else { _ -> Err(InvalidKey) };
+    when { Ok(path) <- route.url(values) } else { Err(error) -> Err(RouteFailure(reason = error)) };
+    let url = site.#base + path;
+    when { Ok(parsed) <- Uri.parse(url); true <- parsed.to_string() == url }
+    else { _ -> Err(RouteFailure(reason = InvalidPattern(path = route.path))) };
+    Ok(url).
+
+/** Fill captures from a generated record key or a named object. Extra fields are ignored. */
+pub (site: Origin) absolute[Key](routes: RouteSet, name: String, key: JsonEncodable[Key]): Result[String, LinkError] ->
+    when { Ok(route) <- routes.resolve(name) } else { Err(error) -> Err(RouteFailure(reason = error)) };
+    target(site, route, Json.encode(key)).
+
+/** Separate the signing domain, HTTP method and absolute URL. */
+payload(method: String, url: String): String ->
+    "turlo.link.v1\n" + method + "\n" + url.
+
+/** Build a canonical query with only the optional expiration and final signature. */
+issue(signer: SignedLinks, routes: RouteSet, name: String, key: Json, expiry: String): Result[String, LinkError] ->
+    when { Ok(route) <- routes.resolve(name) } else { Err(error) -> Err(RouteFailure(reason = error)) };
+    when { Ok(url) <- target(signer.#origin, route, key) } else { Err(error) -> Err(error) };
+    let unsigned = url + expiry;
+    let tag = Hash.hmac_sha256(signer.#secret, payload(route.method_name(), unsigned));
+    let separator = if { expiry == "" -> "?signature="; _ -> "&signature=" };
+    Ok(unsigned + separator + tag).
+
+/** Authenticate a named absolute URL without an expiration. The signature binds the HTTP method. */
+pub (signer: SignedLinks) signed[Key](routes: RouteSet, name: String, key: JsonEncodable[Key]): Result[String, LinkError] ->
+    issue(signer, routes, name, Json.encode(key), "").
+
+/** Generate a signed link expiring at the supplied Unix second. */
+pub (signer: SignedLinks) temporary[Key](routes: RouteSet, name: String, key: JsonEncodable[Key],
+    expires: Int): Result[String, LinkError] ->
+    if {
+        expires <= 0 -> Err(InvalidExpiry);
+        _ -> issue(signer, routes, name, Json.encode(key), "?expires=" + expires.to_string())
+    }.
+
+/** Use only the configured authority and explicitly admitted forwarding mode. */
+matches_origin(site: Origin, request: Request): Bool ->
+    when { Some(host) <- request.header("host") } else { _ -> false };
+    if {
+        site.#backend == "" -> host.lowercase() == site.#host;
+        _ -> host.lowercase() == site.#backend
+            and request.header("x-forwarded-host") == Some(site.#host)
+            and request.header("x-forwarded-proto") == Some(site.#scheme)
+    }.
+
+/** Authenticate the exact wire path and expiration, without decoding or reordering fields. */
+verify(signer: SignedLinks, request: Request, expiry: String, signature: String): Bool ->
+    when { Some({"signature", tag}) <- signature.split_once("=") } else { _ -> false };
+    let url = signer.#origin.#base + request.path() + expiry;
+    Hash.verify_hmac_sha256(signer.#secret, payload(request.method(), url), tag).
+
+/** Validate against a server-supplied Unix second. Reject duplicate, extra or reordered
+ * query fields. A link is expired at its deadline. Use valid for the system clock.
+ */
+pub (signer: SignedLinks) valid_at(request: Request, now: Int): Bool ->
+    when {
+        true <- now >= 0 and matches_origin(signer.#origin, request);
+        false <- request.path().contains("?") or request.path().contains("#")
+    } else { _ -> false };
+    case request.query_string().split("&") {
+        [signature] -> verify(signer, request, "", signature);
+        [expiry, signature] ->
+            when {
+                Some({"expires", text}) <- expiry.split_once("=");
+                Some(deadline) <- Int.from_string(text);
+                true <- deadline > now and deadline.to_string() == text
+            } else { _ -> false };
+            verify(signer, request, "?" + expiry, signature);
+        _ -> false
+    }.
+
+/** Validate a signed request using the server clock. */
+pub (signer: SignedLinks) valid(request: Request): Bool ->
+    signer.valid_at(request, Clock.unix_time_ns() div 1000000000).
+
+/** Protect an entire router scope without exposing the reason for signature failure. */
+pub impl RequestFilter for SignedLinks {
+    /** Continue only for a valid link. Return the same denial for expired and modified URLs. */
+    (signer: SignedLinks) inspect(request: Request): MiddlewareResult ->
+        if {
+            signer.valid(request) -> Continue;
+            _ -> Respond(Response().with_status(403).json({error: "invalid_signature"}))
+        }.
+}.

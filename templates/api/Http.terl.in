@@ -1,0 +1,102 @@
+/** Shared startup, HTTP routes and offline OpenAPI contract for __NAME__. */
+module __APP__.Http.
+
+import __APP__.Mounted.
+import __APP__.Plugins.
+import __APP__.Database.
+import turlo.database.PostgresSessions.Session.
+import turlo.foundation.Extensions.Registry.
+import std.collections.Map.
+import std.core.{Error, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response, Router}.
+import std.io.Console.println.
+import turlo.foundation.Application.
+import turlo.foundation.Application.Bootstrap.
+import turlo.console.Commands.{Input, Signature}.
+import turlo.http.OpenApi.
+import turlo.routing.Routes.{Get, Route, RouteSet}.
+
+/** Immutable application services. Open live connections in request or job scopes. */
+pub struct Services { name: String, routes: RouteSet, plugins: Registry }.
+
+/** Reject an explicitly blank application name before declaring routes. */
+type InvalidName.
+
+/** Use the default name only when the setting is absent. */
+application_name(environment: Map[String, String]): Result[String, Error] ->
+    case environment.get("TURLO_APP_NAME") {
+        None -> Ok("__NAME__");
+        Some(value) -> if {
+            value.trim() == "" -> Err(Error(InvalidName, "TURLO_APP_NAME must not be blank"));
+            _ -> Ok(value.trim())
+        }
+    }.
+
+/** Build the immutable route configuration from the startup snapshot. */
+settings(environment: Map[String, String]): Result[Services, Error] ->
+    when { Ok(registry) <- Plugins.packages().resolve(environment) } else { Err(reason) -> Err(reason) };
+    configured_services(environment, registry).
+
+/** Validate the complete route collection before startup. */
+configured_services(environment: Map[String, String], registry: Registry): Result[Services, Error] ->
+    when { Ok(name) <- application_name(environment) } else { Err(error) -> Err(error) };
+    let base = RouteSet().add(Route(Get, "/health", health, describe_health));
+    when { Ok(mounted) <- registry.mount(Mounted.routes(base, environment)) } else { Err(reason) -> Err(reason) };
+    Ok(Services(name = name, routes = mounted, plugins = registry)).
+
+/** Keep the default services or replace them with a test provider. */
+provide(services: Services): Result[Services, Error] -> Ok(services).
+
+/** Report process liveness without opening a database connection. */
+health(_request: Request): Response -> Response().json({status: "ok"}).
+
+/** Describe liveness without opening storage. */
+describe_health(): Json ->
+    let schema = OpenApi.object_schema(Json.encode({status: OpenApi.string_enum(["ok"])}), ["status"]);
+    Json.encode({operationId: "health", responses: {"200": OpenApi.response("Service is running", schema)}}).
+
+/** Supply the same route set to the HTTP and command entry points. */
+pub routes(services: Services): RouteSet -> services.routes.
+
+/** Print the configured name as text or JSON. */
+about(services: Services, input: Input): Result[Int, Error] ->
+    let _printed = println(input.output(services.name, {name: services.name}));
+    Ok(0).
+
+/** Resolve one registry from the boot environment, preserving application commands. */
+prepare(environment: Map[String, String], plan: Bootstrap[Services, Services]): Result[Bootstrap[Services, Services], Error] ->
+    when { Ok(registry) <- Plugins.packages().resolve(environment) } else { Err(reason) -> Err(reason) };
+    let configured = plan.configuring((values: Map[String, String]) -> configured_services(values, registry));
+    let url = environment.get("TERLAN_DATABASE_URL");
+    Ok(__PLUGIN_INSTALL__).
+
+/** Inspect routes without running plugin lifecycle callbacks. */
+pub declarations(): Bootstrap[Services, Services] ->
+    Bootstrap(settings, provide, routes).command("about",
+        Signature("Show the application name").flag("json").handler(about)).
+
+/** The same definition supplies HTTP and command execution. */
+pub bootstrap(): Bootstrap[Services, Services] -> declarations().preparing(prepare).
+
+/** Admit only a valid configuration. An empty route table fails the server's
+ * comparison with the offline declaration if settings are invalid. */
+pub configure_router(environment: Map[String, String]): Router ->
+    case bootstrap().boot(environment) { Ok(app) -> app.router(); Err(_) -> Router() }.
+
+/** Discover routes without starting services or running plugin hooks. */
+pub router(): Router ->
+    when { Ok(declared) <- settings(Map[String, String]()) } else { _ -> Router() };
+    declared.plugins.router(routes(declared)).
+
+/** Build the OpenAPI document from the same offline route declarations. */
+pub openapi(): Json ->
+    when { Ok(declared) <- settings(Map[String, String]()) } else { _ -> Json.object() };
+    document(declared).
+
+/** Build the API contract from an already validated service graph. */
+pub document(services: Services): Json ->
+    OpenApi.document(services.name, "0.1.0", OpenApi.paths(Json.object(), services.routes),
+        Json.encode({securitySchemes: {bearer: {"type": "http", scheme: "bearer"}}})).

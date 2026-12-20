@@ -1,0 +1,45 @@
+module tests.RateLimitsTest.
+
+import std.core.{Error, Result}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.http.Router.{Continue, Respond}.
+import turlo.routing.RateLimits.{Counter, Limit}.
+
+type ProbeCounter.
+type CounterFailure.
+
+impl Counter for ProbeCounter {
+    (store: ProbeCounter) consume(key: String, limit: Limit): Result[Int, Error] ->
+        case key {
+            "full" -> Ok(limit.seconds);
+            "failure" -> Err(Error(CounterFailure, "private storage details"));
+            "invalid" -> Ok(-1);
+            _ -> Ok(0)
+        }.
+}.
+
+@test
+pub admits_only_available_slots(): Bool ->
+    let quota = Limit(requests = 2, seconds = 30);
+    when {
+        Continue <- quota.check(ProbeCounter, "free");
+        Respond(full) <- quota.check(ProbeCounter, "full")
+    } else { _ -> false };
+    full.status_code() == 429 and full.header_values("Retry-After") == ["30"]
+        and full.header_values("Cache-Control") == ["no-store"]
+        and full.body_text() == Some("{\"error\":\"rate_limited\"}").
+
+@test
+pub rejects_bad_configuration_and_counter_failures(): Bool ->
+    let quota = Limit(requests = 2, seconds = 30);
+    when {
+        Respond(zero) <- Limit(requests = 0, seconds = 30).check(ProbeCounter, "free");
+        Respond(negative) <- Limit(requests = 2, seconds = -1).check(ProbeCounter, "free");
+        Respond(empty) <- quota.check(ProbeCounter, "  ");
+        Respond(invalid) <- quota.check(ProbeCounter, "invalid");
+        Respond(failed) <- quota.check(ProbeCounter, "failure")
+    } else { _ -> false };
+    zero.status_code() == 503 and negative.status_code() == 503 and empty.status_code() == 503
+        and invalid.status_code() == 503 and failed.status_code() == 503
+        and failed.body_text() == Some("{\"error\":\"rate_limit_unavailable\"}").

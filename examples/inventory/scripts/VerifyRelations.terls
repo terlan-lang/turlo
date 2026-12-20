@@ -1,0 +1,521 @@
+#!/usr/bin/env -S terlc run
+/** Check selective eager loading, inverse filters and ordered counts against PostgreSQL. */
+import inventory.{Product, Warehouse, Specification}.
+import inventory.Specification.NewSpecification.
+import inventory.Warehouse.{NewWarehouse, WarehouseChange}.
+import inventory.Product.NewProduct.
+import inventory.Product.{ProductDescending, ProductRelations}.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.Pool.
+import std.http.Request.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.PublicPaths.DuplicatePublicLink.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Match only public fields. The query trace around this call must remain unchanged. */
+projections(loaded: ProductRelations, absent: ProductRelations, unloaded: ProductRelations): Bool ->
+    when {
+        Some(place) <- loaded.backup;
+        Ok(properties) <- Product.relations_schema(include_backup = true).get("properties");
+        Ok(links) <- properties.get("relations");
+        Ok(allowed) <- links.get("properties");
+        Err(_) <- allowed.get("warehouse");
+        Ok(backup) <- allowed.get("backup");
+        Ok(options) <- backup.get("anyOf");
+        Ok(projected) <- options.at(0);
+        true <- projected.to_string() == Warehouse.public_schema().to_string();
+        Ok(missing) <- options.at(1);
+        true <- missing.to_string() == Json.encode({"type": "null"}).to_string()
+    } else { _ -> false };
+    let data = Product.public_json(loaded.record);
+    let empty = Json.encode({data: data, relations: Json.object()}).to_string();
+    let selected = Json.encode({data: data, relations: {backup: Warehouse.public_json(place)}});
+    let no_target = Json.encode({data: Product.public_json(absent.record), relations: {backup: Json.null()}});
+    loaded.relations_json().to_string() == empty
+        and loaded.relations_json(include_backup = true).to_string() == selected.to_string()
+        and unloaded.relations_json(include_backup = true).to_string() == empty
+        and absent.relations_json(include_backup = true).to_string() == no_target.to_string().
+
+/** Write a single line per completed statement with its placeholder count. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** The trace contains one line for each SQL statement plus a trailing newline. */
+reads(path: String, expected: Int): Bool ->
+    when { Ok(sql) <- File.read_text(path) } else { _ -> false };
+    sql.split("\n").length() == expected + 1.
+
+/** Select a duplicate link only once and distinguish an unloaded value from an absent key. */
+selected(pool: Pool, path: String): Bool ->
+    let mapper = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path)));
+    let primary = Product.warehouse_link();
+    let backup = Product.backup_link();
+    let query = mapper.query().filter(Product.by_quantity(5)).order_by(ProductDescending);
+    let chosen = query.include([backup, backup]);
+    when {
+        Ok(page) <- Pagination(default_size = 3).read(Request());
+        Ok(next) <- Pagination(default_size = 3).read(Request(query_string = "page=2"));
+        false <- File.exists(path);
+        Ok(result) <- chosen.fetch(page);
+        [c, b, a] <- result.body().data;
+        Some(west) <- c.backup;
+        true <- c.loaded(backup) and not c.loaded(primary) and c.warehouse == None;
+        true <- a.loaded(backup) and a.backup == None and b.backup == c.backup and west.value.label == "Annex";
+        true <- c.record.key.code == "c" and a.record.key.code == "a" and reads(path, 2);
+        Ok(empty) <- chosen.fetch(next);
+        true <- empty.body().total == 3 and empty.body().data == [] and reads(path, 3);
+        Ok(parents) <- query.include([]).fetch(page);
+        [first, _, _] <- parents.body().data;
+        true <- not first.loaded(backup) and not first.loaded(primary) and first.record == c.record and reads(path, 4);
+        Ok(full) <- query.include_all().fetch(page);
+        [both, _, _] <- full.body().data;
+        true <- both.loaded(backup) and both.loaded(primary) and both.backup == c.backup and reads(path, 7);
+        true <- projections(both, a, first) and reads(path, 7);
+        Ok([one, two, three]) <- mapper.load_links([c.record, a.record, c.record], [primary]);
+        Some(main) <- one.warehouse;
+        true <- main.value.label == "Central" and one.loaded(primary) and not one.loaded(backup);
+        true <- one.warehouse == three.warehouse and two.warehouse == Some(west) and reads(path, 8);
+        Ok([absent]) <- mapper.load_links([a.record], [backup]);
+        Ok([]) <- mapper.load_links([], [backup, primary])
+    } else { _ -> false };
+    absent.loaded(backup) and absent.backup == None and reads(path, 8).
+
+/** Filter before grouping and return one count per original key, including zeros. */
+inverse(pool: Pool, path: String): Bool ->
+    let mapper = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path)));
+    let main = {tenant: "gamma", depot: "main"};
+    let west = {tenant: "gamma", depot: "west"};
+    let foreign = {tenant: "alpha", depot: "main"};
+    let keys = [main, west, foreign, main, {tenant: "gamma", depot: "missing"}];
+    let matching = [Product.by_quantity(5).or_where(Product.by_project("alpha"))];
+    when {
+        Ok([]) <- mapper.count_for_warehouse([]);
+        Ok([]) <- mapper.for_backup([], matching);
+        false <- File.exists(path);
+        Ok([2, 1, 0, 2, 0]) <- mapper.count_for_warehouse(keys, matching);
+        Ok(sql) <- File.read_text(path);
+        true <- reads(path, 1) and sql.starts_with("4 WITH scoped") and sql.contains("count(s.code)") and not sql.contains("alpha");
+        true <- sql.contains("quantity IS NOT DISTINCT FROM $3") and sql.contains("project IS NOT DISTINCT FROM $4");
+        Ok([[b, c], [a], [], repeated, []]) <- mapper.for_warehouse(keys, matching);
+        true <- b.key.code == "b" and c.key.code == "c" and a.key.code == "a" and repeated == [b, c];
+        Ok([0, 2, 0, 0, 0]) <- mapper.count_for_backup(keys);
+        Ok([0, 0, 0, 0, 0]) <- mapper.count_for_backup(keys, [Product.by_quantity(6)]);
+        Ok([[], [only], [], [], []]) <- mapper.for_backup(keys, [Product.by_code("c")])
+    } else { _ -> false };
+    only.key.code == "c" and reads(path, 5).
+
+/** Independent filters on two links to the same table must not remove parents. */
+constrained(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path)));
+    let selected = products.query().filter(Product.by_quantity(5));
+    let main = Warehouse.by_label("Central");
+    let west = Warehouse.by_label("Annex");
+    let primary = Product.warehouse_link([main]);
+    let backup = Product.backup_link([west]);
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- selected.include([backup, primary]).fetch(page);
+        [a, b, c] <- result.body().data;
+        true <- result.body().total == 3 and a.record.key.code == "a" and c.record.key.code == "c";
+        true <- a.loaded(Product.warehouse_link()) and a.warehouse == None and a.backup == None;
+        Some(first) <- b.warehouse;
+        Some(second) <- b.backup;
+        true <- first.value.label == "Central" and second.value.label == "Annex" and c.warehouse == b.warehouse;
+        Ok(sql) <- File.read_text(path);
+        true <- reads(path, 3) and sql.contains("display_name IS NOT DISTINCT FROM $3") and not sql.contains("Annex") and not sql.contains("Central");
+        Ok(contradiction) <- selected.include([primary, Product.warehouse_link([west])]).fetch(page);
+        [left, middle, right] <- contradiction.body().data;
+        true <- left.warehouse == None and middle.warehouse == None and right.warehouse == None and reads(path, 5);
+        Ok(filtered) <- selected.with_warehouse([west]).fetch(page);
+        [only, excluded, last] <- filtered.body().data;
+        true <- filtered.body().total == 3 and only.warehouse == Some(second) and excluded.warehouse == None and last.warehouse == None;
+        true <- reads(path, 7);
+        Ok([Some(repeated), None, Some(again)]) <- products.load_backup([b.record, a.record, b.record], [west]);
+        true <- repeated == second and again == second and reads(path, 8);
+        Ok([None, None]) <- products.load_backup([a.record, a.record], [west]);
+        true <- reads(path, 8);
+        Ok([None, None]) <- products.load_backup([b.record, c.record], [main]);
+        Ok([one, two]) <- products.load_links([a.record, b.record], [primary])
+    } else { _ -> false };
+    one.warehouse == None and two.warehouse == Some(first) and reads(path, 10).
+
+/** A warehouse-to-products-to-backup traversal shares the target batch across groups. */
+nested(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path)));
+    let main = {tenant: "gamma", depot: "main"};
+    let west = {tenant: "gamma", depot: "west"};
+    let other = {tenant: "alpha", depot: "main"};
+    let missing = {tenant: "gamma", depot: "absent"};
+    let keys = [main, other, west, main, missing];
+    let backup = Product.backup_link([Warehouse.by_label("Annex")]);
+    let selected = products.query().filter(Product.by_quantity(5)).order_by(ProductDescending).include([backup]);
+    when {
+        Ok([]) <- selected.load_for_warehouse([]);
+        false <- File.exists(path);
+        Ok([[c, b], [], [a], [again, last], []]) <- selected.load_for_warehouse(keys);
+        true <- reads(path, 2) and c.record.key.code == "c" and b.record.key.code == "b" and a.record.key.code == "a";
+        Some(place) <- c.backup;
+        true <- place.value.label == "Annex" and b.backup == c.backup and a.backup == None;
+        true <- again.record == c.record and last.record == b.record and again.backup == c.backup;
+        true <- a.loaded(backup) and not a.loaded(Product.warehouse_link());
+        Ok([[], []]) <- selected.load_for_warehouse([other, missing]);
+        true <- reads(path, 3);
+        Ok([[only]]) <- selected.load_for_warehouse([west]);
+        true <- only.backup == None and reads(path, 4);
+        Ok([[], [first, second]]) <- products.query().include_all().load_for_backup([main, west]);
+        Some(primary) <- first.warehouse;
+        Some(fallback) <- second.backup;
+        true <- reads(path, 7);
+        Ok([filled, untouched, empty, duplicate]) <- products.load_missing([b, first, a, last],
+            [Product.warehouse_link(), Product.backup_link([Warehouse.by_label("Central")])]);
+        true <- filled.warehouse == Some(primary) and filled.backup == Some(fallback);
+        true <- untouched.warehouse == first.warehouse and untouched.backup == first.backup;
+        true <- duplicate.warehouse == filled.warehouse and empty.backup == None and empty.warehouse == Some(fallback)
+    } else {
+        Err(reason) -> _ <- println(reason.message); false;
+        _ -> _ <- println("Nested relationships had unexpected records or query counts"); false
+    };
+    first.record.key.code == "b" and second.record.key.code == "c" and primary.value.label == "Central"
+        and fallback.value.label == "Annex" and reads(path, 8).
+
+/** Measure a page or an existing batch in one statement, keeping empty groups and repeated keys. */
+statistics(pool: Pool, path: String): Bool ->
+    let parents = Warehouse.bind(pool, "gamma");
+    let mapper = parents.observing(QueryEvents().listen(Capture(path = path)));
+    let all = Product.field_quantity().stats_for_warehouse();
+    let filtered = Product.field_quantity().stats_for_warehouse([Product.by_quantity(6).or_where(Product.by_project("alpha"))]);
+    let notes = Product.field_description().stats_for_warehouse();
+    let backup = Product.field_quantity().stats_for_backup();
+    when {
+        Ok(page) <- Pagination(2).page();
+        Ok(far) <- Pagination(2).page(3);
+        Ok(Some(main)) <- parents.find("main");
+        Ok(Some(west)) <- parents.find("west");
+        Ok(Some(other)) <- Warehouse.bind(pool, "alpha").find("main");
+        Ok([]) <- mapper.load_stats([], all);
+        false <- File.exists(path);
+        Ok(result) <- mapper.query().with_stats(page, all);
+        [first, second] <- result.body().data;
+        true <- reads(path, 1) and result.body().total == 2 and first.record == main and second.record == west;
+        true <- first.stats.count == 2 and first.stats.exists and first.stats.sum == Some(10);
+        true <- second.stats.minimum == Some(5) and second.stats.maximum == Some(6) and second.stats.average == Some(5.5);
+        Ok(constrained) <- mapper.query([Warehouse.by_label("Central")]).with_stats(page, filtered);
+        [empty] <- constrained.body().data;
+        true <- empty.record == main and empty.stats.count == 0 and not empty.stats.exists;
+        true <- empty.stats.sum == None and empty.stats.average == None and reads(path, 2);
+        Ok(past) <- mapper.query().with_stats(far, filtered);
+        [] <- past.body().data;
+        true <- past.body().total == 2 and reads(path, 3);
+        Ok([one, two, foreign, repeated]) <- mapper.load_stats([west, main, other, west], all);
+        true <- one == second and two == first and repeated == one and foreign.record == other;
+        true <- not foreign.stats.exists and foreign.stats.sum == None and reads(path, 4);
+        Ok([blank, present]) <- mapper.load_stats([main, west], notes);
+        true <- blank.stats.count == 2 and blank.stats.exists and blank.stats.minimum == None and blank.stats.maximum == None;
+        true <- present.stats.minimum == Some("") and present.stats.maximum == Some("") and reads(path, 5);
+        Ok([absent, found]) <- mapper.load_stats([main, west], backup);
+        true <- absent.stats.count == 0 and found.stats.sum == Some(10) and reads(path, 6);
+        Ok([none, single]) <- mapper.load_stats([main, west], filtered);
+        true <- none.stats.count == 0 and single.stats.count == 1 and single.stats.average == Some(6.0);
+        Ok(sql) <- File.read_text(path);
+        true <- reads(path, 7) and sql.contains("GROUP BY") and sql.contains("product_description AS __metric");
+        false <- sql.contains("Central") or sql.contains("alpha") or sql.contains("gamma")
+    } else { _ -> false };
+    true.
+
+/** Aggregate only visible parents. A separate group can overflow without breaking page one. */
+limits(pool: Pool): Bool ->
+    let parents = Warehouse.bind(pool, "stats");
+    let products = Product.bind(pool, "stats");
+    let totals = Product.field_quantity().stats_for_warehouse();
+    let notes = Specification.field_note().stats_for_product();
+    when {
+        Ok(_) <- parents.create(NewWarehouse("a", "Normal"));
+        Ok(_) <- parents.create(NewWarehouse("z", "Large"));
+        Ok(small) <- products.create(NewProduct("cup", "a"));
+        Ok(_) <- products.create(NewProduct("large", "z").with_quantity(5000000000000000000));
+        Ok(_) <- products.create(NewProduct("larger", "z").with_quantity(5000000000000000000));
+        Ok(_) <- Specification.bind(pool, "stats").create(NewSpecification("item", "cup", "Fragile"));
+        Ok(page) <- Pagination(1).page();
+        Ok(next) <- Pagination(1).page(2);
+        Ok(first) <- parents.query().with_stats(page, totals);
+        [only] <- first.body().data;
+        true <- first.body().total == 2 and only.stats.sum == Some(0) and only.stats.exists;
+        Err(_) <- parents.query().with_stats(next, totals);
+        Ok([measured]) <- products.load_stats([small], notes);
+        true <- measured.stats.minimum == Some("Fragile") and measured.stats.count == 1;
+        Ok(result) <- products.query().with_stats(page, notes);
+        [mapped] <- result.body().data;
+        true <- mapped == measured
+    } else { _ -> false };
+    true.
+
+/** Preserve positive, filtered-out and null-key slots while filling mixed batches. */
+missing(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "gamma");
+    let mapper = products.observing(QueryEvents().listen(Capture(path = path)));
+    let main = Product.warehouse_link();
+    let backup = Product.backup_link();
+    let central = Product.warehouse_link([Warehouse.by_label("Central")]);
+    let annex = Product.warehouse_link([Warehouse.by_label("Annex")]);
+    let hidden = Product.backup_link([Warehouse.by_label("Central")]);
+    when {
+        Ok(Some(a)) <- products.find("a");
+        Ok(Some(b)) <- products.find("b");
+        Ok(Some(c)) <- products.find("c");
+        Ok([known]) <- products.load_links([b], [main]);
+        Some(place) <- known.warehouse;
+        Ok([excluded]) <- products.load_links([c], [hidden]);
+        true <- excluded.loaded(backup) and excluded.backup == None;
+        Ok([raw, fresh]) <- products.load_links([a, b], []);
+        Ok([]) <- mapper.load_missing([], [main, backup]);
+        Ok([same]) <- mapper.load_missing([known], []);
+        true <- same.warehouse == Some(place) and not same.loaded(backup);
+        Ok(absent) <- ProductRelations(a).load_missing(mapper, [backup]);
+        true <- absent.loaded(backup) and absent.backup == None and not raw.loaded(backup);
+        Ok(kept) <- excluded.load_missing(mapper, [backup]);
+        true <- kept.loaded(backup) and kept.backup == None;
+        false <- File.exists(path);
+        Ok([first, second, third, fourth, repeated]) <- mapper.load_missing(
+            [known, excluded, absent, fresh, known], [annex, backup, backup]);
+        true <- reads(path, 2);
+        true <- first.warehouse == Some(place) and place.value.label == "Central" and fourth.warehouse == None;
+        true <- first.loaded(backup) and fourth.loaded(main) and second.loaded(main);
+        true <- first.record == b and second.record == c and third.record == a and fourth.record == b;
+        true <- second.backup == None and second.warehouse == None;
+        Some(west) <- first.backup;
+        true <- third.warehouse == Some(west) and third.backup == None and west.value.label == "Annex";
+        true <- repeated.warehouse == first.warehouse and repeated.backup == first.backup and fourth.backup == first.backup;
+        Ok([cached, cached_empty]) <- mapper.load_missing([first, second], [central, backup]);
+        true <- cached.backup == Some(west) and cached_empty.warehouse == None and cached_empty.backup == None;
+        true <- reads(path, 2);
+        Ok(single) <- ProductRelations(b).load_missing(mapper, [central, annex]);
+        true <- single.loaded(main) and single.warehouse == None and not single.loaded(backup);
+        Ok(again) <- single.load_missing(mapper, [main]);
+        true <- again.warehouse == None and reads(path, 3);
+        Ok([refreshed]) <- mapper.load_links([again.record], [main]);
+        true <- refreshed.warehouse == Some(place) and reads(path, 4)
+    } else { _ -> false };
+    true.
+
+/** Refresh replays the original constraints even when the previous result was empty. */
+refresh_links(pool: Pool, path: String): Bool ->
+    let products = Product.bind(pool, "refresh");
+    let places = Warehouse.bind(pool, "refresh");
+    let events = QueryEvents().listen(Capture(path = path));
+    let observed = products.observing(events);
+    let primary = Product.warehouse_link();
+    let central = Product.warehouse_link([Warehouse.by_label("Central")]);
+    let annex = Product.warehouse_link([Warehouse.by_label("Annex")]);
+    let backup = Product.backup_link();
+    when {
+        Ok(main) <- places.create(NewWarehouse("main", "Central"));
+        Ok(west) <- places.create(NewWarehouse("west", "Annex"));
+        Ok(part) <- products.create(NewProduct("part", "main"));
+        Ok([before]) <- products.load_links([part], [central]);
+        Some(original) <- before.warehouse;
+        Ok([missing]) <- products.load_links([part], [annex]);
+        true <- missing.loaded(primary) and missing.warehouse == None;
+        Ok([both]) <- products.load_links([part], [annex, central]);
+        Ok(None) <- before.refresh(Product.bind(pool, "other").observing(events));
+        false <- File.exists(path);
+        Ok(changed) <- products.associate_warehouse(part, west.key);
+        Ok(Some(filtered)) <- before.refresh(observed);
+        true <- filtered.record == changed and filtered.warehouse == None and filtered.loaded(primary);
+        true <- not filtered.loaded(backup) and reads(path, 2);
+        true <- before.record == part and original == main;
+        Ok(Some(found)) <- missing.refresh(observed);
+        true <- found.warehouse == Some(west) and reads(path, 4);
+        Ok(Some(combined)) <- both.refresh(observed);
+        true <- combined.warehouse == None and reads(path, 6);
+        Ok(renamed) <- west.update(WarehouseChange().set_label("Central"), places);
+        Ok(Some(visible)) <- filtered.refresh(observed);
+        true <- visible.warehouse == Some(renamed) and reads(path, 8);
+        Ok(Some(raw)) <- ProductRelations(part).refresh(observed);
+        true <- raw.record == changed and not raw.loaded(primary) and reads(path, 9);
+        Ok(_) <- changed.delete(products);
+        Ok(None) <- found.refresh(observed)
+    } else { _ -> false };
+    reads(path, 10) and found.warehouse == Some(west).
+
+/** Check required slots and their null alternatives independently of the loader. */
+path_schema(schema: Json): Bool ->
+    let warehouse = {anyOf: [Warehouse.public_schema(), Json.encode({"type": "null"})]};
+    let product = Json.encode({"type": "object", required: ["data", "relations"], additionalProperties: false,
+        properties: {data: Product.public_schema(), relations: {"type": "object", required: ["warehouse"],
+            properties: {warehouse: warehouse}, additionalProperties: false}}});
+    let expected = Json.encode({"type": "object", required: ["data", "relations"], additionalProperties: false,
+        properties: {data: Specification.public_schema(), relations: {"type": "object", required: ["product"],
+            properties: {product: {anyOf: [product, Json.encode({"type": "null"})]}}, additionalProperties: false}}});
+    schema.to_string() == expected.to_string().
+
+/** Follow exactly the selected public branch. The schema must describe the
+ * same two levels and expose neither private fields nor sibling links. */
+public_paths(pool: Pool, path: String): Bool ->
+    let specs = Specification.bind(pool, "public");
+    let observed = specs.observing(QueryEvents().listen(Capture(path = path)));
+    let view = Specification.public_product_path().through(Product.public_warehouse_path());
+    let filtered = Specification.public_product_path().through(Product.public_warehouse_path([Warehouse.by_label("Hidden")]));
+    let excluded = Specification.public_product_path([Product.by_code("other")]).through(Product.public_warehouse_path());
+    when {
+        Ok(place) <- Warehouse.bind(pool, "public").create(NewWarehouse("a", "Central"));
+        Ok(cup) <- Product.bind(pool, "public").create(NewProduct("cup", "a"));
+        Ok(spec) <- specs.create(NewSpecification("item", "cup", "Private"));
+        Ok([]) <- observed.load_public([], view);
+        false <- File.exists(path);
+        Ok([first, copy]) <- observed.load_public([spec, spec], view);
+        true <- reads(path, 2) and first.to_string() == copy.to_string();
+        Ok([gap]) <- observed.load_public([spec], filtered);
+        true <- reads(path, 4);
+        Ok([absent]) <- observed.load_public([spec], excluded);
+        true <- reads(path, 5);
+        true <- path_schema(view.schema()) and path_schema(filtered.schema())
+    } else { _ -> false };
+    let data = Specification.public_json(spec);
+    let target = {data: Product.public_json(cup), relations: {warehouse: Warehouse.public_json(place)}};
+    let missing = {data: Product.public_json(cup), relations: {warehouse: Json.null()}};
+    first.to_string() == Json.encode({data: data, relations: {product: target}}).to_string()
+        and gap.to_string() == Json.encode({data: data, relations: {product: missing}}).to_string()
+        and absent.to_string() == Json.encode({data: data, relations: {product: Json.null()}}).to_string()
+        and reads(path, 5).
+
+/** Require an array of public children with no nullable alternative. */
+products_schema(items: Json): Json ->
+    Json.encode({"type": "object", required: ["data", "relations"], additionalProperties: false,
+        properties: {data: Warehouse.public_schema(), relations: {"type": "object", required: ["products"],
+            properties: {products: {"type": "array", items: items}}, additionalProperties: false}}}).
+
+/** Match ordered public arrays and nested collections with one read per populated step. */
+public_groups(pool: Pool, path: String): Bool ->
+    let places = Warehouse.bind(pool, "public-groups");
+    let observed = places.observing(QueryEvents().listen(Capture(path = path)));
+    let products = Product.bind(pool, "public-groups");
+    let specs = Specification.bind(pool, "public-groups");
+    let children = Product.public_children_via_warehouse();
+    let notes = Specification.public_children_via_product();
+    let nested = children.each(notes);
+    let missing = Product.public_children_via_warehouse([Product.by_code("absent")]).each(notes);
+    let backup = Product.public_children_via_warehouse([Product.by_code("cup")]).each(Product.public_backup_path());
+    when {
+        Ok(main) <- places.create(NewWarehouse("a", "Central"));
+        Ok(empty) <- places.create(NewWarehouse("b", "Empty"));
+        Ok(other) <- Warehouse.bind(pool, "foreign-public").create(NewWarehouse("a", "Foreign"));
+        Ok(tea) <- products.create(NewProduct("tea", "a"));
+        Ok(cup) <- products.create(NewProduct("cup", "a"));
+        Ok(spec) <- specs.create(NewSpecification("detail", "cup", "Private"));
+        true <- children.schema().to_string() == products_schema(Product.public_schema()).to_string();
+        true <- nested.schema().to_string() == products_schema(notes.schema()).to_string();
+        Ok([]) <- observed.load_public([], nested);
+        false <- File.exists(path);
+        Ok([flat]) <- observed.load_public([main], children);
+        true <- reads(path, 1);
+        Ok([first, gap, foreign, copy]) <- observed.load_public([main, empty, other, main], nested);
+        true <- reads(path, 3) and copy.to_string() == first.to_string();
+        Ok([excluded]) <- observed.load_public([main], missing);
+        true <- reads(path, 4);
+        Ok([one]) <- observed.load_public([main], backup)
+    } else { _ -> false };
+    let data = Warehouse.public_json(main);
+    let a = Product.public_json(cup);
+    let b = Product.public_json(tea);
+    let full = Json.encode({data: a, relations: {specifications: [Specification.public_json(spec)]}});
+    let none = Json.encode({data: b, relations: {specifications: Json.array()}});
+    let single = Json.encode({data: a, relations: {backup: Json.null()}});
+    flat.to_string() == Json.encode({data: data, relations: {products: [a, b]}}).to_string()
+        and first.to_string() == Json.encode({data: data, relations: {products: [full, none]}}).to_string()
+        and gap.to_string() == Json.encode({data: Warehouse.public_json(empty), relations: {products: Json.array()}}).to_string()
+        and foreign.to_string() == Json.encode({data: Warehouse.public_json(other), relations: {products: Json.array()}}).to_string()
+        and excluded.to_string() == Json.encode({data: data, relations: {products: Json.array()}}).to_string()
+        and one.to_string() == Json.encode({data: data, relations: {products: [single]}}).to_string()
+        and reads(path, 5).
+
+/** Check mixed sibling cardinalities and the public schemas of all three targets. */
+sibling_schema(): Json ->
+    let place = Json.encode({anyOf: [Warehouse.public_schema(), Json.encode({"type": "null"})]});
+    let notes = Json.encode({"type": "array", items: Specification.public_schema()});
+    Json.encode({"type": "object", required: ["data", "relations"], additionalProperties: false,
+        properties: {data: Product.public_schema(), relations: {"type": "object",
+            required: ["warehouse", "backup", "specifications"],
+            properties: {warehouse: place, backup: place, specifications: notes}, additionalProperties: false}}}).
+
+/** Share one parent read across siblings, including repeated positions. */
+public_siblings(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let places = Warehouse.bind(pool, "gamma");
+    let products = Product.bind(pool, "gamma");
+    let specs = Specification.bind(pool, "gamma");
+    let primary = Product.public_warehouse_path();
+    let both = primary.alongside(Product.public_backup_path());
+    let details = both.alongside(Specification.public_children_via_product());
+    let children = Product.public_children_via_warehouse([Product.by_code("b")]);
+    let group = children.each(details);
+    let view = Specification.public_product_path().through(details);
+    let duplicate = children.alongside(Product.public_children_via_backup());
+    let repeated = children.each(both.alongside(primary));
+    when {
+        Ok(Some(main)) <- places.find("main");
+        Ok(Some(west)) <- places.find("west");
+        Ok(Some(item)) <- products.find("b");
+        Ok(spec) <- specs.create(NewSpecification("public-b", "b", "Private"));
+        true <- details.schema().to_string() == sibling_schema().to_string();
+        true <- group.schema().to_string() == products_schema(sibling_schema()).to_string();
+        true <- duplicate.schema().to_string() == "false" and repeated.schema().to_string() == "false";
+        Err(collision) <- places.observing(events).load_public([main], duplicate);
+        true <- collision.code == DuplicatePublicLink;
+        Err(nested) <- places.observing(events).load_public([main], repeated);
+        true <- nested.code == DuplicatePublicLink;
+        Err(forward) <- specs.observing(events).load_public([spec],
+            Specification.public_product_path().through(primary.alongside(primary)));
+        true <- forward.code == DuplicatePublicLink;
+        false <- File.exists(path);
+        Ok([first, gap, copy]) <- places.observing(events).load_public([main, west, main], group);
+        true <- reads(path, 4) and first.to_string() == copy.to_string();
+        Ok([loaded]) <- specs.observing(events).load_public([spec], view);
+        true <- reads(path, 8);
+        Ok([filtered]) <- products.observing(events).load_public([item],
+            primary.alongside(Product.public_backup_path([Warehouse.by_label("Hidden")])));
+        Ok(_) <- spec.delete(specs)
+    } else { _ -> false };
+    let data = Product.public_json(item);
+    let location = Warehouse.public_json(main);
+    let product = Json.encode({data: data, relations: {warehouse: location, backup: Warehouse.public_json(west),
+        specifications: [Specification.public_json(spec)]}});
+    first.to_string() == Json.encode({data: location, relations: {products: [product]}}).to_string()
+        and gap.to_string() == Json.encode({data: Warehouse.public_json(west), relations: {products: Json.array()}}).to_string()
+        and loaded.to_string() == Json.encode({data: Specification.public_json(spec), relations: {product: product}}).to_string()
+        and filtered.to_string() == Json.encode({data: data, relations: {warehouse: location, backup: Json.null()}}).to_string()
+        and reads(path, 10).
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-relations")
+    } else { _ -> false };
+    assert(public_paths(pool, root + "/public"));
+    assert(public_groups(pool, root + "/public-groups"));
+    assert(public_siblings(pool, root + "/public-siblings"));
+    assert(refresh_links(pool, root + "/refresh"));
+    assert(missing(pool, root + "/missing"));
+    assert(limits(pool));
+    assert(statistics(pool, root + "/stats"));
+    assert(selected(pool, root + "/links"));
+    assert(inverse(pool, root + "/inverse"));
+    assert(constrained(pool, root + "/constrained"));
+    assert(nested(pool, root + "/nested"));
+    Directory.remove_all(root) == Ok(Unit).
+
+assert(run());
+println("Public sibling paths, nested JSON and schemas, filtered snapshot refresh, missing-only batches, per-parent stats, selective, constrained and nested eager loads, duplicate keys, filtered inverse groups and scoped counts passed").

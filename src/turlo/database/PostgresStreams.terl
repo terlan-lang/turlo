@@ -1,0 +1,100 @@
+/** Bound PostgreSQL server cursors on the caller's transaction connection. */
+module turlo.database.PostgresStreams.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.Connection.
+import std.core.Option.{None, Some}.
+import std.time.Clock.
+import turlo.database.PostgresSessions.limit.
+import turlo.orm.QueryEvents.QueryEvents.
+
+/** Receive mapped rows from a transaction cursor or a keyset traversal in query order. */
+pub trait StreamConsumer[Consumer, Item] {
+    /** Return Ok(true) for another row, Ok(false) to finish or Err to abort the operation. */
+    (consumer: Consumer) visit(item: Item): Result[Bool, Error].
+}.
+
+/** The requested fetch size must be a positive integer. */
+pub type InvalidFetchSize.
+
+/** The count of delivered rows cannot fit a signed integer. */
+type StreamCountOverflow.
+
+/** One bounded fetch may contain more rows than the consumer requests. */
+type Progress = {delivered: Int, more: Bool}.
+
+/** A server batch did not contain the expected array of mapped rows. */
+type InvalidBatch.
+
+/** Carry one visitor through all fetches without specializing the recursive loop. */
+struct Visitor { call: (Json) -> Result[Bool, Error] }.
+
+/** Stop decoding as soon as a consumer declines another row. */
+deliver(rows: Json, index: Int, length: Int, visitor: Visitor, count: Int): Result[Progress, Error] ->
+    when { true <- index < length } else { _ -> Ok({delivered: count, more: true}) };
+    when { Some(next) <- count.checked_add(1) }
+    else { _ -> Err(Error(StreamCountOverflow, "Stream row count overflow")) };
+    when { Ok(row) <- rows.at(index) }
+    else { _ -> Err(Error(InvalidBatch, "Missing stream record")) };
+    let visit = visitor.call;
+    when { Ok(more) <- visit(row) } else { Err(reason) -> Err(reason) };
+    if {
+        more -> deliver(rows, index + 1, length, visitor, next);
+        _ -> Ok({delivered: next, more: false})
+    }.
+
+/** Refresh the request budget and transfer a single JSON array per fetch.
+ * The worker sees no individual column reads for the records inside it.
+ */
+fetch(connection: Connection, events: QueryEvents, sql: String, size: Int,
+    visitor: Visitor, delivered: Int): Result[Int, Error] ->
+    when {
+        Ok(_) <- limit(connection);
+        Ok(batch) <- events.one(connection, sql, [])
+    } else { Err(reason) -> Err(reason) };
+    when { Some(record) <- batch } else { None -> Ok(delivered) };
+    when { Ok(rows) <- record.json("__items") } else { Err(reason) -> Err(reason) };
+    when { Ok(count) <- rows.length(); true <- count > 0 and count <= size }
+    else { _ -> Err(Error(InvalidBatch, "Invalid stream batch")) };
+    when { Ok(progress) <- deliver(rows, 0, count, visitor, delivered) }
+    else { Err(reason) -> Err(reason) };
+    if {
+        progress.more and count == size -> fetch(connection, events, sql, size, visitor, progress.delivered);
+        _ -> Ok(progress.delivered)
+    }.
+
+/** Each emitted position carries the next size rows. Both windows share the
+ * same ordering. Use a bounded forward frame so the first batch can be returned
+ * without aggregating the entire selection into a single document.
+ */
+batches(sql: String, ordering: String, size: Int): String ->
+    "SELECT __items FROM (SELECT row_number() OVER w AS __n, json_agg(entry) OVER w AS __items FROM ("
+        + sql + ") AS entry WINDOW w AS (ORDER BY " + ordering + " ROWS BETWEEN CURRENT ROW AND "
+        + (size - 1).to_string() + " FOLLOWING)) AS windows WHERE (__n - 1) % " + size.to_string() + " = 0".
+
+/** Run one trusted, parameterized SELECT as a forward-only cursor. The ordering
+ * must be a trusted, deterministic list of projected columns qualified by entry.
+ * Supply application values only through params. The visitor receives individual
+ * JSON snapshots. Always attempt CLOSE after a successful declaration, including
+ * on early stop and callback errors. Preserve the original failure if closing also
+ * fails. The caller owns the transaction and must propagate errors for rollback.
+ */
+pub stream(connection: Connection, events: QueryEvents, sql: String, params: List[Json],
+    ordering: String, size: Int, visit: (Json) -> Result[Bool, Error]): Result[Int, Error] ->
+    when { true <- size > 0 } else { _ -> Err(Error(InvalidFetchSize, "Fetch size must be positive")) };
+    let name = "\"turlo_stream_" + Clock.monotonic_time_ns().to_string() + "\"";
+    let statement = "DECLARE " + name + " NO SCROLL CURSOR FOR " + batches(sql, ordering, size);
+    when {
+        Ok(_) <- limit(connection);
+        Ok(_) <- events.execute(connection, statement, params)
+    } else { Err(reason) -> Err(reason) };
+    let outcome = fetch(connection, events, "FETCH FORWARD 1 FROM " + name, size, Visitor(call = visit), 0);
+    let closed = events.execute(connection, "CLOSE " + name, []);
+    when {
+        Ok(count) <- outcome;
+        Ok(_) <- closed
+    } else { Err(reason) -> Err(reason) };
+    Ok(count).

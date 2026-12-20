@@ -1,0 +1,979 @@
+#!/usr/bin/env -S terlc run
+/** Exercise installation and validation without changing the inventory example. */
+import std.collections.List.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.io.{Directory, File}.
+import std.io.Console.{println, eprintln}.
+import std.system.{Environment, Process}.
+
+/** Resolve the same inventory dependencies for generation and consumer checks. */
+inventory_cache(): String ->
+    case Environment.get("TERLAN_PACKAGE_CACHE_DIR") {
+        Some(path) -> path;
+        _ -> Environment.current_directory() + "/examples/inventory/.terlan/packages"
+    }.
+
+/** Run the public CLI with a separate application and the inventory package cache. */
+command(root: String, args: List[String], success: Bool, marker: String): Bool ->
+    let framework = Environment.current_directory();
+    // A manifest command validates all thirteen mappers in separate compiler invocations.
+    let timeout = if { args.length() == 1 -> 900_000; _ -> 180_000 };
+    case Process.command(framework + "/bin/turlo").with_arguments(["model" | args])
+        .with_environment([Process.environment_entry("TERLAN_PACKAGE_CACHE_DIR", inventory_cache())])
+        .with_working_directory(root).with_timeout_ms(timeout).run() {
+        Err(error) -> let _shown = eprintln(error.message); false;
+        Ok(output) -> let message = output.stdout + output.stderr;
+            if {
+                (output.status == 0) == success and message.contains(marker) -> true;
+                _ -> let _shown = eprintln("unexpected model result: " + message); false
+            }
+    }.
+
+/** Check a consuming module against the generated models in the isolated app. */
+reject_projection(root: String, expression: String, marker: String): Bool ->
+    let source = "import inventory.{Product, Warehouse}.\nimport inventory.Warehouse.WarehouseField.\nimport inventory.Product.ProductColumn.\nimport std.db.Postgres.Row.\nimport std.core.{Error, Result}.\nread_int(row: Row): Result[Int, Error] -> row.int(\"__scalar\").\n"
+        + "let value = " + expression + ";\nassert(value == value).\n";
+    reject_source(root, source, marker).
+
+/** Check field ownership and matching column types without opening a database. */
+reject_query(root: String, expression: String, marker: String): Bool ->
+    let source = "import inventory.{Warehouse, Product, Reservation}.\nimport inventory.Product.{ProductQuery, ProductLink, ProductAggregate}.\nimport turlo.orm.Pagination.Page.\nimport turlo.orm.Joins.GreaterThan.\n"
+        + "probe(query: ProductQuery, page: Page): Bool -> let value = " + expression + "; true.\nassert(true).\n";
+    reject_source(root, source, marker).
+
+/** A required warehouse must come from the same model and be non-null text. */
+reject_mapping(root: String, expression: String, marker: String): Bool ->
+    let source = "import inventory.{Product, Warehouse}.\nimport inventory.Product.{ProductMapper, ProductFrom}.\n"
+        + "probe(items: ProductMapper): Bool -> let mapping = ProductFrom(Product.source_code(), " + expression + ");\n"
+        + "let result = items.insert_from(Product.rows(), mapping); true.\nassert(true).\n";
+    reject_source(root, source, marker).
+
+/** Require a failed consumer check with a diagnostic for the requested operation. */
+reject_source(root: String, source: String, marker: String): Bool ->
+    when {
+        Some(compiler) <- Environment.get("TERLC");
+        Ok(_) <- File.write_text(root + "/BadSelection.terls", source);
+        Ok(output) <- Process.command(compiler).with_arguments(["check", "BadSelection.terls"])
+            .with_environment([Process.environment_entry("TERLAN_PACKAGE_CACHE_DIR", inventory_cache())])
+            .with_working_directory(root).with_timeout_ms(180_000).run()
+    } else { _ -> false };
+    let message = output.stdout + output.stderr;
+    if {
+        output.status != 0 and message.contains(marker)
+            and (not marker.starts_with("expected: ") or message.contains("error[type_mismatch]")) -> true;
+        _ -> let _shown = eprintln("Expected " + marker + " for\n" + source + "\nReceived\n" + message); false
+    }.
+
+/** Document selections retain the model and distinguish JSON from text. */
+reject_document_projections(root: String): Bool ->
+    let start = "import inventory.{Profile, Product}.\nprobe(): Bool -> let value = ";
+    let end = "; true.\nassert(true).\n";
+    when {
+        true <- reject_source(root, start + "Profile.settings_path().value().lowercase()" + end, "receiver method `lowercase`");
+        true <- reject_source(root, start + "Profile.settings_path().text().equal_to(3)" + end, "receiver method `equal_to`");
+        true <- reject_source(root, start + "Product.field_code().equal_to(Profile.notes_path().text())" + end, "receiver method `equal_to`")
+    } else { _ -> false };
+    true.
+
+/** Prefix and binary operators preserve the mapper, input types and output type. */
+reject_operators(root: String): Bool ->
+    let unary = "import inventory.Product.\nimport turlo.orm.Subqueries.UnaryOperator.\n"
+        + "probe(op: UnaryOperator[Int, Bool]): Bool -> let value = ";
+    let start = "import inventory.{Product, Warehouse}.\nimport turlo.orm.Subqueries.BinaryOperator.\n"
+        + "probe(op: BinaryOperator[String, String, Bool]): Bool -> let value = ";
+    let end = "; true.\nassert(true).\n";
+    when {
+        true <- reject_source(root, unary + "Product.field_code().apply_operator(op)" + end, "expected: Binary");
+        true <- reject_source(root, unary + "Product.field_quantity().apply_operator(op).lowercase()" + end, "receiver method `lowercase`");
+        true <- reject_source(root, start + "Product.field_quantity().apply_operator(op, \"x\")" + end, "expected: Int");
+        true <- reject_source(root, start + "Product.field_code().apply_operator(op, 1)" + end, "receiver method `apply_operator`");
+        true <- reject_source(root, start + "Product.field_code().apply_operator(op, Warehouse.field_label())" + end, "receiver method `apply_operator`");
+        true <- reject_source(root, start + "Product.field_code().apply_operator(op, Warehouse.field_label().uppercase())" + end, "receiver method `apply_operator`");
+        true <- reject_source(root, start + "Product.field_code().apply_operator(op, Product.field_quantity().values().scalar())" + end, "receiver method `apply_operator`");
+        true <- reject_source(root, start + "Product.field_code().apply_operator(op, \"x\").lowercase()" + end, "receiver method `lowercase`")
+    } else { _ -> false };
+    true.
+
+/** Database validation must reject incompatible field, scope and list element types. */
+reject_validation(root: String, expression: String, marker: String): Bool ->
+    let source = "import inventory.Product.\nimport std.db.Postgres.Pool.\nimport turlo.validation.DatabaseRules.\nimport turlo.validation.DatabaseRules.Candidates.\n"
+        + "probe(pool: Pool): Bool -> let checks = DatabaseRules.bind(pool, " + expression + "; true.\nassert(true).\n";
+    reject_source(root, source, marker).
+
+/** A physical name cannot change the selected shape or bypass assignment rules. */
+invalid_columns(root: String): Bool ->
+    when {
+        true <- command(root, ["generate", "inventory.Bad", "profiles", "tenant", "slug", "settings", "--columns", "tenant=code,slug=project"], false, "scoped primary key");
+        true <- command(root, ["generate", "inventory.Bad", "profiles", "tenant", "slug", "settings", "--columns", "tenant=project,slug=project"], false, "duplicate mapped column");
+        true <- command(root, ["generate", "inventory.Bad", "profiles", "tenant", "slug", "settings", "--columns", "tenant=project,slug=code", "--write", "slug"], false, "selected non-key column");
+        true <- command(root, ["generate", "inventory.Bad", "warehouses", "project", "code", "label", "--columns", "label=display_name;"], false, "invalid column mapping");
+        true <- command(root, ["generate", "inventory.Bad", "warehouses", "project", "code", "label", "--columns", "label=project"], false, "duplicate mapped column");
+        true <- command(root, ["generate", "inventory.Bad", "warehouses", "project", "code", "label", "--columns", "label=display_name,label=other"], false, "duplicate mapped field");
+        true <- command(root, ["generate", "inventory.Bad", "warehouses", "project", "code", "label,alias", "--columns", "label=display_name,alias=display_name"], false, "duplicate mapped column");
+        true <- command(root, ["generate", "inventory.Bad", "warehouses", "project", "code", "label", "--columns", "missing=display_name"], false, "must be selected");
+        true <- command(root, ["generate", "inventory.Bad", "warehouses", "project", "code", "label", "--columns", "label=unknown"], false, "unsupported column label");
+        true <- command(root, ["generate", "inventory.Bad", "warehouses", "project", "code", "label,stamp", "--columns", "label=display_name,stamp=updated_at", "--write-selected"], false, "database-managed column updated_at")
+    } else { _ -> false };
+    true.
+
+/** Reject invalid mapping arguments before installing source. */
+invalid_mappings(root: String): Bool ->
+    when {
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse,quantity", "--codec", "quantity=Encrypted", "--public", "warehouse"], false, "distinct private text field");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse,quantity", "--codec", "warehouse=Encrypted", "--public", "warehouse"], false, "distinct private text field");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse,quantity", "--embed", "stock=warehouse+quantity,stock=warehouse+quantity"], false, "fresh embedded name");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse,quantity", "--embed", "stock=quantity+quantity"], false, "distinct selected embedded fields");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse,quantity", "--embed", "stock=project+quantity"], false, "distinct selected embedded fields");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse,quantity", "--embed", "stock=quantity"], false, "fresh embedded name");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse", "--belongs-to", "warehouse=Warehouse,warehouse=Warehouse"], false, "duplicate relationship");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse", "--belongs-to", "warehouse=Warehouse,backup=Warehouse"], false, "select the foreign key");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "quantity", "--write-selected", "--write", "quantity"], false, "duplicate --write");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "code"], false, "duplicate field");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "name;"], false, "invalid field");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse", "--write", "project"], false, "non-key column");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse", "--write", "revision"], false, "non-key column");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse", "--write", "warehouse,warehouse"], false, "duplicate writable");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "quantity", "--public", "warehouse"], false, "must be selected");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "quantity", "--public", "code,code"], false, "duplicate public");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "quantity", "--public", "code", "--public", "revision"], false, "duplicate --public");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse,quantity", "--write-selected", "--public", "code", "--rules", "code=nonblank"], false, "writable field");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse,quantity", "--write-selected", "--public", "code", "--rules", "quantity=min:0,quantity=min:1"], false, "duplicate rule");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse,quantity", "--write-selected", "--public", "code", "--rules", "warehouse=min:0"], false, "incompatible write rule");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse,quantity", "--write-selected", "--public", "code", "--rules", "quantity=min:no"], false, "invalid integer rule");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "quantity", "--write", "quantity"], false, "missing required insert column or default for warehouse");
+        true <- command(root, ["generate", "inventory.Bad", "products", "code", "project", "quantity"], false, "scoped primary key");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "unknown"], false, "unsupported column unknown");
+        false <- File.exists(root + "/src/inventory/Bad.terl")
+    } else { _ -> false };
+    true.
+
+/** Only declared writable fields may generate edits or listener entry points. */
+write_surface(root: String): Bool ->
+    when {
+        true <- command(root, ["generate", "inventory.ReadOnly", "products", "project", "code", "quantity"], true, "Verified");
+        Ok(read_only) <- File.read_text(root + "/src/inventory/ReadOnly.terl");
+        false <- read_only.contains("INSERT INTO");
+        false <- read_only.contains("DeleteProvider");
+        true <- read_only.contains("pub find_in(");
+        false <- read_only.contains("pub update_in(");
+        false <- read_only.contains("pub update_with[");
+        false <- read_only.contains("pub delete_with[");
+        false <- read_only.contains("pub create_many_in(");
+        false <- read_only.contains(" without_listeners()");
+        false <- read_only.contains("pub seed_in(");
+        false <- read_only.contains("pub insert_many_in(");
+        false <- read_only.contains(" seed_loaded[");
+        false <- read_only.contains(" after_creating(");
+        false <- read_only.contains("create_or_ignore(") or read_only.contains("create_many_or_ignore(");
+        true <- read_only.contains(" reload(record: ReadOnlyRecord)");
+        false <- read_only.contains("pub public_json(");
+        false <- read_only.contains("pub public_schema(");
+        false <- read_only.contains("pub resource[");
+        false <- read_only.contains("pub crud[");
+        false <- read_only.contains("pub route_key[");
+        true <- read_only.contains("pub by_quantity(value: Int)");
+        true <- read_only.contains("pub column_quantity(): Projection[ReadOnlyField, Int]");
+        true <- read_only.contains("pub joined(row: Row)");
+        true <- read_only.contains("sum_quantity(): Result[Option[Int], Error]");
+        true <- read_only.contains("pub (groups: ReadOnlyGroups[K]) sum_quantity()");
+        false <- read_only.contains("pub (groups: ReadOnlyGroups[K]) avg_warehouse()");
+        false <- read_only.contains("sum_warehouse(");
+        false <- read_only.contains("pub column_description(");
+        true <- read_only.contains("order_by_quantity(descending: Bool = false)");
+        true <- read_only.contains("filter_on(group: (Pool | Connection, String) -> ReadOnlyFilter)");
+        true <- read_only.contains("simple(page: Page)");
+        false <- read_only.contains("order_by_description(");
+        false <- read_only.contains("pub by_description(");
+        false <- read_only.contains("pub contains_quantity(");
+        false <- read_only.contains("adjust_quantity(");
+        false <- read_only.contains("find_or_create(") or read_only.contains("update_or_create(");
+        false <- read_only.contains("update_all(") or read_only.contains("delete_returning(");
+        false <- read_only.contains("update_or_insert(");
+        false <- read_only.contains("destroy_in(") or read_only.contains("destroy_with(") or read_only.contains("replicate(");
+        false <- read_only.contains("returning_first");
+        false <- read_only.contains(" seek(cursor: Cursor)");
+        true <- read_only.contains("pub impl BatchRelationship[ReadOnlyKey, Option[ReadOnlyRecord]] for ReadOnlyMapper");
+        true <- command(root, ["generate", "inventory.Restricted", "products", "project", "code", "warehouse,quantity", "--write", "warehouse"], true, "Verified");
+        Ok(restricted) <- File.read_text(root + "/src/inventory/Restricted.terl");
+        true <- restricted.contains("set_warehouse(");
+        true <- restricted.contains("pub destroy_with(storage: Session") and restricted.contains("hooks: Deletion[RestrictedRecord]");
+        true <- restricted.contains("(updates: RestrictedUpdates) warehouse()");
+        false <- restricted.contains("(updates: RestrictedUpdates) quantity(");
+        false <- restricted.contains(" quantity_value(") or restricted.contains(" quantity_from(");
+        false <- restricted.contains("set_quantity(");
+        false <- restricted.contains("adjust_quantity(");
+        false <- restricted.contains("add_quantity(");
+        false <- restricted.contains("with_quantity(")
+    } else { _ -> false };
+    true.
+
+/** Check codec and numeric mappings and database validation types. */
+check_value_types(root: String, example: String): Bool ->
+    when {
+        Ok(vault) <- File.read_text(root + "/src/inventory/Vault.terl");
+        true <- File.read_text(example + "/src/inventory/Vault.terl") == Ok(vault);
+        Ok(measurement) <- File.read_text(root + "/src/inventory/Measurement.terl");
+        true <- File.read_text(example + "/src/inventory/Measurement.terl") == Ok(measurement);
+        true <- measurement.contains("position_amount, \"::numeric\"");
+        true <- measurement.contains("position_reading, \"::double precision\"");
+        true <- measurement.contains("position_weight, \"::real\"");
+        true <- vault.contains("pub constructor VaultNote") and vault.contains(" open_backup(");
+        false <- vault.contains("(selection: VaultMatch) note(") or vault.contains("(selection: VaultMatch) category(");
+        false <- vault.contains("pub by_note(") or vault.contains("pub contains_note(") or vault.contains("pub crud[");
+        true <- reject_source(root, "import inventory.Vault.VaultChange.\nprobe(): VaultChange -> VaultChange().set_note(\"raw\").\nassert(true).\n", "expected: inventory.Vault.VaultNote");
+        true <- reject_source(root, "import inventory.Vault.{VaultChange, VaultBackup}.\nprobe(value: VaultBackup): VaultChange -> VaultChange().set_note(value).\nassert(true).\n", "expected: inventory.Vault.VaultNote");
+        true <- reject_source(root, "import inventory.Vault.VaultChange.\nprobe(): VaultChange -> VaultChange().set_category(\"I\").\nassert(true).\n", "error[type_mismatch]");
+        true <- reject_validation(root, "\"alpha\").exists(\"quantity\", \"six\", Product.field_quantity().values())", "no receiver method `exists`");
+        true <- reject_validation(root, "99).exists(\"code\", \"X\", Product.field_code().values().ignore_case())", "no receiver method `exists`");
+        true <- reject_validation(root, "\"alpha\").exists(\"code\", 3, Product.field_code().values().ignore_case())", "no receiver method `exists`");
+        true <- reject_validation(root, "\"alpha\").exists_each(\"codes\", [3], Product.field_code().values().ignore_case())", "no receiver method `exists_each`");
+        true <- reject_validation(root, "99).unique(\"code\", \"X\", Product.field_code().values())", "no receiver method `unique`");
+        true <- reject_validation(root, "\"alpha\").unique(\"quantity\", 3, Product.field_quantity().values().ignore_case())", "no receiver method `ignore_case`");
+        true <- reject_validation(root, "\"alpha\").unique(\"code\", 3, Product.field_code().values().ignore_case())", "no receiver method `unique`");
+        true <- reject_validation(root, "\"alpha\").unique_each(\"codes\", [3], Product.field_code().values().ignore_case())", "no receiver method `unique_each`");
+        true <- reject_validation(root, "\"alpha\").exists_each(\"quantity\", [\"six\"], Product.field_quantity().values())", "no receiver method `exists_each`")
+    } else { _ -> _ <- eprintln("Failed check_value_types"); false };
+    true.
+
+/** Verify partial mappings expose only available relationships and fields. */
+check_partial_models(root: String): Bool ->
+    when {
+        true <- command(root, ["generate", "inventory.Single", "products", "project", "code", "warehouse,quantity", "--belongs-to", "warehouse=Warehouse"], true, "Verified src/inventory/Single.terl");
+        Ok(single) <- File.read_text(root + "/src/inventory/Single.terl");
+        false <- single.contains(" relations_json(") or single.contains("pub relations_schema(");
+        true <- command(root, ["generate", "inventory.Grouped", "products", "project", "code",
+            "warehouse,description,quantity,backup", "--columns", "description=product_description",
+            "--write", "warehouse,description,quantity", "--embed", "details=description+quantity,location=warehouse+backup"],
+            true, "Verified src/inventory/Grouped.terl");
+        Ok(grouped) <- File.read_text(root + "/src/inventory/Grouped.terl");
+        true <- grouped.contains("pub (draft: NewGrouped) with_details(") and grouped.contains("pub by_location(");
+        false <- grouped.contains(" with_location(") or grouped.contains(" set_location(");
+        true <- command(root, ["generate", "inventory.Hold", "reservations", "project", "code", "product",
+            "--write-selected", "--belongs-to", "product=Single"], true, "Verified src/inventory/Hold.terl");
+        Ok(hold) <- File.read_text(root + "/src/inventory/Hold.terl");
+        true <- hold.contains("pub (hooks: HoldCreation) reuse_product(");
+        false <- hold.contains("NewSingle") or hold.contains("SingleCreation") or hold.contains("pub (hooks: HoldCreation) for_product(");
+        true <- command(root, ["generate", "inventory.HiddenNote", "annotations", "project", "code", "product,warehouse,message",
+            "--columns", "product=product_code,warehouse=warehouse_code", "--belongs-to", "product=Single,warehouse=Warehouse",
+            "--public", "code,message"], true, "Verified src/inventory/HiddenNote.terl");
+        Ok(hidden) <- File.read_text(root + "/src/inventory/HiddenNote.terl");
+        true <- hidden.contains("ProductSubject(_) -> Json.null()") and hidden.contains("Warehouse.public_json(target)");
+        false <- hidden.contains("Single.public_json(");
+        true <- hidden.contains(" relations_json(include_warehouse: Bool = false)") and hidden.contains("pub relations_schema(include_warehouse: Bool = false)");
+        false <- hidden.contains("Single.public_schema(");
+        false <- hidden.contains("HiddenNoteForSubject") or hidden.contains(" reuse_subjects(");
+        true <- command(root, ["generate", "inventory.PartialNote", "annotations", "project", "code", "product,warehouse,message",
+            "--columns", "product=product_code,warehouse=warehouse_code", "--belongs-to", "product=Product,warehouse=Warehouse",
+            "--write", "product,message"], true, "Verified src/inventory/PartialNote.terl");
+        Ok(partial) <- File.read_text(root + "/src/inventory/PartialNote.terl");
+        true <- partial.contains("pub type PartialNoteSubjectKey");
+        false <- partial.contains("PartialNoteForSubject") or partial.contains(" reuse_subjects(");
+        true <- command(root, ["generate", "inventory.PartialTagging", "taggings", "project", "id", "tag,item,location",
+            "--columns", "tag=tag_code,item=product_code,location=warehouse_code", "--write-selected",
+            "--belongs-to", "tag=Tag,item=Single,location=Warehouse"], true, "Verified src/inventory/PartialTagging.terl");
+        Ok(join) <- File.read_text(root + "/src/inventory/PartialTagging.terl");
+        true <- join.contains("pub struct PartialTaggingToLocation") and join.contains("pub struct PartialTaggingToTag");
+        false <- join.contains("PartialTaggingToItem") or join.contains("pub seed_item(") or join.contains("NewSingle");
+        true <- single.contains("include(links: List[SingleLink])") and single.contains("count_for_warehouse(");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse", "--belongs-to", "warehouse=../Warehouse"], false, "invalid related model");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "quantity", "--belongs-to", "quantity=Warehouse"], false, "scoped foreign key");
+        true <- command(root, ["generate", "inventory.Bad", "products", "project", "code", "warehouse", "--belongs-to", "warehouse=ReadOnly"], false, "scoped foreign key");
+        false <- File.exists(root + "/src/inventory/Bad.terl")
+    } else { _ -> _ <- eprintln("Failed check_partial_models"); false };
+    true.
+
+/** Check generated product writes, routes and visitors. */
+check_product(root: String, actual: String): Bool ->
+    when {
+        true <- reject_source(root, "import inventory.Warehouse.\nimport inventory.Product.ProductRecord.\nimport turlo.database.PostgresSessions.Session.\nimport turlo.orm.Deletion.Deletion.\nprobe(storage: Session): Bool ->\n    let value = Warehouse.destroy_with(storage, \"demo\", [\"main\"], Deletion[ProductRecord]());\n    true.\nassert(true).\n", "missing required map field");
+        true <- actual.contains("replicate(code: String): NewProduct") and actual.contains("default_description(): NewProduct");
+        false <- actual.contains("default_warehouse(") or actual.contains("with_backup_key(");
+        true <- reject_source(root, "import inventory.Product.ProductRecord.\nimport inventory.Reservation.ReservationRecord.\nimport turlo.orm.Records.Loaded.\nprobe(product: ProductRecord, reservation: ReservationRecord): Bool ->\n    product.same_record(reservation).\nassert(true).\n", "expected: inventory.Product");
+        true <- actual.contains("pub resource[Guard]");
+        true <- actual.contains("pub crud[Guard]");
+        true <- actual.contains("pub update_with[");
+        true <- actual.contains("pub delete_with[");
+        true <- actual.contains("pub crud_listening[");
+        true <- actual.contains("join_warehouse(page: Page, matching: List[WarehouseFilter]");
+        true <- actual.contains("left_join_backup(page: Page, matching: List[WarehouseFilter]");
+        true <- actual.contains("pub contains_description(text: String, insensitive: Bool = false)");
+        true <- actual.contains("pub (builder: ProductQuery) fetch_versioned(");
+        true <- actual.contains("pub (builder: ProductQuery) adjust_quantity(key: String, delta: Int)");
+        false <- actual.contains("adjust_revision(");
+        true <- actual.contains("pub (change: ProductChange) add_quantity(delta: Int)");
+        true <- actual.contains("find_or_create(input: NewProduct)") and actual.contains("update_or_create(input: NewProduct)");
+        true <- actual.contains("create_or_ignore(input: NewProduct)") and actual.contains("create_many_or_ignore(rows: List[NewProduct])");
+        true <- actual.contains("pub insert_many_in(storage: Session, parent: String, rows: List[NewProduct])");
+        true <- actual.contains("pub (hooks: ProductCreation) without_listeners(): ProductCreation");
+        true <- actual.contains("pub (hooks: ProductUpdate) without_listeners(): ProductUpdate");
+        true <- reject_source(root, "import inventory.Product.\nimport inventory.Warehouse.NewWarehouse.\nimport turlo.database.PostgresSessions.Session.\nprobe(db: Session): Bool ->\n    let value = Product.insert_many_in(db, \"factory\", [NewWarehouse(\"w\", \"West\")]);\n    true.\nassert(true).\n", "expected: inventory.Product.NewProduct");
+        true <- actual.contains("update_returning(change: ProductChange)") and actual.contains("delete_all(): Result[Int, Error]");
+        true <- actual.contains("update_or_insert(change: ProductChange, draft: NewProduct): Result[Int, Error]");
+        true <- reject_source(root, "import inventory.Product.ProductQuery.\nprobe(query: ProductQuery): Bool ->\n    let value = query.truncate();\n    true.\nassert(true).\n", "no receiver method `truncate`");
+        true <- actual.contains("pub route_key[Guard]");
+        true <- actual.contains("pub constructor ProductVisitor") and actual.contains(" each_by_key[Consumer](");
+        true <- reject_source(root, "import inventory.Product.ProductRelations.\nimport turlo.orm.Records.\nprobe(row: ProductRelations): Bool ->\n    let value = Records.keys([row]);\n    true.\nassert(true).\n", "expected: turlo.orm.Records.Loaded");
+        true <- reject_source(root, "import inventory.Product.ProductQuery.\nimport inventory.Warehouse.WarehouseVisitor.\nprobe(query: ProductQuery, sites: WarehouseVisitor): Bool ->\n    let value = query.each_by_key(2, sites);\n    true.\nassert(true).\n", "no receiver method `each_by_key`");
+        true <- actual.contains(" chunk[U](") and actual.contains(" chunk_by_key[U](");
+        true <- reject_source(root, "import inventory.Product.{ProductQuery, ProductRecord}.\nimport std.collections.List.\nimport std.core.{Error, Result}.\nimport std.core.Result.Ok.\nnames(rows: List[ProductRecord]): Result[List[String], Error] -> Ok([row.key.code | row <- rows]).\nconsume(counts: List[Int]): Result[Bool, Error] -> Ok(false).\nprobe(query: ProductQuery): Bool ->\n    let value = query.chunk_by_key(2, names, consume);\n    true.\nassert(true).\n", "expected: Binary");
+        true <- actual.contains("pub route_parameters(record: ProductRecord)");
+        false <- actual.contains("pub resource_by_")
+    } else { _ -> _ <- eprintln("Failed check_product"); false };
+    true.
+
+/** Check alternate keys, parent references and unique relationships. */
+check_foreign_keys(root: String, example: String, actual: String, delivery: String): Bool ->
+    when {
+        true <- delivery.contains("pub sent_at_on(day: Date,") and delivery.contains("pub received_at_on(day: Date,");
+        Ok(aliases) <- File.read_text(root + "/src/inventory/CatalogAlias.terl");
+        true <- File.read_text(example + "/src/inventory/CatalogAlias.terl") == Ok(aliases);
+        true <- aliases.contains("pub type CatalogAliasConflict = CatalogAliasPrimary | CatalogAliasBySeriesAndLabel | CatalogAliasByExternal | CatalogAliasByNickname.");
+        false <- aliases.contains("pub type CatalogAliasBySeries.") or aliases.contains("pub type CatalogAliasByLabel.")
+            or aliases.contains("pub type CatalogAliasByNicknameAndLabel.");
+        Ok(reservation) <- File.read_text(root + "/src/inventory/Reservation.terl");
+        true <- File.read_text(example + "/src/inventory/Reservation.terl") == Ok(reservation);
+        true <- reservation.contains("pub product_path(") and reservation.contains(" fetch_path[T](");
+        true <- reject_source(root, "import inventory.Product.ProductForWarehouse.\nlet pending = ProductForWarehouse(\"mug\").relate({project: \"demo\", code: \"cup\"});\nassert(pending == pending).\n", "missing required map field");
+        true <- reservation.contains(" detach_product(row: ReservationRecord)") and reservation.contains(" create_many_for_product(");
+        false <- actual.contains(" detach_warehouse(") or actual.contains(" associate_backup(") or actual.contains(" create_for_backup(");
+        false <- reservation.contains("one_for_product(") or actual.contains("one_for_warehouse(");
+        Ok(specification) <- File.read_text(root + "/src/inventory/Specification.terl");
+        true <- File.read_text(example + "/src/inventory/Specification.terl") == Ok(specification);
+        true <- specification.contains(" find_for_product(") and specification.contains(" load_one_for_product(");
+        true <- specification.contains("pub child_via_product(");
+        true <- reservation.contains("pub children_via_product(") and not reservation.contains("pub child_via_product(");
+        true <- specification.contains("target: SpecificationConflict = SpecificationPrimary");
+        true <- specification.contains("SpecificationByProduct ->") and specification.contains("project, product_code");
+        true <- specification.contains("pub resource_by_product[Guard]") and specification.contains("pub route_parameters_by_product(");
+        false <- specification.contains("pub from_route_by_note") or specification.contains("pub resource_by_product_code")
+    } else { _ -> _ <- eprintln("Failed check_foreign_keys"); false };
+    true.
+
+/** Check pivot and polymorphic mappings and their public surfaces. */
+check_links(root: String, example: String, actual: String): Bool ->
+    when {
+        Ok(stock) <- File.read_text(root + "/src/inventory/Stock.terl");
+        true <- File.read_text(example + "/src/inventory/Stock.terl") == Ok(stock);
+        true <- stock.contains(" attach_with(owner: ProductKey") and stock.contains(" update_link(owner: ProductKey");
+        true <- stock.contains(" sync_with(owner: ProductKey") and stock.contains(" toggle(owner: ProductKey");
+        true <- stock.contains("pub constructor StockToWarehouse") and stock.contains("pub constructor StockToProduct");
+        true <- stock.contains("pub seed_warehouse_with(") and stock.contains("pub seed_product_with(");
+        true <- stock.contains("pub attach_warehouse(") and stock.contains("pub attach_warehouse_with(");
+        true <- reject_source(root, "import inventory.Stock.StockAttributes.\nlet link = StockAttributes().with_priority(\"high\");\nassert(link == link).\n", "expected: Int");
+        true <- command(root, ["generate", "inventory.PivotProbe", "stock_locations", "project", "id", "product,warehouse", "--columns", "product=product_code,warehouse=warehouse_code", "--write-selected", "--belongs-to", "product=Product,warehouse=Warehouse"], true, "Verified");
+        Ok(plain_links) <- File.read_text(root + "/src/inventory/PivotProbe.terl");
+        true <- plain_links.contains("pub seed_warehouse(") and plain_links.contains("pub attach_warehouse(");
+        false <- plain_links.contains("PivotProbeAttributes") or plain_links.contains("pub seed_warehouse_with(");
+        true <- reject_source(root, "import inventory.Stock.StockPivot.\nlet link = StockPivot({tenant: \"demo\", depot: \"main\"}).with_priority(\"high\");\nassert(link == link).\n", "expected: Int");
+        true <- stock.contains(" sync(owner: ProductKey") and stock.contains(" product_for_warehouse(");
+        true <- stock.contains("StockByProductAndWarehouse ->") and not stock.contains("StockPrimary");
+        false <- actual.contains(" sync(owner:");
+        Ok(annotation) <- File.read_text(root + "/src/inventory/Annotation.terl");
+        true <- File.read_text(example + "/src/inventory/Annotation.terl") == Ok(annotation);
+        true <- annotation.contains("pub type AnnotationSubject = ProductSubject | WarehouseSubject.");
+        true <- annotation.contains("pub type AnnotationSubjectKey = ProductSubjectKey | WarehouseSubjectKey.");
+        true <- annotation.contains("pub constructor AnnotationForSubject") and annotation.contains(" reuse_subjects(");
+        true <- annotation.contains("pub (hooks: AnnotationCreation) for_product(") and annotation.contains("pub (hooks: AnnotationCreation) for_warehouse(");
+        true <- reject_source(root, "import inventory.Product.{NewProduct, ProductCreation, ProductForWarehouse}.\nimport turlo.orm.Factories.Factory.\nimport turlo.database.PostgresSessions.Session.\nprobe(db: Session, wrong: Factory[NewProduct], items: Factory[ProductForWarehouse]): Bool ->\n    let value = ProductCreation().for_warehouse(db, \"factory\", wrong, items);\n    true.\nassert(true).\n", "expected: inventory.Warehouse.NewWarehouse");
+        true <- reject_source(root, "import inventory.Annotation.AnnotationForSubject.\nimport inventory.Product.ProductKey.\nprobe(key: ProductKey): Bool -> let value = AnnotationForSubject(\"a\", \"Note\").relate_subject(key); true.\nassert(true).\n", "error[type_mismatch]");
+        true <- annotation.contains("subject_json(): Json") and annotation.contains("Product.public_json(target)");
+        Ok(tagging) <- File.read_text(root + "/src/inventory/Tagging.terl");
+        true <- File.read_text(example + "/src/inventory/Tagging.terl") == Ok(tagging);
+        true <- tagging.contains(" subjects_for_tag(") and tagging.contains(" tag_for_subjects(") and tagging.contains(" sync(owner: TagKey");
+        true <- tagging.contains("pub attach_subjects(keys: List[TaggingSubjectKey])");
+        true <- tagging.contains("pub struct TaggingToItem") and tagging.contains("pub struct TaggingToLocation") and tagging.contains("pub struct TaggingToTag");
+        true <- reject_source(root, "import inventory.Annotation.AnnotationMapper.\nprobe(notes: AnnotationMapper): Bool ->\n    let value = notes.find_subject(\"product\");\n    true.\nassert(true).\n", "error[type_mismatch]");
+        true <- annotation.contains("pub constructor AnnotationForProduct") and annotation.contains("set_product(Some(parent.code)).set_warehouse(None)");
+        false <- annotation.contains(" detach_product(") or annotation.contains(" detach_warehouse(");
+        true <- annotation.contains(" with_product_key(value: Option[String])");
+        false <- actual.contains(" subject_path(") or stock.contains(" subject_path(")
+    } else { _ -> _ <- eprintln("Failed check_links"); false };
+    true.
+
+/** Check identity, conflict and document update contracts. */
+check_changes(root: String, example: String, actual: String, delivery: String): Bool ->
+    when {
+        true <- File.read_text(example + "/src/inventory/Delivery.terl") == Ok(delivery);
+        false <- delivery.contains(" upsert(input:") or delivery.contains(" upsert_many(");
+        true <- actual.contains(" upsert_many(rows: List[NewProduct],");
+        true <- reject_source(root, "import inventory.{Product, Warehouse}.\nimport inventory.Product.ProductUpdates.\nimport turlo.orm.Inserts.Stored.\nlet selected = ProductUpdates().quantity_value(\"three\");\nassert(selected == selected).\n", "error[type_mismatch]");
+        true <- reject_source(root, "import inventory.{Product, Warehouse}.\nimport inventory.Product.ProductUpdates.\nimport turlo.orm.Inserts.Stored.\nlet selected = ProductUpdates().quantity_from(Product.source_warehouse(), Stored);\nassert(selected == selected).\n", "error[type_mismatch]");
+        true <- reject_source(root, "import inventory.{Product, Warehouse}.\nimport inventory.Product.ProductUpdates.\nimport turlo.orm.Inserts.Stored.\nlet selected = ProductUpdates().description_from(Warehouse.source_label().as_optional(), Stored);\nassert(selected == selected).\n", "error[type_mismatch]");
+        true <- reject_source(root, "import inventory.{Product, Warehouse}.\nimport inventory.Product.ProductUpdates.\nimport turlo.orm.Inserts.Stored.\nlet selected = ProductUpdates().warehouse_from(Product.source_description(), Stored);\nassert(selected == selected).\n", "error[type_mismatch]");
+        true <- reject_source(root, "import inventory.Product.ProductUpdates.\nlet selected = ProductUpdates().quantity(\"add\");\nassert(selected == selected).\n", "error[type_mismatch]");
+        true <- reject_source(root, "import inventory.Product.ProductUpdates.\nimport turlo.orm.Inserts.Add.\nlet selected = ProductUpdates().description(Add);\nassert(selected == selected).\n", "receiver method `description`");
+        true <- reject_source(root, "import inventory.Product.{ProductMapper, NewProduct}.\nprobe(mapper: ProductMapper, draft: NewProduct): Bool -> let value = mapper.upsert_many([draft], only = \"quantity\"); true.\nassert(true).\n", "expected: inventory.Product.ProductUpdates");
+        false <- delivery.contains("(mapper: DeliveryMapper) find_or_create(") or delivery.contains("(mapper: DeliveryMapper) update_or_create(");
+        true <- delivery.contains("(selection: DeliveryMatch) sent_at()") and delivery.contains("(selection: DeliveryMatch) update_or_create(");
+        false <- delivery.contains("(selection: DeliveryMatch) id(");
+        true <- reject_source(root, "import inventory.Specification.{SpecificationMapper, NewSpecification, SpecificationMatch}.\nimport std.core.Option.None.\nprobe(mapper: SpecificationMapper, draft: NewSpecification): Bool ->\n    let value = mapper.upsert(draft, None, SpecificationMatch().note());\n    true.\nassert(true).\n", "expected: specification_by_product | specification_primary");
+        Ok(profile) <- File.read_text(root + "/src/inventory/Profile.terl");
+        false <- profile.contains("order_by_settings(");
+        true <- profile.contains("order_by_visibility(");
+        true <- File.read_text(example + "/src/inventory/Profile.terl") == Ok(profile);
+        true <- command(root, ["generate", "inventory.Bad", "profiles", "project", "code", "settings,notes", "--write-selected", "--public", "code,settings", "--rules", "settings=nonblank"], false, "incompatible write rule")
+    } else { _ -> _ <- eprintln("Failed check_changes"); false };
+    true.
+
+/** Reject mismatched ranking, ordering and window projections. */
+reject_ordering(root: String): Bool ->
+    when {
+        true <- reject_query(root, "query.filter_on((_target, _scope) -> Warehouse.by_label(\"bad\"))", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, "query.limit_per(Warehouse.field_depot(), 2)", "expected: inventory.Product.ProductColumn");
+        true <- reject_query(root, "query.limit_per(Product.field_warehouse(), \"two\")", "expected: Int");
+        true <- reject_query(root, "query.for_warehouse([], 1)", "expected: turlo.orm.Pagination.Page");
+        true <- reject_query(root, "query.rank_by([Warehouse.by_depot(\"main\")])", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, "query.order_by_count(Product.field_quantity(), Warehouse.field_depot().values())", "expected: Int");
+        true <- reject_query(root, "query.order_by_count(Warehouse.field_depot(), Product.field_warehouse().values())", "expected: inventory.Product.ProductColumn");
+        true <- reject_query(root, "query.order_by_group(Product.field_quantity(), Product.field_warehouse().grouped().max_quantity())", "expected: Int");
+        true <- reject_query(root, "query.order_by_group(Warehouse.field_depot(), Product.field_warehouse().grouped().max_quantity())", "expected: inventory.Product.ProductColumn");
+        true <- reject_query(root, "query.order_by_group(Product.field_warehouse(), Product.field_warehouse().matches())", "expected: #{key:");
+        true <- reject_query(root, "query.order_by_related(Product.field_quantity(), Product.field_code().first_per(Product.field_warehouse(), Product.field_quantity()))", "expected: Int");
+        true <- reject_query(root, "query.order_by_related(Product.field_warehouse(), Product.field_code().first_per(Warehouse.field_depot(), Product.field_quantity()))", "expected: inventory.Product.ProductColumn");
+        true <- reject_query(root, "query.order_by_related(Product.field_warehouse(), Product.field_code().first_per(Product.field_warehouse(), Warehouse.field_label()))", "expected: inventory.Product.ProductColumn");
+        true <- reject_query(root, "Product.field_warehouse().project(Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_query(root, "Product.field_warehouse().project(Product.column_code(), [Warehouse.by_depot(\"main\")])", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, "query.join(page, Product.field_quantity(), Warehouse.field_depot().grouped().count())", "expected: Int");
+        true <- reject_query(root, "query.join(page, Product.field_warehouse(), Warehouse.field_depot().grouped([Product.by_code(\"x\")]).count())", "expected: inventory.Warehouse.WarehouseFilter");
+        true <- reject_query(root, "query.first(Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_query(root, "query.sole(Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_query(root, "query.distinct(Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_query(root, "query.count_distinct(Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_query(root, "query.rank_by([]).take_projected(2, Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_query(root, "query.union(query).order_by(Warehouse.field_label())", "receiver method `order_by`");
+        true <- reject_query(root, "query.union_all(query).order_by(Warehouse.field_revision().plus(1))", "receiver method `order_by`");
+        true <- reject_query(root, "query.union(query).rank_by([Warehouse.by_label(\"Annex\")])", "error[type_mismatch]");
+        true <- reject_query(root, "query.union(query).take_projected(2, Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_query(root, "query.take_projected(2, Product.column_code(), offset = \"bad\")", "expected: Int")
+    } else { _ -> _ <- eprintln("Failed reject_ordering"); false };
+    true.
+
+/** Reject invalid document edits, locks and insert mappings. */
+reject_edits(root: String): Bool ->
+    when {
+        true <- reject_document(root, "query.filter(items.length().less_than(\"2\"))", "receiver method `less_than`");
+        true <- reject_document(root, "query.filter(items.index(\"0\").exists())", "expected: Int");
+        true <- reject_document(root, "query.filter(items.key(0).exists())", "error[type_mismatch]");
+        true <- reject_document(root, "other.filter(items.does_not_contain(Json.int(4)))", "expected: inventory.Product.ProductFilter");
+        true <- reject_document(root, "query.filter(items.does_not_contain(1))", "expected: std.data.Json");
+        true <- reject_document(root, "query.put_settings(\"a\", \"label\", \"bad\")", "expected: std.data.Json");
+        true <- reject_document(root, "query.put_notes(\"a\", \"label\", Json.int(1), [1])", "error[type_mismatch]");
+        true <- reject_document(root, "other.put_settings(\"a\", \"label\", Json.int(1))", "receiver method `put_settings`");
+        true <- reject_document(root, "query.remove_settings_member(\"a\", 0)", "error[type_mismatch]");
+        true <- reject_document(root, "query.replace_notes_at(\"a\", \"0\", Json.null())", "expected: Int");
+        true <- reject_document(root, "other.replace_settings_at(\"a\", 0, Json.null())", "receiver method `replace_settings_at`");
+        true <- reject_lock(root, "ProductLocks(pool, \"scope\", ForUpdate)", "expected: std.db.Postgres.Connection");
+        true <- reject_lock(root, "ProductLocks(connection, \"scope\", ForUpdate, \"skip\")", "expected: no_wait | skip_locked | wait");
+        true <- reject_lock(root, "ProductLocks(connection, \"scope\", ForUpdate).filter(Warehouse.by_label(\"x\"))", "receiver method `filter`");
+        true <- reject_source(root, "import inventory.{Product, Warehouse}.\nlet selected = Product.rows().join(Product.source_quantity(), Warehouse.rows(), Warehouse.source_depot());\nassert(true).\n", "expected: Int");
+        true <- reject_source(root, "import inventory.{Product, Warehouse}.\nlet selected = Product.rows().join(Product.source_warehouse(), Warehouse.rows(), Warehouse.source_depot()).right(Product.source_code());\nassert(true).\n", "expected: inventory.Warehouse.WarehouseSource");
+        true <- reject_source(root, "import inventory.{Product, Warehouse}.\nlet selected = Product.rows().group_by(Product.source_warehouse()).sum(Product.source_description());\nassert(true).\n", "expected: Int");
+        true <- reject_source(root, "import inventory.{Product, Warehouse}.\nlet selected = Product.rows().group_by(Product.source_warehouse()).sum(Warehouse.source_revision());\nassert(true).\n", "expected: inventory.Product.ProductSource");
+        true <- reject_source(root, "import inventory.Product.\nimport inventory.Product.ProductMapper.\nprobe(mapper: ProductMapper): Bool ->\n    let value = mapper.load_stats([], Product.field_quantity().stats_for_warehouse());\n    true.\nassert(true).\n", "missing required map field `project`. Supplied fields: {tenant, depot}");
+        true <- reject_source(root, "import inventory.Product.\nimport inventory.Product.ProductMapper.\nprobe(mapper: ProductMapper): Bool ->\n    let value = mapper.load_stats([], Product.field_quantity().stats_for_warehouse().exact());\n    true.\nassert(true).\n", "missing required map field `project`. Supplied fields: {tenant, depot}");
+        true <- reject_query(root, "Product.field_description().stats_for_warehouse().exact()", "receiver method `exact`");
+        true <- reject_source(root, "import inventory.Product.\nlet predicate = Product.field_code().matches_in(Product.field_quantity().values()).any();\nassert(true).\n", "expected: Binary");
+        true <- reject_source(root, "import inventory.Product.\nlet predicate = Product.field_code().matches_in(Product.field_warehouse().values()).at_least(\"2\");\nassert(true).\n", "expected: Int");
+        true <- reject_mapping(root, "Product.source_quantity()", "expected: Binary");
+        true <- reject_mapping(root, "Product.source_description()", "expected: Binary");
+        true <- reject_mapping(root, "Warehouse.source_depot()", "expected: inventory.Product.ProductSource");
+        true <- reject_mapping(root, "\"warehouse\"", "expected: turlo.orm.Inserts.SourceColumn")
+    } else { _ -> _ <- eprintln("Failed reject_edits"); false };
+    true.
+
+/** A mixed report must match both the mapper's subject union and its child predicates. */
+reject_subject_report(root: String, expression: String, marker: String): Bool ->
+    let source = "import inventory.{Annotation, Tagging}.\nimport inventory.Annotation.AnnotationMapper.\n"
+        + "probe(notes: AnnotationMapper): Bool -> let value = notes.load_subject_stats([], " + expression + "); true.\nassert(true).\n";
+    reject_source(root, source, marker).
+
+/** Cursor projections must belong to the selected model, including ranked pages. */
+reject_cursor_fields(root: String): Bool ->
+    when {
+        true <- reject_query(root, "query.keyset_projected(2, Warehouse.column_depot())", "expected: inventory.Product.ProductField");
+        true <- reject_query(root, "query.rank_by([]).keyset_before_projected(1, Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_source(root, "import inventory.{Product, Warehouse}.\nimport inventory.Product.ProductQuery.\nimport turlo.orm.CursorPages.CursorPages.\nimport std.http.Request.\nprobe(query: ProductQuery, request: Request, pages: CursorPages): Bool -> let value = query.paginate_projected(request, pages, Warehouse.column_label()); true.\nassert(true).\n", "expected: inventory.Product.ProductField")
+    } else { _ -> _ <- eprintln("Failed reject_cursor_fields"); false };
+    true.
+
+/** A continuation must match the loaded leaf, including its group and node layers. */
+reject_extensions(root: String): Bool ->
+    let header = "import inventory.{Reservation, Product}.\nimport inventory.Reservation.{ReservationMapper, ReservationRecord}.\n"
+        + "import inventory.Product.ProductRecord.\nimport turlo.orm.Eager.Node.\nimport turlo.orm.PathExtensions.PathStep.\nimport std.collections.List.\n"
+        + "probe(mapper: ReservationMapper, rows: List[Node[ReservationRecord, ProductRecord]]): Bool -> let value = mapper.extend_path(rows, ";
+    let footer = "); true.\nassert(true).\n";
+    let marker = "expected: turlo.orm.Records.Loaded[";
+    when {
+        true <- reject_source(root, header + "Reservation.product_path().extension()" + footer, "expected: inventory.Product");
+        true <- reject_source(root, header + "Product.warehouse_path().per_group()" + footer, marker);
+        true <- reject_source(root, header + "Product.loaded_node(Product.warehouse_path().extension())" + footer, marker)
+    } else { _ -> _ <- eprintln("Failed reject_extensions"); false };
+    true.
+
+/** Only public links can compose, and filters and continuations must
+ * start from the target of the preceding path. */
+reject_public_paths(root: String): Bool ->
+    when {
+        true <- reject_query(root, "Reservation.public_product_path()", "has no public function `public_product_path/0`");
+        true <- reject_query(root, "Reservation.public_children_via_product()", "has no public function `public_children_via_product/0`");
+        true <- reject_query(root, "Product.public_children_via_warehouse([Reservation.by_code(\"x\")])", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, "Product.public_children_via_warehouse().each(Product.public_children_via_backup())", "no impl for receiver method `each`");
+        true <- reject_query(root, "Product.public_warehouse_path().alongside(Product.public_children_via_backup())", "missing required map field `project`");
+        true <- reject_query(root, "Product.public_warehouse_path().alongside(Product.backup_path())", "expected: turlo.orm.PublicPaths.PublicPath");
+        true <- reject_query(root, "Product.public_warehouse_path([Product.by_code(\"x\")])", "expected: inventory.Warehouse.WarehouseFilter");
+        true <- reject_query(root, "Product.public_warehouse_path().through(Product.public_backup_path())", "missing required map field `tenant`")
+    } else { _ -> _ <- eprintln("Failed reject_public_paths"); false };
+    true.
+
+/** Reject invalid return projections and scalar inputs. */
+reject_projections(root: String): Bool ->
+    when {
+        true <- reject_subject_report(root, "Tagging.field_tag().stats_for_subjects()", "but could not match (location_subject_key");
+        true <- reject_subject_report(root, "Annotation.field_revision().stats_for_product()", "turlo.orm.Records.Loaded[");
+        true <- reject_subject_report(root, "Annotation.field_message().stats_for_subjects([Tagging.by_tag(\"red\")])", "expected: inventory.Annotation.AnnotationFilter");
+        true <- reject_projection(root, "WarehouseField { #sql: \"invalid\", #group_key: \"invalid\", #group_output: \"invalid\", #output: \"invalid\" }", "private field sql");
+        true <- reject_query(root, "query.delete_returning(Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_query(root, "query.delete_returning_first(Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_source(root, "import inventory.Product.{ProductMapper, NewProduct}.\nimport inventory.Warehouse.WarehouseUpdates.\nimport std.core.Option.None.\nprobe(mapper: ProductMapper, draft: NewProduct): Bool -> let value = mapper.upsert(draft, None, only = WarehouseUpdates().label()); true.\nassert(true).\n", "expected: inventory.Product.ProductUpdates");
+        true <- reject_source(root, "import inventory.Specification.{SpecificationMapper, NewSpecification}.\nimport inventory.Stock.StockByProductAndWarehouse.\nprobe(mapper: SpecificationMapper, draft: NewSpecification): Bool -> let value = mapper.find_or_create(draft, StockByProductAndWarehouse); true.\nassert(true).\n", "expected: specification_by_product | specification_primary");
+        true <- reject_source(root, "import inventory.Product.\nimport inventory.Warehouse.{NewWarehouse, WarehouseCreation}.\nimport turlo.orm.Factories.Factory.\nimport turlo.database.PostgresSessions.Session.\nprobe(db: Session, sites: Factory[NewWarehouse]): Bool ->\n    let value = WarehouseCreation().seed_loaded(db, \"factory\", sites, Product.warehouse_path());\n    true.\nassert(true).\n", "missing required map field `tenant`. Supplied fields: {project, code}");
+        true <- reject_source(root, "import inventory.Product.{ProductRecord, ProductCreation, ProductForWarehouse}.\nimport inventory.Warehouse.WarehouseRecord.\nimport turlo.orm.Factories.{Factory, Parents}.\nimport turlo.database.PostgresSessions.Session.\nimport turlo.orm.PostgresRelationships.FactoryBranch.\nprobe(db: Session, parents: Parents[WarehouseRecord], items: Factory[ProductForWarehouse], wrong: FactoryBranch[ProductRecord, WarehouseRecord]): Bool ->\n    let value = ProductCreation().reuse_warehouse(db, \"factory\", parents, items, branches = [wrong]);\n    true.\nassert(true).\n", "missing required map field `tenant`. Supplied fields: {project, code}");
+        true <- reject_source(root, "import inventory.Product.{ProductRecord, ProductCreation, ProductForWarehouse}.\nimport turlo.orm.Factories.{Factory, Parents}.\nimport turlo.database.PostgresSessions.Session.\nprobe(db: Session, parents: Parents[ProductRecord], items: Factory[ProductForWarehouse]): Bool ->\n    let value = ProductCreation().reuse_warehouse(db, \"factory\", parents, items);\n    true.\nassert(true).\n", "missing required map field `tenant`. Supplied fields: {project, code}");
+        true <- reject_source(root, "import inventory.Product.{NewProduct, ProductCreation}.\nimport inventory.Warehouse.WarehouseRecord.\nimport turlo.orm.Factories.Factory.\nprobe(children: (WarehouseRecord) -> Factory[NewProduct]): Bool -> let value = ProductCreation().seed_for_warehouse(children); true.\nassert(true).\n", "expected: inventory.Product.ProductForWarehouse");
+        true <- reject_source(root, "import inventory.Product.\nimport inventory.Warehouse.NewWarehouse.\nimport turlo.orm.Factories.Factory.\nimport turlo.database.PostgresSessions.Session.\nprobe(db: Session, sites: Factory[NewWarehouse]): Bool ->\n    let value = Product.insert_many_in(db, \"factory\", sites, 3);\n    true.\nassert(true).\n", "expected: turlo.orm.Factories.Factory[NewProduct]");
+        true <- reject_source(root, "import inventory.Product.\nimport inventory.Warehouse.NewWarehouse.\nimport turlo.orm.Factories.Factory.\nimport turlo.database.PostgresSessions.Session.\nprobe(storage: Session, sites: Factory[NewWarehouse]): Bool -> let value = Product.seed_in(storage, \"factory\", sites); true.\nassert(true).\n", "expected: turlo.orm.Factories.Factory[NewProduct]");
+        true <- reject_source(root, "import inventory.{Warehouse, Product}.\nimport turlo.database.PostgresSessions.Session.\nprobe(storage: Session): Bool -> let value = Product.create_many_in(storage, \"gamma\", [], Warehouse.column_label()); true.\nassert(true).\n", "expected: inventory.Product.ProductField");
+        true <- reject_projection(root, "Product.column_code().and_select(Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_projection(root, "Product.field_quantity().in_set(Warehouse.field_depot().values())", "receiver method `in_set`");
+        true <- reject_projection(root, "Product.field_quantity().in_set([\"five\"])", "receiver method `in_set`");
+        true <- reject_projection(root, "Product.field_code().not_in_set([5])", "receiver method `not_in_set`");
+        true <- reject_query(root, "Product.scalar(Product.field_quantity().values().scalar()).equal_to(\"six\")", "receiver method `equal_to`");
+        true <- reject_query(root, "Warehouse.field_depot().related(Product.field_quantity().first_per(Product.field_warehouse(), Product.field_code())).greater_than(\"five\")", "receiver method `greater_than`");
+        true <- reject_query(root, "Product.field_quantity().first_by(Warehouse.field_label())", "expected: inventory.Product.ProductColumn");
+        true <- reject_query(root, "query.select_match(Product.column_code(), Warehouse.by_label(\"Annex\"))", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, "query.select_match(Warehouse.column_label(), Product.by_code(\"a\"))", "expected: inventory.Product.ProductField");
+        true <- reject_query(root, "query.union(query).first(Warehouse.column_label())", "expected: inventory.Product.ProductField")
+    } else { _ -> _ <- eprintln("Failed reject_projections"); false };
+    true.
+
+/** Reject incompatible aggregate inputs and join columns. */
+reject_joins(root: String): Bool ->
+    when {
+        true <- reject_query(root, "query.summarize(Product.field_code())", "expected: Int");
+        true <- reject_query(root, "query.group_by(Product.column_code()).summarize(Warehouse.field_revision())", "expected: inventory.Product.ProductColumn");
+        true <- reject_query(root, "query.select_related(Product.column_code(), Warehouse.field_depot().related(Product.field_code().first_per(Product.field_warehouse(), Product.field_quantity())))", "expected: inventory.Product.ProductFilter");
+        true <- reject_source(root, "import inventory.Product.\nimport inventory.Product.ProductRecord.\nprobe(parent: ProductRecord): Bool -> let invalid = Product.belongs_to_warehouse(parent); true.\nassert(true).\n", "missing required map field");
+        true <- reject_source(root, "import inventory.Product.\nimport turlo.orm.Subqueries.ValueSet.\nprobe(source: ValueSet[Int, String]): Bool -> let invalid = Product.where_exists(source); true.\nassert(true).\n", "error[type_mismatch]");
+        true <- reject_source(root, "import inventory.Product.\nimport turlo.orm.Subqueries.ValueSet.\nprobe(source: ValueSet[Int, Int]): Bool -> let rejected = Product.field_quantity().in_set(source); true.\nassert(true).\n", "receiver method `in_set`");
+        true <- reject_projection(root, "Product.field_quantity().is_distinct_from(\"5\")", "receiver method `is_distinct_from`");
+        true <- reject_projection(root, "Product.field_code().equal_to(Warehouse.field_depot().values())", "receiver method `equal_to`");
+        true <- reject_projection(root, "Product.field_quantity().greater_than(\"0\")", "receiver method `greater_than`");
+        true <- reject_projection(root, "Product.field_quantity().at_least(Warehouse.field_label().values().maximum())", "receiver method `at_least`");
+        true <- reject_source(root, "import inventory.Product.\nimport turlo.orm.Subqueries.ScalarQuery.\nprobe(source: ScalarQuery[Int, Int]): Bool -> let rejected = Product.field_quantity().less_than(source); true.\nassert(true).\n", "receiver method `less_than`");
+        true <- reject_query(root, "query.filter(Warehouse.field_revision().greater_than(0))", "receiver method `filter`");
+        true <- reject_projection(root, "Product.field_quantity().greater_than(Product.field_code())", "receiver method `greater_than`");
+        true <- reject_projection(root, "Product.field_quantity().less_than(Warehouse.field_revision())", "receiver method `less_than`");
+        true <- reject_projection(root, "Product.field_warehouse().is_not_distinct_from(Warehouse.field_depot())", "receiver method `is_not_distinct_from`");
+        true <- reject_projection(root, "ProductColumn { #source: \"unmapped\", #read: read_int }", "private field source");
+        true <- reject_query(root, "query.join(page, Product.field_quantity(), Warehouse.field_depot().matches())", "expected: Int");
+        true <- reject_query(root, "query.select_count(Product.column_code(), Product.field_quantity(), Warehouse.field_depot().values())", "expected: Int");
+        true <- reject_query(root, "query.join(page, Warehouse.field_depot(), Product.field_code().matches())", "expected: inventory.Product.ProductColumn");
+        true <- reject_query(root, "query.join(page, \"quantity\", Product.field_code().matches())", "expected: inventory.Product.ProductColumn");
+        true <- reject_query(root, "query.right_join(page, Product.field_quantity(), Warehouse.field_depot().matches())", "expected: Int");
+        true <- reject_query(root, "query.join(page, Product.field_warehouse(), Warehouse.field_depot().matches().using(\"!=\"))", "expected: at_least | greater_than");
+        true <- reject_query(root, "query.cross_join(page, \"products\")", "expected: turlo.orm.Joins.Target");
+        true <- reject_query(root, "Product.field_quantity().on(Warehouse.field_depot().matches())", "expected: Int");
+        true <- reject_query(root, "Product.field_code().on(Warehouse.field_depot().matches()).and_join(Warehouse.field_depot().on(Product.field_code().matches()))", "expected: inventory.Product.ProductLinks[");
+        true <- reject_query(root, "query.join_many(page, \"unsafe\")", "expected: inventory.Product.ProductLinks[")
+    } else { _ -> _ <- eprintln("Failed reject_joins"); false };
+    true.
+
+/** Check branch-specific drafts and keys for reverse creation and locked sets. */
+reject_subject_creators(root: String): Bool ->
+    let header = "import inventory.Stock.StockSet.\nimport inventory.Tagging.{TaggingSet, TaggingToTag, TaggingToItem, TaggingToLocation}.\nimport inventory.Tag.TagKey.\n"
+        + "import inventory.Product.NewProduct.\nimport inventory.Warehouse.NewWarehouse.\nimport turlo.database.PostgresSessions.Session.\n"
+        + "probe(storage: Session, key: TagKey): Bool -> let value = ";
+    let footer = "; true.\nassert(true).\n";
+    when {
+        true <- reject_source(root, header + "TaggingToItem(storage, key).create(NewWarehouse(\"a\", \"A\"))" + footer, "expected: inventory.Product.NewProduct");
+        true <- reject_source(root, header + "TaggingToLocation(storage, key).create(NewProduct(\"a\", \"A\"))" + footer, "expected: inventory.Warehouse.NewWarehouse");
+        true <- reject_source(root, header + "TaggingToTag(storage, key)" + footer, "expected: (location_subject_key");
+        true <- reject_source(root, header + "StockSet(storage, key).sync([key])" + footer, "missing required map field `tenant`");
+        true <- reject_source(root, header + "TaggingSet(storage, key).toggle([key])" + footer, "expected: (location_subject_key")
+    } else { _ -> _ <- eprintln("Failed reject_subject_creators"); false };
+    true.
+
+/** Keep both model identities and the column value type across a compound match. */
+reject_correlations(root: String): Bool ->
+    when {
+        true <- reject_query(root, "Product.field_code().against(Product.field_quantity())", "receiver method `against`");
+        true <- reject_query(root, "Product.field_code().against(Product.field_code()).and_on(Product.field_code().against(Warehouse.field_depot()))", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, "Product.field_code().against(Warehouse.field_depot()).matching([Product.by_code(\"x\")])", "expected: inventory.Warehouse.WarehouseFilter");
+        true <- reject_query(root, "Product.field_code().against(Product.field_code()).and_on(Warehouse.field_depot().against(Product.field_code()))", "expected: inventory.Product.ProductCorrelation");
+        true <- reject_query(root, "Product.field_quantity().matches_in(Product.field_quantity().values(), \">\")", "expected: at_least | greater_than")
+    } else { _ -> _ <- eprintln("Failed reject_correlations"); false };
+    true.
+
+/** Reject mismatched relationships and text search operands. */
+reject_links_and_search(root: String): Bool ->
+    when {
+        true <- reject_query(root, "query.include([\"warehouse\"])", "expected: inventory.Product.ProductLink");
+        true <- reject_query(root, "query.include([Product.field_warehouse()])", "expected: inventory.Product.ProductLink");
+        true <- reject_query(root, "query.with_warehouse([Product.by_quantity(5)])", "expected: inventory.Warehouse.WarehouseFilter");
+        true <- reject_query(root, "Product.backup_link([Product.by_quantity(5)])", "expected: inventory.Warehouse.WarehouseFilter");
+        true <- reject_source(root, "import inventory.{Reservation, Product}.\nimport inventory.Reservation.ReservationMapper.\nprobe(mapper: ReservationMapper): Bool ->\n    let selected = mapper.query().via_product().through(Reservation.from_product());\n    true.\nassert(true).\n", "expected: inventory.Product");
+        true <- reject_source(root, "import inventory.{Reservation, Product}.\nimport inventory.Reservation.ReservationMapper.\nprobe(mapper: ReservationMapper): Bool ->\n    let selected = mapper.query().via_product().through(Product.from_warehouse()).find({project: \"gamma\", code: \"a\"});\n    true.\nassert(true).\n", "missing required map field");
+        true <- reject_source(root, "import inventory.Reservation.\nimport inventory.Reservation.ReservationMapper.\nprobe(mapper: ReservationMapper): Bool ->\n    let value = mapper.extend_product([], Reservation.product_path());\n    true.\nassert(true).\n", "expected: inventory.Product");
+        true <- reject_source(root, "import inventory.{Tag, Stock}.\nimport inventory.Tag.TagMapper.\nprobe(mapper: TagMapper): Bool ->\n    let value = mapper.load_path([], Stock.children_via_warehouse());\n    true.\nassert(true).\n", "missing required map field `project`. Supplied fields: {tenant, depot}");
+        true <- reject_source(root, "import inventory.{Tagging, Product}.\nprobe(): Bool ->\n    let value = Tagging.on_location(Product.warehouse_path());\n    true.\nassert(true).\n", "missing required map field `tenant`. Supplied fields: {project, code}");
+        true <- reject_query(root, "Product.warehouse_path().through(Product.backup_path())", "missing required map field `tenant`. Supplied fields: {project, code}");
+        true <- reject_query(root, "query.fetch_path(page, Reservation.product_path())", "expected: inventory.Product");
+        true <- reject_query(root, "Reservation.product_path([Warehouse.by_label(\"North\")])", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, "ProductLink { #name: \"missing\" }", "private field name");
+        true <- reject_query(root, "Product.field_quantity().like(\"3%\")", "receiver method `like`");
+        true <- reject_query(root, "Product.field_quantity().not_like(\"3%\")", "receiver method `not_like`");
+        true <- reject_query(root, "Product.field_code().like(\"x\", true)", "error[type_mismatch]");
+        true <- reject_query(root, "query.filter(Warehouse.field_label().not_like(\"x\"))", "receiver method `filter`");
+        true <- reject_query(root, "Product.field_quantity().full_text(\"mug\")", "receiver method `full_text`");
+        true <- reject_query(root, "Product.field_description().full_text(\"mug\").including(Warehouse.field_label())", "expected: inventory.Product.ProductColumn");
+        true <- reject_query(root, "query.search(Warehouse.field_label().full_text(\"mug\"))", "expected: inventory.Product.ProductSearch");
+        true <- reject_query(root, "Product.field_code().full_text(\"mug\", \"phrase\")", "error[type_mismatch]");
+        true <- reject_query(root, "query.join(page, Product.field_quantity(), Product.field_quantity().matches().like())", "receiver method `like`");
+        true <- reject_query(root, "query.join(page, Product.field_quantity(), Product.field_quantity().matches().not_like())", "receiver method `not_like`")
+    } else { _ -> _ <- eprintln("Failed reject_links_and_search"); false };
+    true.
+
+
+/** Regenerate all checked-in mappers and reject invalid keys, fields and edits. */
+verify(root: String): Bool ->
+    let example = "examples/inventory";
+    let module_path = "/src/inventory/Product.terl";
+    let target = root + module_path;
+    let warehouse = ["inventory.Warehouse", "warehouses", "project", "code", "label", "--columns", "label=display_name", "--write", "label"];
+    when {
+        Ok(_) <- Directory.create_all(root + "/src/inventory");
+        Ok(_) <- File.copy(example + "/src/inventory/Classification.terl", root + "/src/inventory/Classification.terl");
+        Ok(_) <- Directory.create_all(root + "/db");
+        Ok(manifest) <- File.read_text(example + "/terlan.toml");
+        Ok(_) <- File.write_text(root + "/terlan.toml", manifest.replace("../..", Environment.current_directory()));
+        Ok(_) <- File.copy(example + "/terlan.lock", root + "/terlan.lock");
+        Ok(snapshot) <- File.read_text(example + "/db/schema.snapshot.json");
+        Ok(_) <- File.write_text(root + "/db/schema.snapshot.json", snapshot);
+        Ok(_) <- File.write_text(root + "/db/models", "# no models yet\n");
+        true <- command(root, ["generate"], false, "no mappings");
+        Ok(mappings) <- File.read_text(example + "/db/models");
+        Ok(_) <- File.write_text(root + "/db/models", mappings);
+        true <- invalid_mappings(root);
+        true <- invalid_columns(root);
+        true <- write_surface(root);
+        true <- command(root, ["generate"], true, "Verified src/inventory/Product.terl");
+        true <- check_value_types(root, example);
+        true <- check_partial_models(root);
+        Ok(actual) <- File.read_text(target);
+        true <- check_product(root, actual);
+        Ok(delivery) <- File.read_text(root + "/src/inventory/Delivery.terl");
+        true <- check_foreign_keys(root, example, actual, delivery);
+        true <- check_links(root, example, actual);
+        true <- check_changes(root, example, actual, delivery);
+        Ok(place) <- File.read_text(root + "/src/inventory/Warehouse.terl");
+        true <- place.contains("pub constructor WarehouseAudit") and place.contains("pub by_audit(");
+        false <- place.contains(" with_audit(") or place.contains(" set_audit(");
+        true <- actual.contains("pub constructor ProductDetails") and actual.contains(" set_details(");
+        true <- delivery.contains("pub constructor DeliveryTransitInput");
+        true <- reject_source(root, "import inventory.Delivery.{DeliveryChange, DeliveryTransit}.\nprobe(value: DeliveryTransit): DeliveryChange -> DeliveryChange().set_transit(value).\nassert(true).\n", "expected: inventory.Delivery.DeliveryTransitInput");
+        true <- reject_source(root, "import inventory.Warehouse.{WarehouseChange, WarehouseAudit}.\nprobe(value: WarehouseAudit): WarehouseChange -> WarehouseChange().set_audit(value).\nassert(true).\n", "no receiver method `set_audit`");
+        true <- File.read_text(example + module_path) == Ok(actual);
+        true <- File.read_text(example + "/src/inventory/Warehouse.terl") == Ok(place);
+        true <- command(root, ["check"], true, "Verified src/inventory/Product.terl");
+        true <- reject_consumers(root);
+        Ok(_) <- File.write_text(target, "user edits");
+        true <- command(root, ["check"], false, "out of date");
+        true <- command(root, ["generate"], false, "refusing to overwrite");
+        true <- File.read_text(target) == Ok("user edits");
+        Ok(_) <- File.write_text(root + "/db/schema.snapshot.json", snapshot.replace("quantity", "on_hand"));
+        true <- command(root, ["check" | warehouse], false, "fingerprint")
+    } else { _ -> false };
+    File.read_text(root + "/src/inventory/Warehouse.terl") == Ok(place).
+
+/** Lock selections require a transaction, a typed policy and matching filters. */
+reject_lock(root: String, expression: String, marker: String): Bool ->
+    let source = "import inventory.Product.ProductLocks.\nimport inventory.Warehouse.\nimport std.db.Postgres.{Connection, Pool}.\n"
+        + "import turlo.orm.Locks.ForUpdate.\nprobe(pool: Pool, connection: Connection): Bool -> let value = "
+        + expression + "; true.\nassert(true).\n";
+    reject_source(root, source, marker).
+
+/** Document filters and writes preserve their model, path and operand types. */
+reject_document(root: String, expression: String, marker: String): Bool ->
+    let source = "import inventory.Profile.\nimport inventory.Profile.ProfileQuery.\nimport inventory.Product.ProductQuery.\n"
+        + "import std.data.Json.\nprobe(query: ProfileQuery, other: ProductQuery): Bool ->\n"
+        + "let items = Profile.settings_path([\"items\"]);\nlet selected = " + expression + "; true.\nassert(true).\n";
+    reject_source(root, source, marker).
+
+/** Keep calendar dates, wall-clock readings, integer components and instants distinct. */
+reject_temporal(root: String): Bool ->
+    when {
+        true <- reject_source(root, "import inventory.Delivery.\nimport std.time.Date.\nlet predicate = Delivery.sent_at().at_least(Date.today_utc());\nassert(true).\n", "receiver method `at_least`");
+        true <- reject_source(root, "import inventory.Delivery.\nlet predicate = Delivery.sent_at().date().less_than(\"2024-01-01\");\nassert(true).\n", "receiver method `less_than`");
+        true <- reject_source(root, "import inventory.Delivery.\nlet predicate = Delivery.sent_at().date().year().equal_to(\"2024\");\nassert(true).\n", "receiver method `equal_to`");
+        true <- reject_source(root, "import inventory.Delivery.\nlet predicate = Delivery.sent_at().time().less_than(\"09:00\");\nassert(true).\n", "receiver method `less_than`");
+        true <- reject_source(root, "import inventory.Delivery.\nlet predicate = Delivery.sent_at().time().less_than(3);\nassert(true).\n", "receiver method `less_than`");
+        true <- reject_source(root, "import inventory.Delivery.\nlet predicate = Delivery.sent_at().equal_to(3);\nassert(true).\n", "receiver method `equal_to`")
+    } else { _ -> false };
+    true.
+
+/** Function names must be validated and operands must match both type and model. */
+reject_functions(root: String): Bool ->
+    let start = "import inventory.{Product, Warehouse}.\nimport turlo.orm.Subqueries.TextFunction.\n"
+        + "probe(operation: TextFunction): Bool -> let value = ";
+    let numbers = "import inventory.{Product, Warehouse}.\nimport turlo.orm.Subqueries.IntegerFunction.\n"
+        + "probe(operation: IntegerFunction): Bool -> let value = ";
+    let mixed = "import inventory.{Product, Warehouse}.\nimport turlo.orm.Subqueries.{UnaryFunction, BinaryFunction}.\n"
+        + "probe(prefix: BinaryFunction[String, Int, String], length: UnaryFunction[String, Int]): Bool -> let value = ";
+    let variable = "import inventory.{Product, Warehouse}.\nimport turlo.orm.Subqueries.{VariadicFunction, SqlText, SqlInteger}.\n"
+        + "probe(join: VariadicFunction[String, String]): Bool -> let value = ";
+    let triple = "import inventory.{Product, Warehouse}.\nimport turlo.orm.Subqueries.TernaryFunction.\n"
+        + "probe(slice: TernaryFunction[String, Int, Int, String]): Bool -> let value = ";
+    let end = "; true.\nassert(true).\n";
+    when {
+        true <- reject_query(root, "query.rank_by([]).select(Warehouse.column_label())", "expected: inventory.Product.ProductField");
+        true <- reject_query(root, "query.order_by(Product.field_code().lowercase()).select(Product.column_code(), Warehouse.field_label().uppercase())", "receiver method `select`");
+        true <- reject_source(root, variable + "Product.field_quantity().call(join)" + end, "expected: Int");
+        true <- reject_source(root, variable + "Product.field_code().call(join).arg(SqlText(), 5)" + end, "receiver method `arg`");
+        true <- reject_source(root, variable + "Product.field_code().call(join).arg(SqlText(), Warehouse.field_label())" + end, "receiver method `arg`");
+        true <- reject_source(root, variable + "Product.field_code().call(join).arg(SqlInteger(), Product.field_code().values().scalar())" + end, "receiver method `arg`");
+        true <- reject_source(root, variable + "Product.field_code().call(join).arg(SqlText(), \"a\").arg(SqlInteger(), Warehouse.field_revision())" + end, "receiver method `arg`");
+        true <- reject_source(root, mixed + "Product.field_quantity().apply_unary(length)" + end, "expected: Int");
+        true <- reject_source(root, mixed + "Product.field_code().apply_binary(prefix, \"2\")" + end, "receiver method `apply_binary`");
+        true <- reject_source(root, mixed + "Product.field_code().apply_binary(prefix, Warehouse.field_revision())" + end, "receiver method `apply_binary`");
+        true <- reject_source(root, mixed + "Product.field_code().apply_binary(prefix, Product.field_code().values().scalar())" + end, "receiver method `apply_binary`");
+        true <- reject_source(root, mixed + "Product.field_code().apply_unary(length).lowercase()" + end, "receiver method `lowercase`");
+        true <- reject_source(root, triple + "Product.field_code().apply_ternary(slice, \"1\", 2)" + end, "receiver method `apply_ternary`");
+        true <- reject_source(root, triple + "Product.field_code().apply_ternary(slice, 1, false)" + end, "receiver method `apply_ternary`");
+        true <- reject_source(root, triple + "Product.field_code().apply_ternary(slice, Warehouse.field_revision(), 2)" + end, "receiver method `apply_ternary`");
+        true <- reject_source(root, triple + "Product.field_code().apply_ternary(slice, 1, Warehouse.field_revision())" + end, "receiver method `apply_ternary`");
+        true <- reject_source(root, triple + "Product.field_code().apply_ternary(slice, 1, Product.field_code().values().scalar())" + end, "receiver method `apply_ternary`");
+        true <- reject_source(root, numbers + "Product.field_code().apply_integer(operation)" + end, "receiver method `apply_integer`");
+        true <- reject_source(root, numbers + "Product.field_quantity().apply_integer_with(operation, \"2\")" + end, "receiver method `apply_integer_with`");
+        true <- reject_source(root, numbers + "Product.field_quantity().apply_integer_with(operation, Warehouse.field_revision())" + end, "receiver method `apply_integer_with`");
+        true <- reject_source(root, start + "Product.field_code().apply_text(\"reverse\")" + end, "expected: turlo.orm.Subqueries.TextFunction");
+        true <- reject_source(root, start + "Product.field_quantity().apply_text(operation)" + end, "receiver method `apply_text`");
+        true <- reject_source(root, start + "Product.field_code().apply_text_with(operation, 3)" + end, "receiver method `apply_text_with`");
+        true <- reject_source(root, start + "Product.field_code().apply_text_with(operation, Warehouse.field_label())" + end, "receiver method `apply_text_with`");
+        true <- reject_source(root, start + "Product.field_code().apply_text(operation).apply_text_with(operation, Warehouse.field_label().uppercase())" + end, "receiver method `apply_text_with`")
+    } else { _ -> false };
+    true.
+
+/** Reject mismatched keys, predicates, deadline types and assignments. */
+reject_read_models(root: String): Bool ->
+    let start = "import turlo.orm.ReadModels.{Relation, Upsert}.\nimport std.core.Option.Some.\ntype Checkpoint.\ntype Step.\n"
+        + "let heads = Relation[Checkpoint](\"turlo_runs\");\nlet steps = Relation[Step](\"turlo_steps\");\nlet invalid = ";
+    let end = ";\nassert(true).\n";
+    when {
+        true <- reject_source(root, start + "heads.text(\"workflow\").due()" + end, "receiver method `due`");
+        true <- reject_source(root, start + "heads.text(\"workflow\").random_uuid()" + end, "receiver method `random_uuid`");
+        true <- reject_source(root, start + "heads.uuid(\"owner\").set(\"wrong\")" + end, "expected: turlo.orm.ReadModels.Uuid");
+        true <- reject_source(root, start + "heads.integer(\"id\").outside([\"wrong\"])" + end, "receiver method `outside`");
+        true <- reject_source(root, start + "heads.fields([]).with_fallback(\"value\", heads.text(\"name\"), heads.integer(\"id\"))" + end, "expected: Binary");
+        true <- reject_source(root, start + "heads.text(\"workflow\").at_most(1)" + end, "receiver method `at_most`");
+        true <- reject_source(root, start + "heads.fields([]).with_first_or(\"id\", heads.scoped(heads.integer(\"id\").equal_to(1)), heads.integer(\"id\"), \"wrong\")" + end, "expected: Int");
+        true <- reject_source(root, start + "heads.fields([]).with_first_or(\"id\", steps.scoped(steps.integer(\"id\").equal_to(1)), heads.integer(\"id\"), 0)" + end, "expected: checkpoint");
+        true <- reject_source(root, start + "Upsert(heads, [heads.integer(\"id\").set(1)], [], [steps.text(\"name\").set(\"bad\")])" + end, "expected: checkpoint");
+        true <- reject_source(root, start + "heads.integer(\"id\").ready_now()" + end, "receiver method `ready_now`");
+        true <- reject_source(root, start + "heads.text(\"workflow\").unexpired()" + end, "receiver method `unexpired`");
+        true <- reject_source(root, start + "heads.timestamp(\"at\").schedule_after_seconds(\"60\")" + end, "expected: Int");
+        true <- reject_source(root, start + "heads.integer(\"id\").less_than(false)" + end, "expected: Int");
+        true <- reject_source(root, start + "heads.integer(\"id\").same_as(heads.text(\"workflow\"))" + end, "expected: Int");
+        true <- reject_source(root, start + "heads.integer(\"id\").same_as(steps.integer(\"id\"))" + end, "expected: checkpoint");
+        true <- reject_source(root, start + "heads.text(\"workflow\").equal_to(42)" + end, "expected: Binary");
+        true <- reject_source(root, start + "heads.timestamp(\"at\").set(7)" + end, "expected: turlo.orm.Timestamps.Timestamp");
+        true <- reject_source(root, start + "heads.timestamp(\"at\").equal_to(42)" + end, "expected: turlo.orm.Timestamps.Timestamp");
+        true <- reject_source(root, start + "heads.integer(\"id\").schedule_after_ms(1)" + end, "receiver method `schedule_after_ms`");
+        true <- reject_source(root, start + "heads.integer(\"id\").set_optional(Some(\"wrong\"))" + end, "expected: (some, Int) | none");
+        true <- reject_source(root, start + "heads.integer(\"id\").greater_than(\"next\")" + end, "expected: Int");
+        true <- reject_source(root, start + "heads.scoped(heads.integer(\"id\").equal_to(7)).order_by([steps.timestamp(\"at\").descending()])" + end, "expected: checkpoint");
+        true <- reject_source(root, start + "heads.text(\"workflow\").set(42)" + end, "expected: Binary");
+        true <- reject_source(root, start + "heads.text(\"workflow\").increment_by(1)" + end, "receiver method `increment_by`");
+        true <- reject_source(root, start + "heads.insert_statement([steps.integer(\"id\").set(1)])" + end, "expected: checkpoint");
+        true <- reject_source(root, start + "steps.integer(\"id\").from_parent(heads.text(\"workflow\"))" + end, "expected: Int")
+    } else { _ -> false };
+    true.
+
+/** Extension operands and final predicates belong to a single generated mapper. */
+reject_expressions(root: String): Bool ->
+    let start = "import inventory.{Product, Warehouse}.\nimport inventory.Product.{ProductExpression, ProductQuery}.\n"
+        + "import inventory.Warehouse.WarehouseExpression.\nimport turlo.orm.Subqueries.{SqlText, SqlBigInt}.\n"
+        + "probe(query: ProductQuery): Bool -> let value = ";
+    let end = "; true.\nassert(true).\n";
+    when {
+        true <- reject_source(root, start + "ProductExpression(\"\").arg(SqlBigInt(), \"seven\")" + end, "receiver method `arg`");
+        true <- reject_source(root, start + "ProductExpression(\"\").arg(SqlText(), Warehouse.field_label())" + end, "receiver method `arg`");
+        true <- reject_source(root, start + "ProductExpression(\"\").arg(SqlText(), Warehouse.field_label().uppercase())" + end, "receiver method `arg`");
+        true <- reject_source(root, start + "ProductExpression(\"1\").value(SqlBigInt()).lowercase()" + end, "receiver method `lowercase`");
+        true <- reject_source(root, start + "query.filter(WarehouseExpression(\"true\").predicate())" + end, "expected: inventory.Product.ProductFilter");
+        true <- reject_source(root, start + "query.group_by(Product.column_warehouse()).having(WarehouseExpression(\"true\").having())" + end, "expected: inventory.Product.ProductHaving");
+        true <- reject_source(root, start + "query.group_by(Product.column_warehouse()).select(WarehouseExpression(\"count(*)\").metric(SqlBigInt()))" + end, "expected: inventory.Product.ProductMetric")
+    } else { _ -> false };
+    true.
+
+/** Standalone calculations retain their originating model, scope and SQL input type. */
+reject_scalar_selections(root: String): Bool ->
+    let start = "import inventory.{Product, Warehouse}.\nimport turlo.orm.Subqueries.SqlBigInt.\n"
+        + "probe(): Bool -> let value = Product.scalar(SqlBigInt(), ";
+    let end = "); true.\nassert(true).\n";
+    when {
+        true <- reject_query(root, "query.select_values(Warehouse.field_label().uppercase())", "receiver method `select_values`");
+        true <- reject_query(root, "query.rank_by([]).select_values(Warehouse.field_label().uppercase().and_select(Warehouse.field_revision().plus(1)))", "receiver method `select_values`");
+        true <- reject_source(root, start + "\"7\"" + end, "expected trait bound `turlo.orm.Subqueries.ScalarOperand[");
+        true <- reject_source(root, start + "Warehouse.field_revision()" + end, "expected trait bound `turlo.orm.Subqueries.ScalarOperand[")
+    } else { _ -> false };
+    true.
+
+/** Calculations retain the source model and result type through chains and ordering. */
+reject_calculations(root: String): Bool ->
+    when {
+        true <- reject_query(root, "Product.field_quantity().lowercase()", "receiver method `lowercase`");
+        true <- reject_query(root, "Product.field_quantity().plus(1).trim()", "receiver method `trim`");
+        true <- reject_query(root, "Product.field_description().length().uppercase()", "receiver method `uppercase`");
+        true <- reject_query(root, "Product.field_code().trim().length().greater_than(\"1\")", "receiver method `greater_than`");
+        true <- reject_query(root, "Product.field_code().lowercase().equal_to(Warehouse.field_label().uppercase())", "receiver method `equal_to`");
+        true <- reject_query(root, "query.order_by(Warehouse.field_label().lowercase(), descending = true)", "receiver method `order_by`");
+        true <- reject_query(root, "Product.field_quantity().plus(1).and_select(Warehouse.field_revision().plus(1))", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, "query.select(Product.column_code(), Warehouse.field_revision().plus(1).and_select(Warehouse.field_revision().plus(2)))", "receiver method `select`");
+        true <- reject_query(root, "Product.field_quantity().total().and_select(Warehouse.field_revision().highest())", "expected: inventory.Product.ProductMetric");
+        true <- reject_query(root, "Product.field_quantity().total().and_select(Product.column_warehouse())", "expected: inventory.Product.ProductMetric");
+        true <- reject_query(root, "query.group_by(Product.column_warehouse()).select(Warehouse.field_revision().plus(1).highest())", "expected: inventory.Product.ProductMetric");
+        true <- reject_query(root, "query.group_by(Product.column_warehouse()).having(Warehouse.field_revision().plus(1).minimum().at_least(1))", "expected: inventory.Product.ProductHaving");
+        true <- reject_query(root, "Product.field_quantity().plus(1).maximum().at_least(1.0)", "expected: Int");
+        true <- reject_query(root, "Product.field_description().coalesce(Product.field_code()).minimum().equal_to(1)", "expected: Binary");
+        true <- reject_query(root, "query.group_by(Product.column_warehouse()).select(Warehouse.field_revision().plus(1).distinct_count())", "expected: inventory.Product.ProductMetric");
+        true <- reject_query(root, "query.group_by(Product.column_warehouse()).having(Warehouse.field_revision().plus(1).count().at_least(1))", "expected: inventory.Product.ProductHaving");
+        true <- reject_query(root, "Product.field_quantity().plus(1).count_distinct().at_least(1.0)", "expected: Int");
+        true <- reject_query(root, "query.group_by(Product.column_warehouse()).select(Warehouse.field_revision().plus(1).total())", "expected: inventory.Product.ProductMetric");
+        true <- reject_query(root, "query.group_by(Product.column_warehouse()).having(Warehouse.field_revision().plus(1).sum().at_least(1))", "expected: inventory.Product.ProductHaving");
+        true <- reject_query(root, "Product.field_quantity().plus(1).sum().at_least(\"9\")", "expected: Int");
+        true <- reject_query(root, "Product.field_quantity().plus(1).average().greater_than(2)", "expected: Float");
+        true <- reject_query(root, "Product.field_description().coalesce(\"none\").total()", "no impl for trait method turlo.orm.Having.CalculatedMeasures.total");
+        true <- reject_query(root, "Product.field_quantity().when_matching(Warehouse.by_label(\"a\"))", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, "Product.field_quantity().plus(1).when_matching(Warehouse.by_label(\"a\"))", "receiver method `when_matching`");
+        true <- reject_query(root, "Product.field_quantity().null_if(\"5\")", "receiver method `null_if`");
+        true <- reject_query(root, "Product.field_quantity().plus(1).null_if(Warehouse.field_revision())", "receiver method `null_if`");
+        true <- reject_query(root, "Product.field_quantity().null_if(Product.field_code().values().scalar())", "receiver method `null_if`");
+        true <- reject_query(root, "Product.field_quantity().when_matching(Product.by_code(\"a\"), otherwise = \"no\")", "receiver method `when_matching`");
+        true <- reject_query(root, "Product.field_quantity().when_matching(Warehouse.by_label(\"a\"), otherwise = 0)", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, "Product.field_quantity().plus(1).when_matching(Warehouse.by_label(\"a\"), otherwise = 0)", "receiver method `when_matching`");
+        true <- reject_query(root, "Product.field_quantity().when_matching(Product.by_code(\"a\"), otherwise = Warehouse.field_revision())", "receiver method `when_matching`");
+        true <- reject_query(root, "Product.field_description().coalesce(1)", "receiver method `coalesce`");
+        true <- reject_query(root, "Product.field_backup().coalesce(Warehouse.field_label())", "receiver method `coalesce`");
+        true <- reject_query(root, "Product.field_quantity().plus(1).coalesce(Product.field_code())", "receiver method `coalesce`");
+        true <- reject_query(root, "Product.field_quantity().plus(Warehouse.field_revision())", "receiver method `plus`");
+        true <- reject_query(root, "Product.field_quantity().minus(\"2\")", "receiver method `minus`");
+        true <- reject_query(root, "Product.field_code().times(2)", "receiver method `times`");
+        true <- reject_query(root, "Product.field_quantity().divided_by(\"3\")", "receiver method `divided_by`");
+        true <- reject_query(root, "Product.field_code().remainder(3)", "receiver method `remainder`");
+        true <- reject_query(root, "Product.field_quantity().minus(1).divided_by(Warehouse.field_revision())", "receiver method `divided_by`");
+        true <- reject_query(root, "Product.field_quantity().plus(1).remainder(Product.field_code())", "receiver method `remainder`");
+        true <- reject_query(root, "Product.field_quantity().plus(2).times(Warehouse.field_revision())", "receiver method `times`");
+        true <- reject_query(root, "ProductAggregate(Warehouse.field_revision().plus(1))", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, "ProductAggregate(Product.field_quantity().plus(1)).sum().at_least(\"9\")", "expected: Int");
+        true <- reject_query(root, "ProductAggregate(Product.field_quantity().plus(1)).average().greater_than(2)", "expected: Float");
+        true <- reject_query(root, "query.order_by(Warehouse.field_revision().plus(1), descending = true)", "receiver method `order_by`")
+    } else { _ -> false };
+    true.
+
+/** Keep row filters, aggregate types and model ownership separate. */
+reject_having(root: String): Bool ->
+    let groups = "query.group_by(Product.column_warehouse())";
+    let start = groups + ".having(";
+    when {
+        true <- reject_query(root, groups + ".order_by(Warehouse.field_revision().total())", "expected: inventory.Product.ProductMetric");
+        true <- reject_query(root, groups + ".select(Warehouse.field_revision().total())", "expected: inventory.Product.ProductMetric");
+        true <- reject_query(root, groups + ".order_by(\"sum(quantity)\")", "expected: inventory.Product.ProductMetric");
+        true <- reject_query(root, start + "Product.field_description().sum().equal_to(3))", "no impl for trait method turlo.orm.Having.CalculatedMeasures.sum");
+        true <- reject_query(root, start + "Product.field_quantity().sum().at_least(\"3\"))", "expected: Int");
+        true <- reject_query(root, start + "Warehouse.row_count().greater_than(1))", "expected: inventory.Product.ProductHaving");
+        true <- reject_query(root, start + "Product.by_code(\"x\"))", "expected: inventory.Product.ProductHaving")
+    } else { _ -> false };
+    true.
+
+/** Reject mismatched keys, model operands, filters and target projections. */
+reject_join_conditions(root: String): Bool ->
+    let join = "Product.field_warehouse().joins(Warehouse.field_depot().join_key())";
+    when {
+        true <- reject_query(root, "Product.field_quantity().joins(Warehouse.field_depot().join_key())", "expected: Int");
+        true <- reject_query(root, join + ".and_right(Product.by_quantity(5))", "expected: inventory.Warehouse.WarehouseFilter");
+        true <- reject_query(root, join + ".or_on(Product.field_code().joins(Reservation.field_product().join_key()))", "expected: inventory.Warehouse.WarehouseFilter");
+        true <- reject_query(root, join + ".select(Product.column_code())", "expected: inventory.Warehouse.WarehouseField")
+    } else { _ -> false };
+    true.
+
+/** The left measure must belong to the root and match the typed aggregate. */
+reject_group_matches(root: String): Bool ->
+    let start = "query.join(page, Product.field_warehouse(), Product.field_warehouse().grouped().";
+    let compound = start + "avg_quantity(), ";
+    let end = ", GreaterThan)";
+    let marker = "receiver method `join`";
+    when {
+        true <- reject_query(root, start + "avg_quantity(), Product.field_code()" + end, marker);
+        true <- reject_query(root, compound + "Product.field_code().against_group())", marker);
+        true <- reject_query(root, compound + "Warehouse.field_revision().against_group())", marker);
+        true <- reject_query(root, compound + "Product.field_quantity().against_group().and_left(Warehouse.by_label(\"bad\")))", "expected: inventory.Product.ProductFilter");
+        true <- reject_query(root, compound + "Product.field_quantity().against_group().or_on(Product.field_code().against_group()))", "expected: Int");
+        true <- reject_query(root, start + "sum_quantity(), Warehouse.field_revision()" + end, marker);
+        true <- reject_query(root, "query.join(page, Product.field_quantity(), Product.field_warehouse().grouped().max_quantity(), Product.field_quantity()" + end, "expected: Int");
+        true <- reject_query(root, "query.join(page, Product.field_warehouse(), Product.field_warehouse().matches(), Product.field_quantity()" + end, marker)
+    } else { _ -> false };
+    true.
+
+/** Require exact decimals in decimal columns and numeric values in floating columns. */
+reject_numbers(root: String): Bool ->
+    let start = "import inventory.Measurement.\nimport inventory.Measurement.NewMeasurement.\nimport std.core.Option.Some.\n"
+        + "probe(input: NewMeasurement): Bool -> let value = ";
+    let end = "; true.\nassert(true).\n";
+    when {
+        true <- reject_source(root, start + "input.with_amount(Some(1.5))" + end, "expected: (some, turlo.orm.Numerics.Numeric)");
+        true <- reject_source(root, start + "Measurement.field_amount().greater_than(10)" + end, "no receiver method `greater_than` / 1 for turlo.orm.Subqueries.ScalarField");
+        true <- reject_source(root, start + "Measurement.field_amount().in_set([1.5])" + end, "no receiver method `in_set` / 1 for turlo.orm.Subqueries.ScalarField");
+        true <- reject_source(root, start + "Measurement.field_reading().in_set([\"1.5\"])" + end, "no receiver method `in_set` / 1 for turlo.orm.Subqueries.ScalarField");
+        true <- reject_source(root, start + "Measurement.field_amount().less_than(Measurement.field_weight())" + end, "no receiver method `less_than` / 1 for turlo.orm.Subqueries.ScalarField");
+        true <- reject_source(root, start + "input.with_reading(Some(\"1.5\"))" + end, "expected: (some, Float)")
+    } else { _ -> false };
+    true.
+
+/** Reject consumer programs against the complete set of generated models. */
+reject_consumers(root: String): Bool ->
+    when {
+        true <- reject_numbers(root);
+        true <- reject_temporal(root);
+        true <- reject_calculations(root);
+        true <- reject_scalar_selections(root);
+        true <- reject_expressions(root);
+        true <- reject_functions(root);
+        true <- reject_operators(root);
+        true <- reject_document_projections(root);
+        true <- reject_read_models(root);
+        true <- reject_having(root);
+        true <- reject_join_conditions(root);
+        true <- reject_group_matches(root);
+        true <- reject_ordering(root);
+        true <- reject_edits(root);
+        true <- reject_extensions(root);
+        true <- reject_public_paths(root);
+        true <- reject_projections(root);
+        true <- reject_cursor_fields(root);
+        true <- reject_joins(root);
+        true <- reject_correlations(root);
+        true <- reject_subject_creators(root);
+        true <- reject_links_and_search(root)
+    } else { _ -> false };
+    true.
+
+/** Release the isolated project even on a failed assertion. */
+run(): Bool ->
+    when { Ok(root) <- Directory.create_temporary("turlo-models") } else { _ -> false };
+    let passed = verify(root);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Model generation, schema integrity, scoped keys, allowed fields and source preservation passed").

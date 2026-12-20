@@ -1,0 +1,59 @@
+#!/usr/bin/env -S terlc run
+import turlo.auth.Abilities.Gate.
+import std.core.{Error, Result}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.http.{Request, Response, Router}.
+import std.io.Console.println.
+import turlo.auth.Abilities.
+import turlo.auth.Auth.Policy.
+import turlo.testing.TestClient.TestClient.
+
+struct Document { owner: Int }.
+struct Edit { document: Document }.
+type Read.
+type Offline.
+
+impl Policy[Int] for Edit {
+    (policy: Edit) allows(actor: Int): Result[Bool, Error] -> Ok(policy.document.owner == actor).
+}.
+impl Policy[Int] for Read {
+    (policy: Read) allows(actor: Int): Result[Bool, Error] -> Ok(actor > 0).
+}.
+impl Policy[Int] for Offline {
+    (policy: Offline) allows(actor: Int): Result[Bool, Error] -> Err(Error(Offline, "private backend detail")).
+}.
+
+show(actor: Int, document: Document): Response ->
+    let gate = Gate(actor).define("view", Read).define("edit", Edit(document = document));
+    when { Ok(_) <- gate.authorize("view") } else { Err(response) -> response };
+    when { Ok(actions) <- gate.actions() } else { _ -> Response.text("Unavailable", 503) };
+    Response().json({actions: actions}).
+
+check(): Bool ->
+    let document = Document(owner = 7);
+    let gate = Gate(7).define("edit", Edit(document = document));
+    let broken = gate.define("delete", Offline);
+    let router = Router()
+        .get("/owner", (_request: Request) -> show(7, document))
+        .get("/reader", (_request: Request) -> show(8, document))
+        .get("/denied", (_request: Request) -> show(0, document));
+    let client = TestClient(router);
+    when {
+        Ok(true) <- gate.can("edit");
+        Ok(false) <- gate.can("delete");
+        Ok(true) <- broken.can("edit");
+        Err(_) <- broken.actions();
+        Err(failure) <- broken.authorize("delete");
+        Err(denied) <- gate.authorize("unknown");
+        Err(_) <- gate.define("edit", Read).can("edit");
+        Err(_) <- gate.define(" ", Read).actions()
+    } else { _ -> false };
+    denied.status_code() == 403 and failure.status_code() == 503
+        and failure.body_text() == Some("{\"error\":\"auth_unavailable\"}")
+        and client.send(Request(path = "/owner")).body_text() == Some("{\"actions\":[\"view\",\"edit\"]}")
+        and client.send(Request(path = "/reader")).body_text() == Some("{\"actions\":[\"view\"]}")
+        and client.send(Request(path = "/denied")).status_code() == 403.
+
+assert(check());
+println("Named document policies, route checks, domain decisions, redacted failures and client actions passed").

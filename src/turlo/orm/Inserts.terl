@@ -1,0 +1,275 @@
+/** Bind PostgreSQL VALUES rows and deferred INSERT SELECT queries.
+ * Generated model descriptors identify the physical columns. */
+module turlo.orm.Inserts.
+
+import std.collections.List.
+import std.core.{Error, Int, Option, Result, String}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import turlo.orm.Factories.IncompleteBatch.
+import turlo.orm.Subqueries.Statement.
+
+/** Replace the stored value with the incoming value. */
+pub type Replace.
+/** Add the incoming value to the stored value. */
+pub type Add.
+/** Subtract the incoming value from the stored value. */
+pub type Subtract.
+/** Retain the smaller of the incoming and stored values. */
+pub type Minimum.
+/** Retain the larger of the incoming and stored values. */
+pub type Maximum.
+/** Operations on supplied, non-null integer fields in a conflict branch. */
+pub type IntegerMerge = Replace | Add | Subtract | Minimum | Maximum.
+
+/** Read the row that existed before this statement. */
+pub type Stored.
+/** Read the proposed insert row including PostgreSQL defaults. */
+pub type Incoming.
+/** Choose the row supplying a typed conflict expression. */
+pub type MergeRow = Stored | Incoming.
+/** Use the supplied draft field, skipping it when omitted. */
+pub type DraftValue.
+/** Bind a generated setter's encoded value once for the statement. */
+pub type BoundValue = {Atom["bound_value"], value: Json}.
+/** Reference a physical column obtained from a generated same-model descriptor. */
+pub type ColumnValue = {Atom["column_value"], row: MergeRow, name: String}.
+/** Right operand of a generated conflict rule. */
+pub type MergeOperand = DraftValue | BoundValue | ColumnValue.
+/** Adapter representation of one selected conflict field and its expression. */
+pub type ConflictEdit = {name: String, operation: IntegerMerge, operand: MergeOperand}.
+
+/** Render a trusted physical destination and an already bound right operand. */
+assignment_sql(column: String, operation: IntegerMerge, incoming: String): String ->
+    let stored = "stored." + column;
+    let expression = case operation {
+        Replace -> incoming;
+        Add -> stored + " + " + incoming;
+        Subtract -> stored + " - " + incoming;
+        Minimum -> "LEAST(" + stored + ", " + incoming + ")";
+        Maximum -> "GREATEST(" + stored + ", " + incoming + ")"
+    };
+    column + " = " + expression.
+
+/** Render the original same-column operation on a supplied draft field. */
+pub conflict_assignment(column: String, operation: IntegerMerge): String ->
+    assignment_sql(column, operation, "EXCLUDED." + column).
+
+/** Generated conflict assignments with parameters following the insert values. */
+pub struct ConflictPlan { sql: String, params: List[Json] }.
+
+/** Use only generated physical identifiers. Bind constants in selector order. */
+pub constructor ConflictPlan {
+    /** Extend the original parameters without renumbering the insert or scope. */
+    (edits: List[ConflictEdit], params: List[Json]): ConflictPlan ->
+        render_edits(edits, "", params)
+}.
+
+/** Use one placeholder per constant even for a batch of insert rows. */
+render_edits(edits: List[ConflictEdit], sql: String, params: List[Json]): ConflictPlan ->
+    when { [edit | rest] <- edits } else { _ -> ConflictPlan { sql: sql, params: params } };
+    let prefix = if { sql == "" -> ""; _ -> sql + ", " };
+    let right = case edit.operand {
+        DraftValue -> "EXCLUDED." + edit.name;
+        BoundValue(_) -> "$" + (params.length() + 1).to_string();
+        ColumnValue(row, name) -> (case row { Stored -> "stored."; Incoming -> "EXCLUDED." }) + name
+    };
+    let bound = case edit.operand { BoundValue(value) -> params.concat([value]); _ -> params };
+    render_edits(rest, prefix + assignment_sql(edit.name, edit.operation, right), bound).
+
+/** A physical source column. Field identifies its model and Value keeps
+ * the SQL value type, including Option for nullable columns. */
+pub struct SourceColumn[Field, Value] { #field: Field, #types: List[Value] }.
+
+/** Adapter for generated physical columns. Use the model's source methods. */
+pub constructor SourceColumn[Field, Value] {
+    /** Associate the generated descriptor with the column's storage type. */
+    (field: Field): SourceColumn[Field, Value] ->
+        SourceColumn { #field: field, #types: List[Value]() }
+}.
+
+/** Erase the value type after a generated destination has checked it. */
+pub (column: SourceColumn[Field, Value]) descriptor(): Field -> column.#field.
+
+/** Supply a non-null source to a nullable destination without changing SQL. */
+pub (column: SourceColumn[Field, Value]) as_optional(): SourceColumn[Field, Option[Value]] ->
+    SourceColumn[Field, Option[Value]](column.#field).
+
+/** A deferred selection. The destination supplies both scope and connection. */
+pub struct InsertRows[Scope, Field] { #render: (Scope, List[Field], List[Json]) -> Statement }.
+
+/** Adapter for generated source models. Applications call the model's rows method. */
+pub constructor InsertRows[Scope, Field] {
+    /** Capture a trusted SELECT builder. Seed slot one with the scope when the
+     * bindings are empty. Otherwise extend the preceding source's bindings. */
+    (render: (Scope, List[Field], List[Json]) -> Statement): InsertRows[Scope, Field] ->
+        InsertRows { #render: render }
+}.
+
+/** Render the fields in destination order, preserving repeated source columns. */
+pub (source: InsertRows[Scope, Field]) statement(scope: Scope, fields: List[Field]): Statement ->
+    let render = source.#render;
+    render(scope, fields, []).
+
+/** Continue a nested statement after the preceding source's bindings. */
+render_source[Scope, Field](rows: InsertRows[Scope, Field], scope: Scope, fields: List[Field], params: List[Json]): Statement ->
+    let render = rows.#render;
+    render(scope, fields, params).
+
+/** A typed source from exactly one side of an inner join. */
+pub struct JoinField[L, R] { #lhs: List[L], #rhs: List[R] }.
+
+/** Select a column from the left model, preserving its storage type. */
+pub (rows: InsertRows[Scope, JoinField[L, R]]) left[V](column: SourceColumn[L, V]): SourceColumn[JoinField[L, R], V] ->
+    SourceColumn[JoinField[L, R], V](JoinField { #lhs: [column.descriptor()], #rhs: List[R]() }).
+
+/** Select a column from the right model, preserving its storage type. */
+pub (rows: InsertRows[Scope, JoinField[L, R]]) right[V](column: SourceColumn[R, V]): SourceColumn[JoinField[L, R], V] ->
+    SourceColumn[JoinField[L, R], V](JoinField { #lhs: List[L](), #rhs: [column.descriptor()] }).
+
+/** Alias each position independently, including repeated physical columns. */
+join_sql[L, R](fields: List[JoinField[L, R]], index: Int, selected: String, lhs: String, rhs: String,
+    first: String, second: String): String ->
+    when { [field | rest] <- fields } else {
+        _ -> selected + " FROM (" + first + ") AS lhs(" + lhs + ") INNER JOIN (" + second
+            + ") AS rhs(" + rhs + ") ON lhs.k = rhs.k"
+    };
+    let slot = ", v" + index.to_string();
+    if {
+        field.#lhs.is_empty() -> join_sql(rest, index + 1, selected + slot, lhs, rhs + slot, first, second);
+        _ -> join_sql(rest, index + 1, selected + slot, lhs + slot, rhs, first, second)
+    }.
+
+/** Match two independently filtered selections on compatible keys. Both use the destination scope. */
+pub (rows: InsertRows[Scope, L]) join[R, K](key: SourceColumn[L, K], other: InsertRows[Scope, R],
+    foreign: SourceColumn[R, K]): InsertRows[Scope, JoinField[L, R]] ->
+    InsertRows[Scope, JoinField[L, R]]((scope: Scope, fields: List[JoinField[L, R]], params: List[Json]) ->
+        let lhs = [item | field <- fields, item <- field.#lhs];
+        let rhs = [item | field <- fields, item <- field.#rhs];
+        let first = render_source(rows, scope, [key.descriptor() | lhs], params);
+        let second = render_source(other, scope, [foreign.descriptor() | rhs], first.params);
+        let sql = join_sql(fields, 1, "SELECT $1", "s, k", "s, k", first.sql, second.sql);
+        {sql: sql, params: second.params}).
+
+/** Select the grouping key. */
+type GroupKey.
+/** Count every input in the group. */
+type GroupCount.
+/** Sum all required integer inputs. */
+type GroupSum.
+/** Aggregate choices available in an insert projection. */
+type GroupExpression = GroupKey | GroupCount | GroupSum.
+
+/** A group output can only reference the grouping key or an aggregate. */
+pub struct GroupOutput[F, K] { #values: List[F], #keys: List[K], #expression: GroupExpression }.
+
+/** Select the original group key, including its nullability. */
+pub (rows: InsertRows[Scope, GroupOutput[F, K]]) key(): SourceColumn[GroupOutput[F, K], K] ->
+    SourceColumn[GroupOutput[F, K], K](GroupOutput { #values: List[F](), #keys: List[K](), #expression: GroupKey }).
+
+/** Count source rows in each group as an integer. */
+pub (rows: InsertRows[Scope, GroupOutput[F, K]]) count(): SourceColumn[GroupOutput[F, K], Int] ->
+    SourceColumn[GroupOutput[F, K], Int](GroupOutput { #values: List[F](), #keys: List[K](), #expression: GroupCount }).
+
+/** Sum a required integer column, rejecting overflow in PostgreSQL. */
+pub (rows: InsertRows[Scope, GroupOutput[F, K]]) sum(column: SourceColumn[F, Int]): SourceColumn[GroupOutput[F, K], Int] ->
+    SourceColumn[GroupOutput[F, K], Int](GroupOutput { #values: [column.descriptor()], #keys: List[K](), #expression: GroupSum }).
+
+/** Render only the aggregate operations. The inner selection has already
+ * bound each typed source field in the same order. */
+group_sql(fields: List[GroupExpression], index: Int, selected: String, aliases: String, inner: String): String ->
+    when { [field | rest] <- fields } else {
+        _ -> selected + " FROM (" + inner + ") AS grouped(" + aliases + ") GROUP BY k"
+    };
+    let slot = "v" + index.to_string();
+    case field {
+        GroupKey -> group_sql(rest, index, selected + ", k", aliases, inner);
+        GroupCount -> group_sql(rest, index, selected + ", COUNT(*)", aliases, inner);
+        GroupSum -> group_sql(rest, index + 1, selected + ", SUM(" + slot + ")::bigint", aliases + ", " + slot, inner)
+    }.
+
+/** Group filtered or joined rows by one typed key. Empty selections produce no rows. */
+pub (rows: InsertRows[Scope, F]) group_by[K](key: SourceColumn[F, K]): InsertRows[Scope, GroupOutput[F, K]] ->
+    InsertRows[Scope, GroupOutput[F, K]]((scope: Scope, fields: List[GroupOutput[F, K]], params: List[Json]) ->
+        let values = [item | field <- fields, item <- field.#values];
+        let source = render_source(rows, scope, [key.descriptor() | values], params);
+        {sql: group_sql([field.#expression | field <- fields], 1, "SELECT $1", "s, k", source.sql), params: source.params}).
+
+/** A generated draft assignment. An explicit JSON null binds SQL NULL. */
+pub type Assignment = {name: String, value: Json}.
+
+/** A VALUES fragment and its positional parameters. The scope occupies
+ * the first column and reuses the same parameter across every row. */
+pub struct InsertValues { sql: String, params: List[Json] }.
+
+/** Track the next placeholder and accumulate parameters and tuples in reverse. */
+type State = {slot: Int, params: List[Json], tuples: List[String]}.
+
+/** Restore insertion order after linear accumulation. */
+reverse[T](items: List[T], result: List[T]): List[T] ->
+    case items {
+        [] -> result;
+        [item | rest] -> reverse[T](rest, [item | result])
+    }.
+
+/** Missing assignments request database defaults without consuming a slot. */
+tuple_slots(names: List[String], fields: List[Assignment], sql: String, state: State): State ->
+    when { [name | rest] <- names } else {
+        _ -> {slot: state.slot, params: state.params, tuples: [sql + ")" | state.tuples]}
+    };
+    when { [value] <- [field.value | field <- fields, field.name == name] }
+    else { _ -> tuple_slots(rest, fields, sql + ", DEFAULT", state) };
+    tuple_slots(rest, fields, sql + ", $" + state.slot.to_string(),
+        {slot: state.slot + 1, params: [value | state.params], tuples: state.tuples}).
+
+/** Bind rows in draft order regardless of setter order. */
+collect(names: List[String], rows: List[List[Assignment]], state: State): State ->
+    case rows {
+        [] -> state;
+        [fields | rest] -> collect(names, rest, tuple_slots(names, fields, "($1", state))
+    }.
+
+/** Construct the values for one nonempty, single-scope insert. */
+pub constructor InsertValues {
+    /** Use the mapper's writable field order. Every draft has at most one
+     * assignment per field. Callers skip empty batches before construction. */
+    (scope: Json, names: List[String], rows: List[List[Assignment]]): InsertValues ->
+        let state = collect(names, rows, {slot: 2, params: [scope], tuples: []});
+        InsertValues { sql: String.join(reverse[String](state.tuples, []), ", "),
+            params: reverse[Json](state.params, []) }
+}.
+
+/** Use one slot for the shared scope. Limit tuple count as well so a batch
+ * of mostly defaulted drafts cannot grow the statement without bound. */
+type Slice = {rows: List[List[Assignment]], rest: List[List[Assignment]]}.
+
+/** Take the longest prefix within both budgets, retaining draft order. */
+split_rows(rows: List[List[Assignment]], slots: Int, left: Int, batch: List[List[Assignment]]): Slice ->
+    case rows {
+        [] -> {rows: reverse[List[Assignment]](batch, []), rest: []};
+        [fields | rest] -> if {
+            left == 0 or fields.length() > slots -> {rows: reverse[List[Assignment]](batch, []), rest: rows};
+            _ -> split_rows(rest, slots - fields.length(), left - 1, [fields | batch])
+        }
+    }.
+
+/** Stop at the first error or short count. Restart placeholder numbering per group. */
+write_batches(scope: Json, names: List[String], rows: List[List[Assignment]],
+    execute: (InsertValues) -> Result[Int, Error], total: Int): Result[Int, Error] ->
+    when { false <- rows.is_empty() } else { _ -> Ok(total) };
+    let batch = split_rows(rows, 29999, 1000, []);
+    when { false <- batch.rows.is_empty() }
+    else { _ -> Err(Error(IncompleteBatch, "A draft exceeds the statement parameter budget")) };
+    when { Ok(count) <- execute(InsertValues(scope, names, batch.rows)) }
+    else { Err(reason) -> Err(reason) };
+    when { true <- count == batch.rows.length() }
+    else { _ -> Err(Error(IncompleteBatch, "Expected one inserted record per draft")) };
+    write_batches(scope, names, batch.rest, execute, total + count).
+
+/** Execute ordered VALUES groups of at most 1,000 rows and 30,000 parameters.
+ * Pass one assignment per supplied column. Defaults use no slots. The caller
+ * owns the transaction and must roll it back on a failed or short write.
+ * Empty input skips the executor. Success returns the total inserted count. */
+pub insert_batches(scope: Json, names: List[String], rows: List[List[Assignment]],
+    execute: (InsertValues) -> Result[Int, Error]): Result[Int, Error] ->
+    write_batches(scope, names, rows, execute, 0).

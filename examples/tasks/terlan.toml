@@ -1,0 +1,12 @@
+[package]
+name = "tasks"
+version = "0.1.0"
+
+[build]
+source_roots = ["src"]
+artifact = "terlan-vm"
+sql_verifier = "terlan-postgres"
+
+[dependencies]
+turlo = { path = "../.." }
+terlan-postgres = { git = "https://github.com/terlan-lang/terlan-postgres.git", rev = "4204dff8bc255513899faddaddd7edc2bda0adbb" }

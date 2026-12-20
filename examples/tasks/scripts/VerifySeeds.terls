@@ -1,0 +1,73 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Pool, execute, query_one}.
+import std.http.Request.
+import std.io.Console.{eprintln, println}.
+import std.system.{Environment, Process}.
+import postgres.Driver.connect.
+import tasks.Store.
+import turlo.orm.Pagination.Pagination.
+
+/** Check command output before reading the seeded rows so failures identify the CLI stage. */
+seed(arguments: List[String], count: Int): Bool ->
+    when {
+        Ok(result) <- Process.command("../../bin/turlo").with_arguments(["seed" | arguments])
+            .with_timeout_ms(180_000).run()
+    } else { Err(error) -> _ <- eprintln(error.message); false };
+    let expected = "seeded " + count.to_string() + " task(s)\ntrue";
+    if {
+        result.status == 0 and result.stdout.trim() == expected -> true;
+        _ -> _ <- eprintln("Unexpected seed result for " + count.to_string() + " tasks. " + result.stderr + result.stdout); false
+    }.
+
+/** Exercise the full factory limit in one actor and count its durable events. */
+maximum(pool: Pool): Bool ->
+    when {
+        true <- seed(["seed-max", "1000"], 1000);
+        Ok(Some(row)) <- query_one(pool,
+            "SELECT count(DISTINCT t.id) AS tasks, count(o.id) AS events, count(DISTINCT t.title) AS titles "
+                + "FROM tasks t LEFT JOIN task_outbox o ON t.id = o.task_id AND o.kind = 'task.created' WHERE t.project = 'seed-max'", []);
+        Ok(1000) <- row.int("tasks");
+        Ok(1000) <- row.int("events");
+        Ok(1000) <- row.int("titles")
+    } else { _ -> _ <- eprintln("Maximum seed batch or outbox counts failed"); false };
+    true.
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        true <- seed(["seed'project", "3", "5"], 3);
+        Ok(page) <- Pagination().read(Request());
+        Ok(tasks) <- Store.read(url, "seed'project", page);
+        Ok(Some(events)) <- query_one(pool,
+            "SELECT COUNT(*) AS total FROM task_outbox o JOIN tasks t ON t.id = o.task_id WHERE t.project = $1", [Json.encode("seed'project")]);
+        Ok(event_count) <- events.int("total");
+        Ok(_) <- execute(pool, "ALTER TABLE tasks ADD CONSTRAINT seed_reject_title CHECK (title <> 'reject seed') NOT VALID", [])
+    } else { _ -> false };
+    let failed = Store.create_batch(url, [
+        {project: "seed-rollback", title: "First seed"},
+        {project: "seed-rollback", title: "reject seed"}
+    ]);
+    when {
+        Ok(_) <- execute(pool, "ALTER TABLE tasks DROP CONSTRAINT seed_reject_title", []);
+        Ok(empty) <- Store.read(url, "seed-rollback", page);
+        Ok(Some(remaining)) <- query_one(pool,
+            "SELECT COUNT(*) AS total FROM task_outbox o JOIN tasks t ON t.id = o.task_id WHERE t.project = $1", [Json.encode("seed-rollback")]);
+        Ok(remaining_count) <- remaining.int("total")
+    } else { _ -> false };
+    tasks.total == 3 and event_count == 3
+        and (case tasks.data {
+            [first, second, third] -> first.project == "seed'project" and first.title == "Task 5"
+                and second.title == "Task 6" and third.title == "Task 7"
+                and first.id < second.id and second.id < third.id;
+            _ -> false
+        })
+        and (case failed { Err(_) -> true; Ok(_) -> false })
+        and empty.total == 0 and empty.data == [] and remaining_count == 0 and maximum(pool).
+
+assert(run());
+println("PostgreSQL seed CLI, deterministic values, outbox writes, and whole-batch rollback passed").

@@ -1,0 +1,133 @@
+#!/usr/bin/env -S terlc run
+import std.core.{Error, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Password.
+import std.io.Console.{println, eprintln}.
+import std.system.{Arguments, Environment, Process}.
+import std.vm.Message.
+import std.vm.Process.{current, receive, send}.
+import postgres.Driver.connect.
+import turlo.auth.PostgresAccounts.Accounts.
+import turlo.auth.Identity.{Guard, Users, ById, ByLogin}.
+import turlo.database.PostgresSessions.PooledSession.
+import std.db.Postgres.Pool.
+import turlo.auth.Recovery.{AccountStore, Recovery, Mailer, Purpose, EmailVerification, PasswordReset}.
+
+/** Test-only delivery to the current process. */
+type Inbox.
+type Offline.
+impl Mailer for Inbox {
+    (mail: Inbox) deliver(email: String, purpose: Purpose, token: String): Result[Unit, Error] ->
+        let _sent = send[String](current[String](), Message.wrap[String](token));
+        Ok(Unit).
+}.
+impl Mailer for Offline {
+    (mail: Offline) deliver(email: String, purpose: Purpose, token: String): Result[Unit, Error] ->
+        Err(Error(Offline, "Local delivery failure")).
+}.
+
+/** Read a single fake message without printing its payload. */
+take_token(): String -> Message.unwrap[String](receive[String]()).
+
+/** Deliver the secret through a child-only environment variable to two clients. Both statements must start before either writes. */
+overlap(pool: Pool, compiler: String, token: String): Bool ->
+    let barrier = "CREATE SEQUENCE entrants; "
+        + "CREATE FUNCTION meet() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        + "PERFORM nextval('entrants'); FOR i IN 1..6000 LOOP "
+        + "IF (SELECT last_value FROM entrants) >= 2 THEN RETURN NULL; END IF; "
+        + "PERFORM pg_sleep(0.01); END LOOP; RAISE EXCEPTION 'missing competitor'; END $$; "
+        + "CREATE TRIGGER meet BEFORE UPDATE ON task_accounts FOR EACH STATEMENT EXECUTE FUNCTION meet()";
+    let command = Process.command(compiler).with_arguments(["run", "scripts/VerifyRecovery.terls", "--", "race"])
+        .with_environment([Process.environment_entry("TURLO_TEST_TOKEN", token)]).with_timeout_ms(240_000);
+    when {
+        Ok(_) <- pool.batch_execute(barrier);
+        Ok(batch) <- Process.run_many(Process.batch([command, command], 2));
+        [first, second] <- batch.completions;
+        Some(a) <- first.output;
+        Some(b) <- second.output;
+        Ok(_) <- pool.execute("DROP TRIGGER meet ON task_accounts", [])
+    } else { _ -> false };
+    let _reported = eprintln("Recovery clients " + a.status.to_string() + ", " + b.status.to_string());
+    a.status == 0 and b.status == 0 and ((a.stdout.trim() == "won" and b.stdout.trim() == "duplicate")
+        or (a.stdout.trim() == "duplicate" and b.stdout.trim() == "won")).
+
+/** Moving an address away and back revokes both challenges and the old session id. */
+revocation(pool: Pool, store: Accounts, request: Recovery): Bool ->
+    let guard = Guard(realm = "accounts");
+    when {
+        Err(_) <- Accounts(PooledSession(pool), connect, "task_accounts;invalid");
+        Ok(identity) <- guard.attempt({login: request.email, password: "test replacement"}, store);
+        true <- identity.actor.verified;
+        Ok(Some(before)) <- store.find_user(ByLogin(request.email));
+        Ok(None) <- store.find_user(ById("0:" + request.email));
+        Ok(_) <- request.send(PasswordReset, store, Inbox);
+        reset <- take_token();
+        Ok(1) <- pool.execute("UPDATE task_accounts SET email='next@example.test'", []);
+        Ok(_) <- Recovery(email = "next@example.test", seconds = 300).send(EmailVerification, store, Inbox);
+        verification <- take_token();
+        Ok(1) <- pool.execute("UPDATE task_accounts SET email='user@example.test'", []);
+        Ok(None) <- store.find_user(ById(before.id));
+        Ok(false) <- request.reset(reset, "invalid replacement", store);
+        Ok(false) <- request.verify(verification, store);
+        Ok(Some(row)) <- pool.query_one("SELECT email FROM task_accounts WHERE NOT verified AND session_epoch=3 AND verify_digest IS NULL AND reset_digest IS NULL", []);
+        Ok(address) <- row.string("email")
+    } else { _ -> false };
+    address == request.email.
+
+/** Exercise expiry, replacement, failure cleanup and exact single-use semantics. */
+verify(pool: Pool, store: Accounts, request: Recovery, compiler: String): Bool ->
+    let other = Recovery(email = "missing@example.test", seconds = 300);
+    when {
+        Ok(1) <- pool.execute("INSERT INTO task_accounts(email,password_hash) VALUES ('user@example.test','disabled')", []);
+        Ok(_) <- other.send(PasswordReset, store, Offline);
+        Err(_) <- request.send(PasswordReset, store, Offline);
+        Ok(Some(_)) <- pool.query_one("SELECT email FROM task_accounts WHERE reset_digest IS NULL", []);
+        Ok(_) <- request.send(EmailVerification, store, Inbox);
+        old <- take_token();
+        Ok(_) <- request.send(EmailVerification, store, Inbox);
+        fresh <- take_token();
+        Ok(_) <- store.discard_token(request.email, EmailVerification, "superseded");
+        Ok(false) <- request.verify(old, store);
+        Ok(false) <- other.verify(fresh, store);
+        Ok(false) <- request.reset(fresh, "test replacement", store);
+        Ok(true) <- request.verify(fresh, store);
+        Ok(false) <- request.verify(fresh, store);
+        Ok(false) <- store.issue_token(request.email, EmailVerification, "already-verified", 300);
+        Ok(_) <- request.send(PasswordReset, store, Inbox);
+        expired <- take_token();
+        Ok(1) <- pool.execute("UPDATE task_accounts SET reset_until=clock_timestamp()", []);
+        Ok(false) <- request.reset(expired, "test replacement", store);
+        Ok(_) <- request.send(PasswordReset, store, Inbox);
+        token <- take_token();
+        Ok(_) <- store.discard_token(request.email, PasswordReset, "superseded");
+        true <- overlap(pool, compiler, token);
+        Ok(false) <- request.reset(token, "replay", store);
+        Ok(Some(row)) <- pool.query_one("SELECT password_hash FROM task_accounts WHERE verified AND session_epoch=1 AND reset_digest IS NULL", []);
+        Ok(encoded) <- row.string("password_hash")
+    } else { _ -> false };
+    Password.verify("test replacement", encoded) and revocation(pool, store, request).
+
+/** Require the disposable database fixture for every client. */
+run(): Bool ->
+    when {
+        Some(_) <- Environment.get("TURLO_DB_FIXTURE");
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Some(compiler) <- Environment.get("TERLC");
+        Ok(pool) <- connect(url);
+        Ok(store) <- Accounts(PooledSession(pool), connect, "task_accounts")
+    } else { _ -> false };
+    let request = Recovery(email = "user@example.test", seconds = 300);
+    case Arguments.get(0) {
+        Some("race") -> when {
+            Some(token) <- Environment.get("TURLO_TEST_TOKEN");
+            Ok(won) <- request.reset(token, "test replacement", store)
+        } else { _ -> false };
+        let _printed = println(if { won -> "won"; _ -> "duplicate" });
+        true;
+        None -> verify(pool, store, request, compiler);
+        _ -> false
+    }.
+
+assert(run());
+Unit.

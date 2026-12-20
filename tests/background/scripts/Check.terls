@@ -1,0 +1,39 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.io.Console.println.
+import std.io.File.
+import std.system.{Arguments, Environment, Process}.
+import std.time.Clock.
+
+request(url: String, expected: String): Bool ->
+    when {
+        Ok(response) <- Process.command("curl").with_arguments(["--disable", "--silent", "--show-error",
+            "--max-time", "10", "--noproxy", "*", "--write-out", " %{http_code}", url]).with_timeout_ms(12000).run()
+    } else { _ -> false };
+    if { response.status == 0 and response.stdout == expected -> true; _ -> println(response.stdout + response.stderr); false }.
+
+wait_for_result(path: String, tries: Int): Bool ->
+    if {
+        File.read_text(path) == Ok("finished") -> true;
+        tries <= 0 -> false;
+        _ -> let _wait = Clock.sleep_ms(20); wait_for_result(path, tries - 1)
+    }.
+
+run(): Bool ->
+    when {
+        Some(url) <- Arguments.get(0);
+        Some(root) <- Environment.get("TURLO_TASK_ROOT");
+        true <- request(url + "/parallel", "[2,4,6] 200");
+        _ <- println("Parallel request passed");
+        true <- request(url + "/start", "accepted 202");
+        _ <- println("Independent work accepted");
+        false <- File.exists(root + "/result");
+        Ok(_) <- File.write_text(root + "/release", "go");
+        _ <- println("Released background callback");
+        true <- wait_for_result(root + "/result", 250)
+    } else { _ -> false };
+    request(url + "/parallel", "[2,4,6] 200").
+
+assert(run());
+println("Request-scoped parallel map and independent work after HTTP 202 passed").

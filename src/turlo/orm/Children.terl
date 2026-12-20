@@ -1,0 +1,109 @@
+/** Inverse relationships with scoped intermediate steps and per-parent ordering. */
+module turlo.orm.Children.
+
+import std.collections.List.
+import std.core.{Error, Option, Result}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Row.
+import turlo.orm.Eager.Context.
+import turlo.orm.Pagination.Page.
+import turlo.orm.PostgresRelationships.{grouped, singular, InvalidRelationshipSlot}.
+import turlo.orm.Rankings.
+import turlo.orm.Subqueries.{Deferred, Statement}.
+
+/** A generated inverse relationship. The parent and child record types
+ * distinguish models even when their storage keys have identical shapes. */
+pub struct Inverse[S, Key, Parent, Child] {
+    #roots: (S, List[Key]) -> Statement, #source: Deferred, #field: String, #id: String,
+    #types: List[{Parent, Child}],
+}.
+
+/** Generated adapter for one verified scoped foreign key. */
+pub constructor Inverse[S, Key, Parent, Child] {
+    /** Supply typed input slots, filtered child rows and their mapped aliases. */
+    (roots: (S, List[Key]) -> Statement, source: Deferred, field: String, id: String): Inverse[S, Key, Parent, Child] ->
+        Inverse { #roots: roots, #source: source, #field: field, #id: id, #types: List[{Parent, Child}]() }
+}.
+
+/** A filtered, ordered selection of children reached from a batch of parent keys. */
+pub struct Children[S, Key, Parent, Child] {
+    #context: Context[S], #roots: (S, List[Key]) -> Statement, #steps: List[(Statement) -> Statement],
+    #source: Deferred, #field: String, #order: String, #reverse: String,
+    #read: (Row) -> Result[Child, Error], #parents: List[Parent],
+}.
+
+/** Generated adapter for an ordered query with a stable unique tie-breaker. */
+pub constructor Children[S, Key, Parent, Child] {
+    /** Retain the query's scope, handle, listeners and decoder until execution. */
+    (context: Context[S], link: Inverse[S, Key, Parent, Child], order: String, reverse: String,
+        read: (Row) -> Result[Child, Error]): Children[S, Key, Parent, Child] ->
+        Children { #context: context, #roots: link.#roots, #steps: [], #source: link.#source, #field: link.#field,
+            #order: order, #reverse: reverse, #read: read, #parents: List[Parent]() }
+}.
+
+/** Propagate the original slot across a filtered intermediate model. */
+advance[S, P, K, C](roots: Statement, link: Inverse[S, K, P, C]): Statement ->
+    let via = link.#source.statement(roots.params);
+    let sql = "SELECT k.slot, m." + link.#id + " AS item FROM (" + roots.sql + ") k JOIN (" + via.sql
+        + ") m ON m." + link.#field + " = k.item";
+    {sql: sql, params: via.params}.
+
+/** Reach this query through another declared inverse relationship.
+ * Each intermediate filter runs before the final child ordering and limit. */
+pub (children: Children[S, K, P, C]) through[Root, RootKey](link: Inverse[S, RootKey, Root, P]): Children[S, RootKey, Root, C] ->
+    Children { #context: children.#context, #roots: link.#roots, #steps: [(roots: Statement) -> advance(roots, link) | children.#steps],
+        #source: children.#source, #field: children.#field, #order: children.#order, #reverse: children.#reverse,
+        #read: children.#read, #parents: List[Root]() }.
+
+/** Allocate filter bindings from the outermost parent toward the selected child. */
+walk(roots: Statement, steps: List[(Statement) -> Statement]): Statement ->
+    case steps {
+        [] -> roots;
+        [step | rest] -> walk(step(roots), rest)
+    }.
+
+/** Reverse the final sort for prepend-based grouped decoding. */
+ordered(source: Statement, reverse: String, limit: Option[Int], offset: Int): Statement ->
+    case limit {
+        None -> {sql: source.sql + " ORDER BY k.slot DESC, " + reverse, params: source.params};
+        Some(size) -> Rankings.partitioned(source, size, offset, "__slot DESC, __position DESC")
+    }.
+
+/** Preserve one output slot per input key. Only the terminal records cross the database boundary. */
+fetch[S, P, K, C](children: Children[S, K, P, C], keys: List[K], limit: Option[Int], offset: Int): Result[List[List[C]], Error] ->
+    when { false <- keys.is_empty() } else { _ -> Ok([]) };
+    let context = children.#context;
+    let roots = children.#roots;
+    let parents = walk(roots(context.scope, keys), children.#steps);
+    let source = children.#source.statement(parents.params);
+    let position = case limit {
+        None -> "";
+        Some(_) -> ", row_number() OVER (PARTITION BY k.slot ORDER BY " + children.#order + ") AS __position"
+    };
+    let sql = "SELECT k.slot AS __slot, s.*" + position + " FROM (" + parents.sql + ") k JOIN ("
+        + source.sql + ") s ON s." + children.#field + " = k.item";
+    let plan = ordered({sql: sql, params: source.params}, children.#reverse, limit, offset);
+    when { Ok(rows) <- context.events.rows(context.target, plan.sql, plan.params) } else { Err(reason) -> Err(reason) };
+    grouped[C](rows, keys.length(), children.#read).
+
+/** Load every matching child per parent in a single statement. Empty input skips SQL. */
+pub (children: Children[S, K, P, C]) all(keys: List[K]): Result[List[List[C]], Error] ->
+    fetch(children, keys, None, 0).
+
+/** Apply one offset and limit independently to each original parent. */
+pub (children: Children[S, K, P, C]) page(keys: List[K], window: Page): Result[List[List[C]], Error] ->
+    fetch(children, keys, Some(window.limit()), window.offset()).
+
+/** Pick the first ordered child for each parent in SQL. Missing matches return None. */
+pub (children: Children[S, K, P, C]) first(keys: List[K]): Result[List[Option[C]], Error] ->
+    when { Ok(groups) <- fetch(children, keys, Some(1), 0) } else { Err(reason) -> Err(reason) };
+    singular[C](groups).
+
+/** Pick one ordered child for a single parent key. */
+pub (children: Children[S, K, P, C]) find(key: K): Result[Option[C], Error] ->
+    when { Ok([item]) <- children.first([key]) } else {
+        Err(reason) -> Err(reason);
+        _ -> Err(Error(InvalidRelationshipSlot, "Expected one parent slot"))
+    };
+    Ok(item).

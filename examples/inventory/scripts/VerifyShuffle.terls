@@ -1,0 +1,75 @@
+#!/usr/bin/env -S terlc run
+/** Check shuffle continuity without depending on any particular random permutation. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.{ProductRecord, ProductRanked}.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.{String, Unit}.
+import std.core.Option.{Some, None}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Keysets.IncompatibleCursor.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** The scope, seed, filter and page bounds must all stay bound. */
+struct Trace { expected: Int }.
+impl QueryListener for Trace {
+    (trace: Trace) executed(event: ExecutedQuery): Unit ->
+        assert(event.parameter_count == trace.expected);
+        assert(event.sql.contains("hashtextextended(code::text, $2::bigint)"));
+        assert(event.sql.contains("display_name IS NOT DISTINCT FROM $3") and event.sql.contains("LIMIT $4 OFFSET $5"));
+        assert(not event.sql.contains("gamma") and not event.sql.contains("314159") and not event.sql.contains("Central"));
+        Unit.
+}.
+
+codes(rows: List[ProductRecord]): String -> String.concat([row.key.code | row <- rows]).
+
+consistent(selection: ProductRanked): Bool ->
+    when {
+        Ok(full) <- selection.keyset(4);
+        None <- full.next;
+        true <- full.data.length() == 4;
+        Ok(page) <- Pagination(default_size = 2).page();
+        Ok(second) <- Pagination(default_size = 2).page(2);
+        Ok(start) <- selection.fetch(page);
+        true <- start.body().total == 4;
+        Ok(end) <- selection.simple(second);
+        false <- end.has_more;
+        Ok(first) <- selection.keyset(2);
+        Some(_) <- first.next;
+        Ok(last) <- selection.keyset(2, first.next);
+        Some(_) <- last.previous;
+        Ok(back) <- selection.keyset_before(2, last.previous);
+        true <- codes(first.data) == codes(start.body().data) and codes(last.data) == codes(end.data);
+        true <- codes(back.data) == codes(first.data)
+    } else { _ -> false };
+    let all = codes(full.data);
+    all == codes(first.data) + codes(last.data) and all.contains("a") and all.contains("b") and all.contains("c") and all.contains("d").
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    let query = Product.bind(pool, "gamma").query();
+    let same = query.shuffle(-123);
+    let stores = Warehouse.bind(pool, "gamma").observing(QueryEvents().listen(Trace(expected = 5)));
+    when {
+        true <- consistent(query.shuffle());
+        true <- consistent(same);
+        Ok(first) <- same.keyset(2);
+        Ok(rest) <- query.shuffle(-123).keyset(2, first.next);
+        Ok(full) <- same.keyset(4);
+        true <- codes(full.data) == codes(first.data) + codes(rest.data);
+        Err(changed) <- query.shuffle(123).keyset(2, first.next);
+        true <- changed.code == IncompatibleCursor;
+        Err(_) <- Product.bind(pool, "beta").query().shuffle(-123).keyset(2, first.next);
+        Ok(page) <- Pagination().page();
+        Ok(only) <- stores.query().filter(Warehouse.by_label("Central")).shuffle(314159).fetch(page);
+        [record] <- only.body().data
+    } else { _ -> false };
+    record.key.depot == "main".
+
+assert(run());
+println("Random and seeded shuffles, stable windows, mapped keys, bound filters and incompatible cursors passed").

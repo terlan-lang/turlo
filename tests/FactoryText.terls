@@ -1,0 +1,105 @@
+#!/usr/bin/env -S terlc run
+/** Build text from the application's own words, names and formatting rules. */
+import std.core.String.
+import std.core.Result.{Ok, Err}.
+import std.io.Console.println.
+import turlo.orm.Factories.{Factory, Fake, Choices, Codes, EmptyAlphabet, Numbers, InvalidCount, InvalidRange, InvalidSeed, SequenceOverflow, UniqueExhausted}.
+
+type Place = {city: String, state: String, postal: String, country: String, code: String}.
+
+sentence(text: String): String ->
+    when { [first | rest] <- text.characters() } else { _ -> "" };
+    first.uppercase() + String.join(rest, "") + ".".
+
+valid_paragraph(text: String): Bool ->
+    let sentences = text.split(". ");
+    sentences.length() >= 3 and sentences.length() <= 6 and text.ends_with(".")
+        and [part | part <- sentences, part.split(" ").length() < 4 or part.split(" ").length() > 10] == [].
+
+let words = Choices("blue", "clay", "mug", "white", "porcelain", "cup");
+let catalog = words.unique().join(3, "-");
+let links = catalog.state((slug: String) -> "https://example.test/" + slug);
+assert(links.drafts(2) == Ok(["https://example.test/blue-clay-mug", "https://example.test/white-porcelain-cup"]));
+assert(links.drafts(3) == Err(UniqueExhausted));
+assert(catalog.drafts(2) == Ok(["blue-clay-mug", "white-porcelain-cup"]));
+assert(catalog.drafts(1, 2) == Ok(["white-porcelain-cup"]));
+assert(catalog.drafts(3) == Err(UniqueExhausted));
+assert(catalog.join(2, "/").drafts() == Ok(["blue-clay-mug/white-porcelain-cup"]));
+assert(catalog.join(2).drafts(2) == Err(UniqueExhausted));
+let samples = words.sample(21);
+assert(case words.sample(21).join(3, "-").drafts() {
+    Ok([slug]) -> slug.split("-").length() == 3;
+    _ -> false
+});
+assert(words.sample(21).join(Numbers(4, 10), 22).drafts(2)
+    == samples.join(Numbers(4, 10), 22).drafts(2));
+assert(words.unique().join(Numbers(1, 4), 7).drafts(2) == Err(UniqueExhausted));
+assert(case Choices("item").cycle().join(1000, ".").drafts() {
+    Ok([text]) -> text.split(".").length() == 1000;
+    _ -> false
+});
+assert(samples.join(0).drafts(2) == Ok(["", ""]));
+assert(samples.join(-1).drafts() == Err(InvalidCount));
+assert(samples.join(1001).drafts() == Err(InvalidCount));
+assert(samples.join(2).drafts(1, 9223372036854775807) == Err(SequenceOverflow));
+assert(samples.join(1).drafts(1, 9223372036854775807) == samples.drafts(1, 9223372036854775807));
+assert(samples.join(Numbers(4, 3), 7).drafts() == Err(InvalidRange));
+assert(samples.join(Numbers(0, 2), -1).drafts() == Err(InvalidSeed));
+assert(samples.join(Numbers(0, 0), 7).drafts() == Ok([""]));
+let verses = samples.join(Numbers(4, 10), 22).state(sentence);
+let paragraphs = verses.join(Numbers(3, 6), 23);
+let prose = paragraphs.join(2, "\n\n");
+assert(case prose.drafts(3) {
+    Ok([a, b, c]) -> prose.drafts(2, 2) == Ok([b, c]) and a != b and a.split("\n\n").length() == 2
+        and [p | p <- a.split("\n\n"), not valid_paragraph(p)] == [];
+    _ -> false
+});
+let ordered = Factory((fake: Fake) -> fake.numbered("p"))
+    .sequence((fake: Fake, text: String, index: Int) -> text + "/" + index.to_string());
+assert(ordered.join(2).drafts(2, 2) == Ok(["p3/0 p4/1", "p5/0 p6/1"]));
+let first = Choices("Ada", "Lin", "Mira");
+let last = Choices("Lake", "Pine", "Hill");
+let names = first.unique().combine(last.unique(), (fake: Fake, a: String, b: String) -> a + " " + b);
+assert(names.drafts(3) == Ok(["Ada Lake", "Lin Pine", "Mira Hill"]));
+let handles = names.state((name: String) -> name.lowercase().replace(" ", "."));
+assert(handles.drafts(2) == Ok(["ada.lake", "lin.pine"]));
+assert(handles.drafts(4) == Err(UniqueExhausted));
+assert(handles.state((user: String) -> user + "@example.test").drafts(2) == Ok(["ada.lake@example.test", "lin.pine@example.test"]));
+let companies = words.unique().state((word: String) -> word + " Studio");
+assert(companies.drafts(2) == Ok(["blue Studio", "clay Studio"]));
+let north = {city: "Portland", state: "Maine", postal: "04101", country: "United States", code: "US"};
+let west = {city: "Portland", state: "Oregon", postal: "97201", country: "United States", code: "US"};
+let places = Choices(north, west).sample(4);
+let addresses = Numbers(1, 99).sample(5).combine(places, (fake: Fake, number: Int, place: Place) ->
+    number.to_string() + " Sample Lane, " + place.city + ", " + place.state + " " + place.postal + ", " + place.code);
+assert(case addresses.drafts(20) {
+    Ok(rows) -> rows.length() == 20 and [row | row <- rows,
+        not row.ends_with("Portland, Maine 04101, US") and not row.ends_with("Portland, Oregon 97201, US")] == [];
+    _ -> false
+});
+assert(first.sample(4).combine(last.sample(5), (fake: Fake, a: String, b: String) -> a + " " + b).drafts(3)
+    == first.sample(4).combine(last.sample(5), (fake: Fake, a: String, b: String) -> a + " " + b).drafts(3));
+assert(sentence("élan bleu") == "Élan bleu.");
+let keys = Codes(2, "aba").unique();
+assert(keys.drafts(4) == Ok(["aa", "ab", "ba", "bb"]));
+assert(keys.drafts(2, 3) == Ok(["ba", "bb"]));
+assert(keys.drafts(2, 4) == Err(UniqueExhausted));
+assert(Codes(0).unique().drafts() == Ok([""]));
+assert(Codes(0).unique().drafts(2) == Err(UniqueExhausted));
+assert(Codes(-1).sample(0).drafts() == Err(InvalidCount));
+assert(Codes(1001).unique().drafts() == Err(InvalidCount));
+assert(Codes(3, "").unique().drafts() == Err(EmptyAlphabet));
+assert(Codes(2, "žĀ").unique().drafts(2, 2) == Ok(["žĀ", "Āž"]));
+assert(Codes(3, "ø").sample(8).drafts() == Ok(["øøø"]));
+assert(Codes(3, "ø").unique().drafts(2) == Err(UniqueExhausted));
+assert(Codes(19, "0123456789").unique().drafts(1, 9223372036854775807) == Ok(["9223372036854775806"]));
+assert(Codes(5, "0123456789").unique().drafts(2, 42) == Ok(["00041", "00042"]));
+let phones = Codes(2, "0123456789").unique().state((digits: String) -> "(212) 555-01" + digits);
+assert(phones.drafts(2, 99) == Ok(["(212) 555-0198", "(212) 555-0199"]));
+assert(phones.drafts(1, 101) == Err(UniqueExhausted));
+let codes = Codes(12).sample(4);
+assert(case codes.drafts(3) {
+    Ok([a, b, c]) -> a.length() == 12 and a != b and codes.drafts(2, 2) == Ok([b, c]);
+    _ -> false
+});
+println("Text providers, reserved groups, nested paragraphs, names, handles and slugs passed").

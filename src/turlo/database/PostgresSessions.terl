@@ -1,0 +1,424 @@
+/** PostgreSQL work inherits the current request budget at each statement. */
+module turlo.database.PostgresSessions.
+
+import std.collections.List.
+import std.core.{Error, Option, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.
+import std.db.Postgres.{Connection, Pool, Row}.
+import std.service.Context.
+import std.service.Context.Deadline.
+import turlo.events.Events.Dispatcher.
+import turlo.orm.QueryEvents.{QueryEvents, QueryListener}.
+import turlo.runtime.Work.
+import turlo.runtime.Work.Budget.
+import turlo.orm.Records.{UpdateError, for_commit}.
+
+/** The actor reached its database worker request or resource limit. */
+pub type DatabaseResourceLimit = Atom["postgres.resource_limit"].
+/** A required column received NULL. */
+pub type NotNullViolation = Atom["postgres.sqlstate.23502"].
+/** A referenced row is missing or still in use. */
+pub type ForeignKeyViolation = Atom["postgres.sqlstate.23503"].
+/** An insert or update conflicts with an existing unique key. */
+pub type UniqueViolation = Atom["postgres.sqlstate.23505"].
+/** A row failed a check constraint. */
+pub type CheckViolation = Atom["postgres.sqlstate.23514"].
+/** Two rows conflict under an exclusion constraint. */
+pub type ExclusionViolation = Atom["postgres.sqlstate.23P01"].
+/** PostgreSQL could not serialize concurrent transactions. */
+pub type SerializationFailure = Atom["postgres.sqlstate.40001"].
+/** PostgreSQL aborted a transaction to break a deadlock. */
+pub type DeadlockDetected = Atom["postgres.sqlstate.40P01"].
+/** A lock was unavailable under NOWAIT or the configured lock timeout. */
+pub type LockUnavailable = Atom["postgres.sqlstate.55P03"].
+
+/** No time remains for a database statement. */
+type RequestExpired.
+
+/** A model creation listener runs inside the caller's transaction after the insert.
+ * Write durable events on the supplied connection. Return an error to abort the write.
+ */
+pub trait Created[Listener, Record] {
+    /** Receive the inserted snapshot, including database defaults and the assigned key. */
+    (listener: Listener) created(connection: Connection, record: Record): Result[Unit, Error].
+}.
+
+/** Observe a successful revision-checked update inside the write transaction.
+ * Use the supplied connection for dependent writes. Return an error to abort.
+ */
+pub trait Updated[Listener, Record] {
+    /** Compare the locked snapshot with the stored result, including database defaults. */
+    (listener: Listener) updated(connection: Connection, previous: Record, saved: Record): Result[Unit, Error].
+}.
+
+/** Observe a successful deletion before the transaction commits. */
+pub trait Deleted[Listener, Record] {
+    /** Receive the removed snapshot. Return an error to roll the deletion back. */
+    (listener: Listener) deleted(connection: Connection, removed: Record): Result[Unit, Error].
+}.
+
+/** The server did not expose its timeout configuration. */
+type MissingTimeout.
+
+/** Return the deadline of the current service request, if present. */
+deadline(): Option[Deadline] ->
+    case Context.current() {
+        Some(request) -> request.deadline;
+        None -> None
+    }.
+
+/** Zero disables a PostgreSQL timeout. Preserve tighter policies and enable
+ * disconnect checks during long statements on servers offering that setting.
+ * Both settings revert when the transaction ends.
+ */
+pub limit(connection: Connection): Result[Unit, Error] ->
+    when { Some(end) <- deadline() } else { None -> Ok(Unit) };
+    limit_work(connection, Budget(end)).
+
+/** Apply an explicit worker budget or return an error before executing expired work. */
+pub limit_work(connection: Connection, budget: Budget): Result[Unit, Error] ->
+    let milliseconds = budget.remaining_ms();
+    if {
+        milliseconds == 0 -> Err(Error(RequestExpired, "Work deadline exceeded"));
+        _ -> let timeout = if { milliseconds > 2_147_483_647 -> 2_147_483_647; _ -> milliseconds };
+            case Postgres.query_one(connection,
+                "SELECT set_config('statement_timeout', LEAST(NULLIF(setting::int, 0), $1::int)::text, true) AS timeout, "
+                    + "(SELECT set_config(name, LEAST(NULLIF(setting::int, 0), 50)::text, true) FROM pg_catalog.pg_settings "
+                    + "WHERE name = 'client_connection_check_interval') AS disconnect_check "
+                    + "FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'",
+                [Json.int(timeout)]) {
+                Err(error) -> Err(error);
+                Ok(None) -> Err(Error(MissingTimeout, "PostgreSQL statement timeout unavailable"));
+                Ok(Some(_)) -> Ok(Unit)
+            }
+    }.
+
+/** Refresh the remaining budget before COMMIT starts a new statement timer.
+ * An expired budget or a failed refresh returns an error to trigger rollback.
+ */
+pub transaction[T](pool: Pool, body: (Connection) -> Result[T, Error]): Result[T, Error] ->
+    Postgres.transaction[T](pool, (connection) -> when {
+        Ok(value) <- body(connection);
+        Ok(_) <- limit(connection)
+    } else { Err(error) -> Err(error) };
+    Ok(value)).
+
+/** Query multiple rows after refreshing the transaction-local deadline. */
+pub rows(connection: Connection, sql: String, params: List[Json]): Result[List[Row], Error] ->
+    when { Ok(_) <- limit(connection) } else { Err(error) -> Err(error) };
+    Postgres.query(connection, sql, params).
+
+/** Query an optional row after refreshing the transaction-local deadline. */
+pub one(connection: Connection, sql: String, params: List[Json]): Result[Option[Row], Error] ->
+    when { Ok(_) <- limit(connection) } else { Err(error) -> Err(error) };
+    Postgres.query_one(connection, sql, params).
+
+/** Execute a change within the remaining budget and return the affected row count. */
+pub change(connection: Connection, sql: String, params: List[Json]): Result[Int, Error] ->
+    when { Ok(_) <- limit(connection) } else { Err(error) -> Err(error) };
+    Postgres.execute(connection, sql, params).
+
+/** Execute one independent write on the selected pool. When a request has a
+ * deadline, keep the statement timeout local to this operation's transaction. */
+pub execute(pool: Pool, sql: String, params: List[Json]): Result[Int, Error] ->
+    case deadline() {
+        None -> Postgres.execute(pool, sql, params);
+        Some(_) -> transaction[Int](pool, (connection) -> change(connection, sql, params))
+    }.
+
+/** Read through a pool, using a local timeout transaction when the request has a deadline. */
+pub query(pool: Pool, sql: String, params: List[Json]): Result[List[Row], Error] ->
+    case deadline() {
+        None -> Postgres.query(pool, sql, params);
+        Some(_) -> transaction[List[Row]](pool, (connection) -> rows(connection, sql, params))
+    }.
+
+/** Read at most one row through a pool with the current request deadline. */
+pub query_one(pool: Pool, sql: String, params: List[Json]): Result[Option[Row], Error] ->
+    case deadline() {
+        None -> Postgres.query_one(pool, sql, params);
+        Some(_) -> transaction[Option[Row]](pool, (connection) -> one(connection, sql, params))
+    }.
+
+/** A session was used without a configured connection URL. */
+pub type StorageUnconfigured.
+
+/** A borrowed transaction cannot supply an independent pool. */
+pub type TransactionBound.
+
+/** Defer storage until an authorized operation, or reuse its actor-local pool or transaction. */
+pub struct Session { events: QueryEvents, url: Option[String], #bound: Option[Pool], #borrowed: Option[Connection] }.
+
+/** Describe a lazy connection for a request or job. */
+pub constructor Session {
+    /** A missing URL returns StorageUnconfigured when the session is first used. */
+    (url: Option[String]): Session -> Session { events: QueryEvents(), url: url, #bound: None, #borrowed: None }
+}.
+
+/** Reuse an existing pool for repeated operations in its owning actor.
+ * Every run still starts a fresh transaction. Never pass the pool to another actor.
+ */
+pub type PooledSession = Session.
+
+/** Use a fresh transaction for each operation on the supplied pool. */
+pub constructor PooledSession {
+    /** Borrow a pool inside its owning actor. */
+    (pool: Pool): PooledSession -> Session { events: QueryEvents(), url: None, #bound: Some(pool), #borrowed: None }
+}.
+
+/** Share the caller's transaction across generated operations. Keep this session
+ * in the owning actor and inside the transaction callback. The caller decides
+ * whether to commit or roll back by returning the callback result.
+ */
+pub type TransactionSession = Session.
+
+/** Leave commit and rollback to the caller that owns the connection. */
+pub constructor TransactionSession {
+    /** Keep all operations inside the caller’s transaction. */
+    (connection: Connection): TransactionSession ->
+        Session { events: QueryEvents(), url: None, #bound: None, #borrowed: Some(connection) }
+}.
+
+/** Replace the query listener configuration and connection name while
+ * retaining the connection source, owning actor and transaction. */
+pub (storage: Session) observing(events: QueryEvents): Session ->
+    Session { events: events, url: storage.url, #bound: storage.#bound, #borrowed: storage.#borrowed }.
+
+/** Add a synchronous listener for generated SQL. This leaves the original session unchanged. */
+pub (storage: Session) listen[Listener](listener: QueryListener[Listener]): Session ->
+    storage.observing(storage.events.listen(listener)).
+
+/** Keep this session's name and listeners when entering its transaction callback.
+ * Use the supplied connection only inside that callback.
+ */
+pub (storage: Session) borrow(connection: Connection): Session ->
+    TransactionSession(connection).observing(storage.events).
+
+/** No configured session has this name. */
+pub type UnknownConnection.
+/** Several sessions share the requested name. */
+pub type AmbiguousConnection.
+
+/** An application-owned collection of named sessions. URL-backed entries are lazy.
+ * Keep entries holding pools or transactions in their owning actor.
+ */
+pub struct Connections { #entries: List[{String, Session}] }.
+
+/** Declare named sessions as pairs without opening any database. */
+pub constructor Connections {
+    /** Preserve duplicate names to report an ambiguous selection. */
+    (...entries: {String, Session}): Connections -> Connections { #entries: entries }
+}.
+
+/** Resolve one exact nonblank name. Never fall back to a different database. */
+pub (sources: Connections) connection(name: String): Result[Session, Error] ->
+    let matches = [storage | {label, storage} <- sources.#entries, label == name and name.trim() != ""];
+    case matches {
+        [storage] -> Ok(storage.observing(storage.events.named(name)));
+        [] -> Err(Error(UnknownConnection, "Unknown database connection"));
+        _ -> Err(Error(AmbiguousConnection, "Duplicate database connection"))
+    }.
+
+/** Return the bound pool or open one using the configured URL. A session
+ * borrowing a transaction returns TransactionBound to prevent independent work.
+ */
+pub (storage: Session) pool(connect: (String) -> Result[Pool, Error]): Result[Pool, Error] ->
+    when { None <- storage.#borrowed }
+    else { Some(_) -> Err(Error(TransactionBound, "A transaction session cannot open a pool")) };
+    case storage.#bound {
+        Some(pool) -> Ok(pool);
+        None -> case storage.url {
+            None -> Err(Error(StorageUnconfigured, "Storage is not configured"));
+            Some(url) -> connect(url)
+        }
+    }.
+
+/** Bind a lazy session once for repeated operations in this actor. Retain its
+ * selected name and listeners. A pooled session reuses its existing pool.
+ * Borrowed transactions return TransactionBound. Keep the returned session
+ * inside this actor and use the original URL-backed session for shared routes.
+ */
+pub (storage: Session) pooled(connect: (String) -> Result[Pool, Error]): Result[Session, Error] ->
+    when { Ok(pool) <- storage.pool(connect) } else { Err(reason) -> Err(reason) };
+    Ok(PooledSession(pool).observing(storage.events)).
+
+/** Run one mapper operation on a transaction connection. Refresh the request budget
+ * before each operation and before committing an owned transaction. A borrowed
+ * connection stays open for the caller. For additional statements call limit again.
+ */
+pub (storage: Session) run[T](connect: (String) -> Result[Pool, Error], body: (Connection) -> Result[T, Error]): Result[T, Error] ->
+    when { None <- storage.#borrowed } else {
+        Some(connection) -> when { Ok(_) <- limit(connection) } else { Err(error) -> Err(error) };
+            body(connection)
+    };
+    when { Ok(pool) <- storage.pool(connect) } else { Err(error) -> Err(error) };
+    transaction[T](pool, (connection) -> when { Ok(_) <- limit(connection) }
+        else { Err(error) -> Err(error) };
+        body(connection)).
+
+/** Run a group of statements atomically. Use a fresh transaction for a pool.
+ * Inside a borrowed transaction, roll back only this group on failure. Return
+ * the original error after recovery. Propagate a failed savepoint command
+ * to the owner since the outer transaction may no longer be usable. */
+pub (storage: Session) atomic[T](connect: (String) -> Result[Pool, Error], body: (Connection) -> Result[T, Error]): Result[T, Error] ->
+    when { Some(connection) <- storage.#borrowed } else { None -> storage.run[T](connect, body) };
+    savepoint[T](connection, body, (_value: T) -> true).
+
+/** Run tentative work inside an open transaction. Keep its writes only when
+ * the callback succeeds and keep accepts its value. Return the value even
+ * after discarding the writes. Errors undo the tentative work. Propagate
+ * savepoint failures to the transaction owner for a full rollback. */
+pub savepoint[T](connection: Connection, body: (Connection) -> Result[T, Error], keep: (T) -> Bool): Result[T, Error] ->
+    when {
+        Ok(_) <- limit(connection);
+        Ok(_) <- Postgres.batch_execute(connection, "SAVEPOINT turlo_atomic")
+    } else { Err(reason) -> Err(reason) };
+    let result = body(connection);
+    let retain = case result { Ok(value) -> keep(value); Err(_) -> false };
+    let rollback = if {
+        retain -> Ok(Unit);
+        _ -> Postgres.batch_execute(connection, "ROLLBACK TO SAVEPOINT turlo_atomic")
+    };
+    when { Ok(_) <- rollback; Ok(_) <- Postgres.batch_execute(connection, "RELEASE SAVEPOINT turlo_atomic") }
+    else { Err(reason) -> Err(reason) };
+    result.
+
+/** Isolate a conditional insert on an open transaction. Discard preparer
+ * writes on an unsuccessful attempt, including a successful conflict read.
+ * Return the winner or typed error to the surrounding operation. */
+pub tentative_insert[T](connection: Connection, body: (Connection) -> Result[T, UpdateError],
+    inserted: (T) -> Bool): Result[T, UpdateError] ->
+    edit_savepoint[T](connection, body, inserted).
+
+/** Keep optimistic errors typed across rollback, including errors after a hook ran. */
+edit_savepoint[T](connection: Connection, body: (Connection) -> Result[T, UpdateError],
+    retain: (T) -> Bool): Result[T, UpdateError] ->
+    case savepoint[Result[T, UpdateError]](connection,
+        (active) -> for_commit(body(active)),
+        (result) -> case result { Ok(value) -> retain(value); Err(_) -> false }) {
+        Ok(result) -> result;
+        Err(reason) -> Err(reason)
+    }.
+
+/** Protect all dependent writes even if a hook changes the locked revision
+ * and the following mutation returns a typed conflict. */
+pub (storage: Session) guarded_edit[T](connect: (String) -> Result[Pool, Error], body: (Connection) -> Result[T, UpdateError]): Result[T, UpdateError] ->
+    storage.edit[T](connect, (connection) -> edit_savepoint[T](connection, body, (_value: T) -> true)).
+
+/** Preserve typed optimistic outcomes and isolate callback errors when borrowing
+ * a transaction. A missing row or stale revision must precede callback writes. */
+pub (storage: Session) atomic_edit[T](connect: (String) -> Result[Pool, Error], body: (Connection) -> Result[T, UpdateError]): Result[T, UpdateError] ->
+    case storage.atomic[Result[T, UpdateError]](connect, (connection) -> for_commit(body(connection))) {
+        Ok(result) -> result;
+        Err(error) -> Err(error)
+    }.
+
+/** Run one optimistic mutation. Preserve missing rows and revision errors for the caller.
+ * A storage, decoding or deadline error rolls back an owned transaction.
+ * Propagate errors to the owner when borrowing a transaction.
+ */
+pub (storage: Session) edit[T](connect: (String) -> Result[Pool, Error], body: (Connection) -> Result[T, UpdateError]): Result[T, UpdateError] ->
+    case storage.run[Result[T, UpdateError]](connect, (connection) -> for_commit(body(connection))) {
+        Ok(result) -> result;
+        Err(error) -> Err(error)
+    }.
+
+/** Receive an owned transaction's result only after PostgreSQL acknowledges COMMIT.
+ * Open a new connection for further work. The original transaction has ended.
+ */
+pub trait AfterCommit[Listener, T] {
+    /** Return an error to stop subsequent listeners without retrying the write. */
+    (listener: Listener) committed(value: T): Result[Unit, Error].
+}.
+
+/** A successful transaction result and its ordered, in-memory listeners.
+ * Return this value from the owner's commit callback. Use an outbox for durable delivery.
+ */
+pub struct Commit[T] { #value: T, #listeners: List[(T) -> Result[Unit, Error]] }.
+
+/** Start a result with no pending listeners. Construct it after the last successful write. */
+pub constructor Commit[T] {
+    /** Start without after-commit listeners. */
+    (value: T): Commit[T] ->
+        Commit { #value: value, #listeners: List[(T) -> Result[Unit, Error]]() }
+}.
+
+/** Append one listener without affecting previously built results. */
+pub (pending: Commit[T]) after_commit[Listener](listener: AfterCommit[Listener, T]): Commit[T] ->
+    Commit { #value: pending.#value,
+        #listeners: pending.#listeners.concat([(value: T) -> listener.committed(value)]) }.
+
+/** Dispatch a typed event only after the owner commits. The event can differ from the saved value.
+ * Each call appends one dispatch alongside after_commit listeners. A failed dispatch stops delivery
+ * with AfterCommitError. Use a transactional outbox when handoff must survive a process crash.
+ */
+pub (pending: Commit[T]) emit[Event](events: Dispatcher[Event], event: Event): Commit[T] ->
+    Commit { #value: pending.#value,
+        #listeners: pending.#listeners.concat([(_value: T) -> events.dispatch(event)]) }.
+
+/** Delivery failed after the database committed. The saved value remains valid.
+ * Handle the cause separately and do not repeat the write.
+ */
+pub struct AfterCommitError { cause: Error }.
+
+/** Stop at the first failed delivery and preserve the listener error. */
+deliver[T](value: T, listeners: List[(T) -> Result[Unit, Error]]): Result[T, AfterCommitError | Error] ->
+    case listeners {
+        [] -> Ok(value);
+        [notify | rest] -> case notify(value) {
+            Err(reason) -> Err(AfterCommitError(cause = reason));
+            Ok(_) -> deliver[T](value, rest)
+        }
+    }.
+
+/** The total number of transaction attempts must be positive. */
+pub type InvalidCommitAttempts.
+
+/** Rebuild the pending result in a fresh transaction after a known abort.
+ * Connection setup and delivery are outside the replay boundary. */
+attempt_commit[T](pool: Pool, body: (Connection) -> Result[Commit[T], Error], remaining: Int): Result[Commit[T], Error] ->
+    when { Ok(pending) <- transaction[Commit[T]](pool, (connection) ->
+        when { Ok(_) <- limit(connection) } else { Err(reason) -> Err(reason) };
+        body(connection))
+    } else {
+        Err(reason) -> if {
+            remaining > 1 and (reason.code == SerializationFailure or reason.code == DeadlockDetected) ->
+                attempt_commit[T](pool, body, remaining - 1);
+            _ -> Err(reason)
+        }
+    };
+    Ok(pending).
+
+/** Own a transaction and deliver its result synchronously in registration order.
+ * Attempts includes the first transaction. Opt in only for replay-safe bodies.
+ * Only serialization failures and deadlocks permit another attempt. Each attempt
+ * uses the original request deadline. Borrowed sessions return TransactionBound.
+ * Listener failures return AfterCommitError and never restart the transaction.
+ */
+pub (storage: Session) commit[T](connect: (String) -> Result[Pool, Error],
+    body: (Connection) -> Result[Commit[T], Error], attempts: Int = 1): Result[T, AfterCommitError | Error] ->
+    when { None <- storage.#borrowed } else {
+        Some(_) -> Err(Error(TransactionBound, "Register listeners with the owner of the transaction"))
+    };
+    when { true <- attempts > 0 } else { _ -> Err(Error(InvalidCommitAttempts, "Commit attempts must be positive")) };
+    when {
+        Ok(pool) <- storage.pool(connect);
+        Ok(pending) <- attempt_commit[T](pool, body, attempts)
+    } else { Err(reason) -> Err(reason) };
+    deliver[T](pending.#value, pending.#listeners).
+
+/** Transform or reject a draft on the insert transaction. The authorized
+ * scope stays with the caller and cannot be reassigned by the returned draft. */
+pub trait Creating[Listener, Scope, Draft] {
+    /** Return the draft for the next preparer or an error to roll back. */
+    (listener: Listener) creating(connection: Connection, scope: Scope, draft: Draft): Result[Draft, Error].
+}.
+
+/** Inspect a locked snapshot and transform the proposed typed edit. */
+pub trait Updating[Listener, Record, Change] {
+    /** Return the next edit or reject this transaction's mutation. */
+    (listener: Listener) updating(connection: Connection, previous: Record, change: Change): Result[Change, Error].
+}.

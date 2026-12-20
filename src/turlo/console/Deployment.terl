@@ -1,0 +1,50 @@
+/** Preflight checks for generated PostgreSQL applications. Run after the
+ * application's own configuration parser and before admitting traffic. */
+module turlo.console.Deployment.
+
+import std.core.{Error, Int, Result, String}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Pool.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.auth.Auth.
+import turlo.console.Commands.Input.
+
+/** A setting is missing, invalid or could not be verified. Diagnostics never
+ * include credential values, connection strings or driver messages. */
+pub type InvalidConfiguration.
+
+/** The default resource guard requires a scope and a validated token digest. */
+validate_guard(required: Bool): Result[Bool, Error] ->
+    let project = Environment.get("TURLO_PROJECT");
+    let digest = Environment.get("TURLO_TOKEN_SHA256");
+    if {
+        not required and project == None and digest == None -> Ok(false);
+        _ -> when { Some(name) <- project; true <- not name.trim().is_empty() }
+            else { _ -> Err(Error(InvalidConfiguration, "Set TURLO_PROJECT to a nonblank project")) };
+            when { Some(text) <- digest; Ok(_) <- Auth.credential(text) }
+            else { _ -> Err(Error(InvalidConfiguration, "Set TURLO_TOKEN_SHA256 to a lowercase SHA-256 digest")) };
+            Ok(true)
+    }.
+
+/** Verify the selected driver with a read-only round trip. A health-only
+ * application may omit storage unless the caller explicitly requires it. */
+pub postgres(connect: (String) -> Result[Pool, Error], input: Input): Result[Int, Error] ->
+    when { Ok(guard) <- validate_guard(input.enabled("resources")) }
+    else { Err(error) -> Err(error) };
+    let database = Environment.get("TERLAN_DATABASE_URL");
+    if {
+        database == None and not guard and not input.enabled("database") ->
+            let _printed = println("Configuration valid. Database not configured."); Ok(0);
+        _ ->
+            when { Some(url) <- database; true <- not url.trim().is_empty() }
+            else { _ -> Err(Error(InvalidConfiguration, "Set TERLAN_DATABASE_URL")) };
+            when {
+                Ok(pool) <- connect(url);
+                Ok(Some(row)) <- pool.query_one("SELECT 1 AS ready", []);
+                Ok(1) <- row.int("ready")
+            } else { _ -> Err(Error(InvalidConfiguration, "PostgreSQL check failed. Verify TERLAN_DATABASE_URL and connectivity.")) };
+            let _printed = println("Configuration valid. PostgreSQL reachable."); Ok(0)
+    }.
+

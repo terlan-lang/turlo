@@ -1,0 +1,93 @@
+#!/usr/bin/env -S terlc run
+/** Check independent offsets and limits for partitions and eager loads against PostgreSQL. */
+import inventory.{Product, Warehouse}.
+import inventory.Product.ProductDescending.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.db.Postgres.Pool.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Write a single line per completed statement with its placeholder count. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** The trace contains one line for each SQL statement plus a trailing newline. */
+reads(path: String, expected: Int): Bool ->
+    when { Ok(sql) <- File.read_text(path) } else { _ -> false };
+    sql.split("\n").length() == expected + 1.
+/** Apply filters before ranking. Check key ties and SQL NULL as a partition. */
+slices(pool: Pool, path: String): Bool ->
+    let query = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path))).query()
+        .filter(Product.field_quantity().greater_than(0)).order_by_quantity(true).order_by(ProductDescending);
+    let place = Product.field_warehouse();
+    when {
+        Err(_) <- query.limit_per(place, -1);
+        Err(_) <- query.limit_per(place, 1, offset = -1);
+        Ok([]) <- query.limit_per(place, 0);
+        false <- File.exists(path);
+        Ok([d,c]) <- query.limit_per(place, 1);
+        true <- d.key.code == "d" and c.key.code == "c";
+        Ok(sql) <- File.read_text(path);
+        true <- sql.starts_with("4 SELECT") and sql.contains("PARTITION BY warehouse ORDER BY quantity DESC, code DESC");
+        true <- sql.contains("__position > $3") and sql.contains("<= $4") and not sql.contains("gamma");
+        Ok([b,a]) <- query.limit_per(place, 1, offset = 1);
+        true <- b.key.code == "b" and a.key.code == "a";
+        Ok([]) <- query.limit_per(place, 1, offset = 9223372036854775807);
+        Ok([missing, present]) <- query.limit_per(Product.field_description(), 1);
+        true <- missing.key.code == "d" and present.key.code == "a";
+        Ok([x,y]) <- query.filter(Product.by_quantity(5)).limit_per(place, 1);
+        true <- x.key.code == "c" and y.key.code == "a"
+    } else { _ -> false };
+    reads(path, 5).
+
+/** Duplicate parents reuse the same selection. A bounded eager load batches only visible links. */
+parents(pool: Pool, path: String): Bool ->
+    let main = {tenant: "gamma", depot: "main"};
+    let west = {tenant: "gamma", depot: "west"};
+    let keys = [main, {tenant: "alpha", depot: "main"}, west, main, {tenant: "gamma", depot: "absent"}];
+    let query = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path))).query()
+        .filter(Product.field_quantity().at_least(5)).order_by_quantity(true).order_by(ProductDescending);
+    let eager = query.include([Product.backup_link()]);
+    when {
+        Ok(first) <- Pagination(default_size = 1).page();
+        Ok(second) <- Pagination(default_size = 1).page(2);
+        Ok(third) <- Pagination(default_size = 1).page(3);
+        Ok([]) <- query.for_warehouse([], first);
+        Ok([]) <- eager.load_for_warehouse([], first);
+        false <- File.exists(path);
+        Ok([[c], [], [d], [repeat], []]) <- query.for_warehouse(keys, first);
+        true <- c.key.code == "c" and d.key.code == "d" and repeat == c;
+        Ok(sql) <- File.read_text(path);
+        true <- reads(path, 1) and sql.contains("PARTITION BY k.slot") and sql.starts_with("5 SELECT");
+        Ok([[b], [], [a], [copy], []]) <- eager.load_for_warehouse(keys, second);
+        true <- b.record.key.code == "b" and a.record.key.code == "a" and copy.record == b.record;
+        Some(backup) <- b.backup;
+        true <- backup.key.depot == "west" and a.backup == None and reads(path, 3);
+        Ok([[], [], [], [], []]) <- eager.load_for_warehouse(keys, third)
+    } else { _ -> false };
+    reads(path, 4).
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-partitions")
+    } else { _ -> false };
+    let passed = slices(pool, root + "/slices") and parents(pool, root + "/parents");
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Partition filters, nullable keys, independent offsets, stable ties and bounded eager loading passed").

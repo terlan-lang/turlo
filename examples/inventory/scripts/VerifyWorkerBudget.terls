@@ -1,0 +1,46 @@
+#!/usr/bin/env -S terlc run
+/** Exhaust the PostgreSQL request cap with a single row. The worker must
+ * still roll back the open transaction without replaying any operation. */
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Row, query_one, transaction}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.database.PostgresSessions.DatabaseResourceLimit.
+
+/** Returned only after the expected capacity error. */
+type RollBackAtLimit.
+
+/** Connect, begin and query cost three calls. Reserve one for rollback. */
+consume(row: Row, left: Int): Result[Unit, Error] ->
+    case row.int("n") {
+        Ok(1) -> if { left > 0 -> consume(row, left - 1); _ -> Ok(Unit) };
+        Err(reason) -> if {
+            left == 0 and reason.code == DatabaseResourceLimit ->
+                Err(Error(RollBackAtLimit, "rollback after reaching the request limit"));
+            _ -> Err(reason)
+        };
+        _ -> Ok(Unit)
+    }.
+
+/** Hold a transaction open for the full allowance. */
+held(connection: Connection): Result[Unit, Error] ->
+    when { Ok(Some(row)) <- query_one(connection, "SELECT 1::bigint AS n", []) }
+    else { Err(reason) -> Err(reason); _ -> Ok(Unit) };
+    consume(row, 65536 - 4).
+
+/** A failed rollback replaces the callback error. Require the original one. */
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Err(reason) <- transaction[Unit](pool, held);
+        true <- reason.code == RollBackAtLimit;
+        Err(full) <- query_one(pool, "SELECT 1::bigint AS n", [])
+    } else { _ -> false };
+    full.code == DatabaseResourceLimit.
+
+assert(run());
+println("PostgreSQL exhausted its request allowance and preserved rollback").

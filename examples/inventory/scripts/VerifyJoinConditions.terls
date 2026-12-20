@@ -1,0 +1,121 @@
+#!/usr/bin/env -S terlc run
+/** Verify compound ON predicates, binding order and preserved outer rows. */
+import inventory.{Product, Warehouse}.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.Pool.
+import std.http.Request.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.Joins.LessThan.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Write a single line per completed statement with its placeholder count. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** Both alternatives refer to the same warehouse. Filter values remain bound. */
+matches(pool: Pool, path: String): Bool ->
+    let all = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path)))
+        .query().filter(Product.by_quantity(5));
+    let primary = Product.field_warehouse().joins(Warehouse.field_depot().join_key());
+    let backup = Product.field_backup().joins(Warehouse.field_depot().join_key());
+    let either = primary.or_on(backup);
+    let condition = either.and_right(Warehouse.by_label("Annex")).and_left(Product.by_code("b").or_where(Product.by_code("c")));
+    when { Ok(page) <- Pagination().read(Request()) } else { _ -> false };
+    when {
+        Ok(result) <- all.join(page, condition);
+        [b, c] <- result.body().data;
+        Some(warehouse) <- b.related;
+        true <- warehouse.key.depot == "west" and warehouse.value.label == "Annex";
+        true <- b.record.key.code == "b" and c.record.key.code == "c";
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 2 and sql.starts_with("7 WITH filtered")
+            and sql.contains("quantity IS NOT DISTINCT FROM $2") and sql.contains("display_name IS NOT DISTINCT FROM $3")
+            and sql.contains("code IS NOT DISTINCT FROM $4 OR code IS NOT DISTINCT FROM $5")
+            and sql.contains("ON (((p.__on1 = r.__on1 OR p.__on2 = r.__on2) AND r.__on3) AND p.__on4)")
+            and sql.contains("LIMIT $6 OFFSET $7") and not sql.contains("Annex") and not sql.contains("gamma");
+        Ok(original) <- all.join(page, either);
+        true <- original.body().total == 5;
+        Ok(repeated) <- Product.bind(pool, "alpha").query().join(page, either);
+        [one] <- repeated.body().data;
+        Some(main) <- one.related;
+        true <- main.key.depot == "main" and repeated.body().total == 1;
+        Ok(nested) <- all.join(page, primary.or_on(backup.and_left(Product.by_code("b"))));
+        true <- nested.body().total == 4
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** ON predicates reject matches while preserving unmatched records on the chosen side. */
+outer(pool: Pool): Bool ->
+    let all = Product.bind(pool, "gamma").query();
+    let primary = Product.field_warehouse().joins(Warehouse.field_depot().join_key());
+    let condition = primary.and_right(Warehouse.by_label("Central")).and_left(Product.by_code("b"));
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(second) <- Pagination(default_size = 1).read(Request(query_string = "page=2"))
+    } else { _ -> false };
+    when {
+        Ok(left) <- all.left_join(page, condition.select(Warehouse.column_label()));
+        [a,b,c,d] <- left.body().data;
+        true <- a.related == None and b.related == Some("Central") and c.related == None and d.related == None;
+        Ok(right) <- all.right_join(page, condition);
+        [main, west] <- right.body().data;
+        Some(product) <- main.record;
+        true <- product.key.code == "b" and main.related.key.depot == "main";
+        None <- west.record;
+        true <- west.related.key.depot == "west";
+        Ok(window) <- all.right_join(second, condition.select(Warehouse.column_label()));
+        [row] <- window.body().data;
+        true <- row.related == "Annex" and window.body().total == 2;
+        Ok(excluded) <- all.left_join(page, primary.and_right(Warehouse.by_label("x' OR true --")));
+        [first, _, _, _] <- excluded.body().data;
+        None <- first.related
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Match two columns of different types in one self join and keep each project isolated. */
+pairs(pool: Pool): Bool ->
+    let goods = Product.bind(pool, "gamma").query();
+    let quantity = Product.field_quantity();
+    let place = Product.field_warehouse();
+    let same = place.joins(place.join_key());
+    let more = quantity.joins(quantity.join_key(), LessThan);
+    let depot = place.joins(Warehouse.field_depot().join_key());
+    let alternatives = depot.and_right(Warehouse.by_label("South")).or_right(Warehouse.by_tenant("beta"));
+    when { Ok(page) <- Pagination().read(Request()) } else { _ -> false };
+    when {
+        Ok(result) <- goods.join(page, same.and_on(more).select(Product.column_code().and_select(Product.column_quantity())));
+        [pair] <- result.body().data;
+        true <- pair.record.key.code == "a" and pair.related == Some({"d", 6});
+        Ok(alpha) <- Product.bind(pool, "alpha").query().join(page, alternatives);
+        Ok(beta) <- Product.bind(pool, "beta").query().join(page, alternatives);
+        true <- alpha.body().total == 0 and beta.body().total == 1;
+        Ok(both) <- Product.bind(pool, "alpha").query().join(page, alternatives.or_left(Product.by_quantity(0)));
+        [item] <- both.body().data;
+        Some(own) <- item.related
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    own.key.tenant == "alpha".
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-conditions")
+    } else { _ -> false };
+    let passed = matches(pool, root + "/sql") and outer(pool) and pairs(pool);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Nested join comparisons, bound ON filters, outer rows, scopes, projections and page totals passed").

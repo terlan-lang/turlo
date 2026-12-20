@@ -1,0 +1,94 @@
+#!/usr/bin/env -S terlc run
+/** Check mapped standalone unique indexes and null-aware conflict identities. */
+import inventory.CatalogAlias.
+import inventory.CatalogAlias.{CatalogAliasByExternal, CatalogAliasByNickname, CatalogAliasBySeriesAndLabel, CatalogAliasUpdates, NewCatalogAlias}.
+import postgres.Driver.connect.
+import std.core.{Error, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Connection, Pool, transaction}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+import turlo.orm.Records.RevisionConflict.
+
+struct NoQueries { enabled: Bool }.
+impl QueryListener for NoQueries {
+    (listener: NoQueries) executed(event: ExecutedQuery): Unit ->
+        assert(not listener.enabled);
+        Unit.
+}.
+
+/** Ordinary unique indexes allow multiple NULLs and cannot identify one of them. */
+ordinary(pool: Pool): Bool ->
+    let aliases = CatalogAlias.bind(pool, "ordinary");
+    let silent = aliases.observing(QueryEvents().listen(NoQueries(enabled = true)));
+    let first = NewCatalogAlias("one", "First").with_external(Some("1"));
+    let other = NewCatalogAlias("two", "Second").with_external(Some("2"));
+    when {
+        Err(_) <- silent.upsert(first, None, CatalogAliasByNickname);
+        Err(_) <- silent.find_or_create(first.with_nickname(None), CatalogAliasByNickname);
+        Err(_) <- silent.upsert_many([first.with_nickname(Some("n")), other.with_nickname(None)], CatalogAliasByNickname);
+        Err(_) <- silent.upsert(NewCatalogAlias("absent", "Absent"), None, CatalogAliasByExternal);
+        Ok(_) <- aliases.create(first.with_nickname(None));
+        Ok(_) <- aliases.create(other.with_nickname(None));
+        Ok(2) <- aliases.query().count();
+        Ok(created) <- aliases.find_or_create(NewCatalogAlias("third", "Third").with_nickname(Some("mug")), CatalogAliasByNickname);
+        true <- created.created;
+        Ok(updated) <- aliases.upsert(NewCatalogAlias("candidate", "Cup").with_nickname(Some("mug")), Some(1), CatalogAliasByNickname);
+        true <- updated.key.id == "third" and updated.value.label == "Cup" and updated.revision == 2;
+        Ok(None) <- aliases.find("candidate")
+    } else { _ -> false };
+    true.
+
+type Undo.
+rollback(connection: Connection): Result[Unit, Error] ->
+    let mapper = CatalogAlias.bind(connection, "north");
+    when {
+        Ok(saved) <- mapper.update_or_create(NewCatalogAlias("discard", "Reverted").with_external(None), CatalogAliasByExternal);
+        true <- not saved.created and saved.record.key.id == "original" and saved.record.value.label == "Reverted"
+    } else { _ -> Err(Error(Undo, "unexpected update")) };
+    Err(Error(Undo, "rollback")).
+
+/** Resolve explicit NULLs with both a standalone index and a composite constraint. */
+nullable(pool: Pool): Bool ->
+    let aliases = CatalogAlias.bind(pool, "north");
+    let first = NewCatalogAlias("original", "First").with_external(None);
+    let next = NewCatalogAlias("other", "Second").with_external(None);
+    let composite = NewCatalogAlias("candidate", "Second").with_series(None);
+    when {
+        Ok(created) <- aliases.find_or_create(first, CatalogAliasByExternal);
+        true <- created.created;
+        Ok(hit) <- aliases.find_or_create(next, CatalogAliasByExternal);
+        true <- not hit.created and hit.record == created.record;
+        Ok(scoped) <- CatalogAlias.bind(pool, "south").find_or_create(next, CatalogAliasByExternal);
+        true <- scoped.created and scoped.record.key.id == "other";
+        Ok(updated) <- aliases.upsert(next, Some(1), CatalogAliasByExternal,
+            only = CatalogAliasUpdates().external_value(Some("forbidden")).label());
+        true <- updated.key.id == "original" and updated.value.external == None and updated.revision == 2;
+        Err(RevisionConflict) <- aliases.upsert(first, Some(1), CatalogAliasByExternal);
+        Ok(found) <- aliases.find_or_create(composite, CatalogAliasBySeriesAndLabel);
+        true <- not found.created and found.record == updated;
+        Err(reason) <- transaction[Unit](pool, rollback);
+        true <- reason.message == "rollback";
+        Ok(Some(unchanged)) <- aliases.find("original");
+        true <- unchanged == updated;
+        Ok(2) <- aliases.upsert_many([first, NewCatalogAlias("second", "Another").with_external(Some("real"))], CatalogAliasByExternal);
+        Ok(Some(saved)) <- aliases.find("original");
+        true <- saved.revision == 3 and saved.value.label == "First";
+        Err(_) <- aliases.upsert_many([first, next], CatalogAliasByExternal);
+        Ok(Some(intact)) <- aliases.find("original");
+        true <- intact == saved;
+        Ok(2) <- aliases.query().count()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    assert(ordinary(pool));
+    assert(nullable(pool));
+    true.
+
+assert(run());
+println("Standalone unique indexes, explicit NULL identities, scope, revision guards, batch conflicts and rollback passed").

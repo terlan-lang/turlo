@@ -1,0 +1,1 @@
+inventory.Document documents project code title,embedding --columns embedding=features --write-selected --public code,title,embedding,revision

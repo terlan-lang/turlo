@@ -1,0 +1,46 @@
+/** Atomic fixed-window quotas shared by all servers using one PostgreSQL database. */
+module turlo.routing.PostgresQuotas.
+
+import std.core.{Error, Result}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.db.Postgres.{Pool, Row}.
+import turlo.orm.ReadModels.{Relation, Upsert}.
+import turlo.routing.RateLimits.{Counter, Limit}.
+
+/** Use the current actor's pool. Install request_quotas with a text primary key
+ * bucket, positive bigint hits and a non-null timestamptz resets_at.
+ */
+pub struct PostgresCounter { pool: Pool }.
+
+/** The quota write returned no decision. */
+type MissingQuota.
+
+/** A single request bucket with an absolute reset deadline. */
+type Bucket.
+
+/** A blocked request must always wait at least one second, even after a lock wait. */
+decision(row: Row, maximum: Int): Result[Int, Error] ->
+    when { Ok(hits) <- row.int("hits") } else { Err(reason) -> Err(reason) };
+    when { true <- hits > maximum } else { _ -> Ok(0) };
+    when { Ok(seconds) <- row.int("remaining") } else { Err(reason) -> Err(reason) };
+    if { seconds > 0 -> Ok(seconds); _ -> Ok(1) }.
+
+/** Serialize concurrent charges on the bucket key using a single database statement. */
+pub impl Counter for PostgresCounter {
+    /** Count this attempt and return zero on admission or whole seconds until reset.
+     * Limit.check validates the named key and window and handles storage errors.
+     */
+    (store: PostgresCounter) consume(key: String, limit: Limit): Result[Int, Error] ->
+        let table = Relation[Bucket]("request_quotas");
+        let hits = table.integer("hits");
+        let reset = table.timestamp("resets_at");
+        let fresh = [hits.set(1), reset.after_statement_seconds(limit.seconds)];
+        let charge = Upsert(table, [table.text("bucket").set(key)], fresh, fresh)
+            .when_matched(reset.due_at_statement_start(), [hits.increment_by(1), reset.retain()]);
+        let fields = table.fields(["hits"]).with_remaining_seconds("remaining", reset);
+        when {
+            Ok(Some(delay)) <- charge.returning(store.pool, fields, (row: Row) -> decision(row, limit.requests))
+        } else { Err(reason) -> Err(reason); _ -> Err(Error(MissingQuota, "Missing request counter")) };
+        Ok(delay).
+}.

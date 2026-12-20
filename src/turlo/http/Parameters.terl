@@ -1,0 +1,166 @@
+/** Bind textual HTTP parameters without mixing route, query and form values. */
+module turlo.http.Parameters.
+
+import std.core.{Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.collections.List.
+import std.data.Json.
+import std.http.Request.
+import std.net.Uri.
+import turlo.validation.Validation.FieldError.
+
+/** A text decoder owns the wire constraints used for both binding and OpenAPI. */
+pub trait ParameterCodec[Codec, Value] {
+    /** Decode one present value or return a stable error code without echoing input. */
+    (codec: Codec) parse_parameter(text: String): Result[Value, String].
+    /** Describe one decoded value as an OpenAPI schema. */
+    (codec: Codec) parameter_schema(): Json.
+}.
+
+/** A signed integer parameter with an inclusive lower bound. */
+pub struct IntegerParameter { minimum: Int }.
+/** Accept all signed integers by default. */
+pub constructor IntegerParameter {
+    /** Set minimum to 1 for a generated identity or page number. */
+    (minimum: Int = -9223372036854775807 - 1): IntegerParameter ->
+        IntegerParameter { minimum: minimum }
+}.
+/** Apply the lower bound to parsed integers and expose it in the contract. */
+pub impl ParameterCodec[Int] for IntegerParameter {
+    /** Distinguish a malformed or overflowing integer from a value below the minimum. */
+    (codec: IntegerParameter) parse_parameter(text: String): Result[Int, String] ->
+        case std.core.Int.from_string(text) {
+            None -> Err("integer");
+            Some(number) -> if { number < codec.minimum -> Err("minimum"); _ -> Ok(number) }
+        }.
+    /** Omit the lower bound for unrestricted signed integers. */
+    (codec: IntegerParameter) parameter_schema(): Json ->
+        if {
+            codec.minimum == -9223372036854775807 - 1 -> Json.encode({"type": "integer"});
+            _ -> Json.encode({"type": "integer", minimum: codec.minimum})
+        }.
+}.
+
+/** A nonempty string parameter. Whitespace is significant in text keys. */
+pub type TextParameter.
+/** Reject empty strings without normalizing the key. */
+pub impl ParameterCodec[String] for TextParameter {
+    /** Preserve the original decoded text on success. */
+    (codec: TextParameter) parse_parameter(text: String): Result[String, String] ->
+        if { text.is_empty() -> Err("empty"); _ -> Ok(text) }.
+    /** Require at least one character. */
+    (codec: TextParameter) parameter_schema(): Json ->
+        Json.encode({"type": "string", minLength: 1}).
+}.
+
+/** A capture from the matched route. */
+type Path.
+/** A URL query parameter. */
+type Query.
+/** A field in a URL-encoded body. */
+type Form.
+/** Exactly one source per declaration. */
+type Source = Path | Query | Form.
+
+/** One named text field from a single HTTP source. */
+pub struct Parameter { #name: String, #source: Source }.
+
+/** Select a matched route capture. Route captures are always required. */
+pub type PathParameter = Parameter.
+
+/** Read a required value from the matched route. */
+pub constructor PathParameter {
+    /** Require a named route capture. */
+    (name: String): PathParameter -> Parameter { #name: name, #source: Path }
+}.
+/** Select the final matching decoded query value. */
+pub type QueryParameter = Parameter.
+
+/** Select a named entry in the request query string. */
+pub constructor QueryParameter {
+    /** Read the final matching query value. */
+    (name: String): QueryParameter -> Parameter { #name: name, #source: Query }
+}.
+/** Select the final matching URL-encoded form value. Reject other media types. */
+pub type FormParameter = Parameter.
+
+/** Accept fields only from URL-encoded request bodies. */
+pub constructor FormParameter {
+    /** Read a URL-encoded field. */
+    (name: String): FormParameter -> Parameter { #name: name, #source: Form }
+}.
+
+/** Match the HTTP query reader's duplicate-key policy. */
+last(pairs: List[{String, String}], name: String, found: Option[String]): Option[String] ->
+    case pairs {
+        [] -> found;
+        [{key, value} | rest] -> last(rest, name, if { key == name -> Some(value); _ -> found })
+    }.
+
+/** Treat an empty body as absent and reject other encodings before form decoding. */
+read(field: Parameter, request: Request): Result[Option[String], FieldError] ->
+    case field.#source {
+        Path -> Ok(request.param(field.#name));
+        Query -> Ok(request.query(field.#name));
+        Form -> when { true <- request.body_text() != "" or request.body_file_path() != "" } else { _ -> Ok(None) };
+        when {
+            Some(header) <- request.header("content-type");
+            [media | _] <- header.split(";");
+            true <- media.trim().lowercase() == "application/x-www-form-urlencoded"
+        } else { _ -> Err(FieldError(field = field.#name, code = "form_content_type")) };
+        Ok(last(Uri.query_pairs(request.body_text()), field.#name, None))
+    }.
+
+/** Decode the final matching value in already parsed form pairs. The caller
+ * checks the media type once before sharing these pairs across fields.
+ */
+pub required_form[Codec, Value](pairs: List[{String, String}], name: String,
+    codec: ParameterCodec[Codec, Value]): Result[Value, FieldError] ->
+    present[Codec, Value](last(pairs, name, None), name, codec).
+
+/** Share required scalar semantics between individual fields and combined contracts. */
+present[Codec, Value](input: Option[String], name: String, codec: ParameterCodec[Codec, Value]): Result[Value, FieldError] ->
+    case input {
+        None -> Err(FieldError(field = name, code = "required"));
+        Some(text) -> case codec.parse_parameter(text) {
+            Ok(value) -> Ok(value);
+            Err(code) -> Err(FieldError(field = name, code = code))
+        }
+    }.
+
+/** Read a present field, reporting missing and malformed values separately. */
+pub (field: Parameter) required[Codec, Value](request: Request, codec: ParameterCodec[Codec, Value]): Result[Value, FieldError] ->
+    case read(field, request) {
+        Err(error) -> Err(error);
+        Ok(input) -> present[Codec, Value](input, field.#name, codec)
+    }.
+
+/** Allow omission in queries and forms. A supplied empty string still passes through the decoder. */
+pub (field: Parameter) optional[Codec, Value](request: Request, codec: ParameterCodec[Codec, Value]): Result[Option[Value], FieldError] ->
+    case read(field, request) {
+        Err(error) -> Err(error);
+        Ok(None) -> case field.#source {
+            Path -> Err(FieldError(field = field.#name, code = "required"));
+            _ -> Ok(None)
+        };
+        Ok(Some(text)) -> case codec.parse_parameter(text) {
+            Ok(value) -> Ok(Some(value));
+            Err(code) -> Err(FieldError(field = field.#name, code = code))
+        }
+    }.
+
+/** Describe a form field under the URL-encoded media type. */
+form_body(name: String, schema: Json, required: Bool, names: List[String]): Json ->
+    let properties = Json.object().put(name, schema);
+    let body = Json.encode({"type": "object", properties: properties, required: names});
+    Json.encode({required: required, content: {"application/x-www-form-urlencoded": {schema: body}}}).
+
+/** Describe a path or query parameter, or a single-field URL-encoded request body. */
+pub (field: Parameter) document[Codec, Value](codec: ParameterCodec[Codec, Value], required: Bool = true): Json ->
+    let schema = codec.parameter_schema();
+    case field.#source {
+        Path -> Json.encode({name: field.#name, required: true, schema: schema}).put("in", "path");
+        Query -> Json.encode({name: field.#name, required: required, schema: schema}).put("in", "query");
+        Form -> form_body(field.#name, schema, required, if { required -> [field.#name]; _ -> [] })
+    }.

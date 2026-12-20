@@ -1,0 +1,12 @@
+[package]
+name = "__NAME__"
+version = "0.1.0"
+namespace = "__APP__"
+
+[build]
+source_roots = ["src"]
+artifact = "terlan-vm"
+__SQL_VERIFIER__
+[dependencies]
+turlo = { path = "vendor/turlo" }
+terlan-__DB__ = { git = "https://github.com/terlan-lang/terlan-__DB__.git", rev = "__REV__" }

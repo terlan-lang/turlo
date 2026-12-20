@@ -1,0 +1,114 @@
+#!/usr/bin/env -S terlc run
+/** Exercise repeated and mixed join targets in one PostgreSQL statement. */
+import inventory.{Product, Warehouse}.
+import postgres.Driver.connect.
+import std.core.Unit.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.db.Postgres.Pool.
+import std.http.Request.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Write a single line per completed statement with its placeholder count. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.parameter_count.to_string() + " " + event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** Two independently filtered references to the same mapped table. */
+depots(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let products = Product.bind(pool, "gamma").observing(events).query().filter(Product.by_quantity(5));
+    let depot = Warehouse.field_depot();
+    let primary = Product.field_warehouse().on(depot.matches([Warehouse.contains_label("n")]));
+    let backup = Product.field_backup().left_on(depot.matches([Warehouse.by_label("Annex")]));
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- products.join_many(page, primary.and_join(backup));
+        [a, b, c] <- result.body().data;
+        {Some(west), None} <- a.related;
+        {Some(main), Some(other)} <- b.related;
+        true <- result.body().total == 3 and a.record.key.code == "a" and b.record.key.code == "b" and c.record.key.code == "c";
+        true <- west.value.label == "Annex" and main.value.label == "Central" and other.value.label == "Annex";
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.split("\n").length() == 2 and sql.starts_with("6 WITH filtered") and sql.contains(" INNER JOIN (")
+        and sql.contains(" LEFT JOIN (") and sql.contains("quantity IS NOT DISTINCT FROM $2")
+        and sql.contains("strpos(display_name, $3)") and sql.contains("display_name IS NOT DISTINCT FROM $4")
+        and sql.contains("__tie1 ASC, __tie2 ASC LIMIT $5 OFFSET $6") and not sql.contains("Annex").
+
+/** Reuse one selection in projects with the same warehouse code. */
+scopes(pool: Pool): Bool ->
+    let depot = Warehouse.field_depot();
+    let first = Product.field_warehouse().on(depot.matches());
+    let second = Product.field_backup().left_on(depot.matches());
+    let links = first.and_join(second);
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(alpha) <- Product.bind(pool, "alpha").query().join_many(page, links);
+        Ok(beta) <- Product.bind(pool, "beta").query().join_many(page, links);
+        [one] <- alpha.body().data;
+        [two] <- beta.body().data;
+        {Some(north), Some(also_north)} <- one.related;
+        {Some(south), None} <- two.related
+    } else { _ -> false };
+    north.value.label == "North" and north.key == also_north.key and south.value.label == "South".
+
+/** Four combinations for one warehouse. The target order must survive page boundaries. */
+windows(pool: Pool): Bool ->
+    let stores = Warehouse.bind(pool, "gamma").query().filter(Warehouse.by_depot("west"));
+    let first = Warehouse.field_depot().on(Product.field_warehouse().matches());
+    let second = Warehouse.field_depot().on(Product.field_backup().matches());
+    let links = first.and_join(second);
+    when {
+        Ok(page) <- Pagination(default_size = 2).read(Request());
+        Ok(next) <- Pagination(default_size = 2).read(Request(query_string = "page=2"));
+        Ok(past) <- Pagination(default_size = 2).read(Request(query_string = "page=3"));
+        Ok(one) <- stores.join_many(page, links);
+        Ok(two) <- stores.join_many(next, links);
+        Ok(empty) <- stores.join_many(past, links);
+        [ab, ac] <- one.body().data;
+        [db, dc] <- two.body().data;
+        {Some(a), Some(b)} <- ab.related;
+        {Some(a2), Some(c)} <- ac.related;
+        {Some(d), Some(b2)} <- db.related;
+        {Some(d2), Some(c2)} <- dc.related
+    } else { _ -> false };
+    one.body().total == 4 and two.body().total == 4 and empty.body().total == 4 and empty.body().data == []
+        and a.key.code == "a" and b.key.code == "b" and c.key.code == "c" and d.key.code == "d"
+        and a.key == a2.key and b.key == b2.key and c.key == c2.key and d.key == d2.key.
+
+/** The right group contains two different target types and starts at slot two. */
+mixed(pool: Pool): Bool ->
+    let products = Product.bind(pool, "gamma").query().filter(Product.by_code("b"));
+    let first = Product.field_warehouse().on(Warehouse.field_depot().matches());
+    let backup = Product.field_backup().left_on(Warehouse.field_depot().matches());
+    let stock = Product.cross(Product.join_rows([Product.by_quantity(6)]));
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(result) <- products.join_many(page, first.and_join(backup.and_join(stock)));
+        [item] <- result.body().data;
+        {Some(place), {Some(other), Some(product)}} <- item.related
+    } else { _ -> false };
+    place.key.depot == "main" and other.key.depot == "west" and product.key.code == "d".
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Ok(root) <- Directory.create_temporary("turlo-join-groups")
+    } else { _ -> false };
+    let passed = depots(pool, root + "/sql") and scopes(pool) and windows(pool) and mixed(pool);
+    let removed = Directory.remove_all(root);
+    passed and removed == Ok(Unit).
+
+assert(run());
+println("Repeated joins, independent bindings, scoped targets, Cartesian combinations and stable pages passed").

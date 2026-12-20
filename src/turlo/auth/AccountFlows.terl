@@ -1,0 +1,135 @@
+/** Named verification and password reset routes with asynchronous notification requests. */
+module turlo.auth.AccountFlows.
+
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.http.{Request, Response}.
+import turlo.validation.Input.
+import turlo.http.OpenApi.
+import turlo.auth.Recovery.{AccountStore, EmailVerification, Mailer, PasswordReset, Purpose, Recovery}.
+import turlo.routing.Routes.{Post, Route, RouteSet}.
+
+/** A notification request contains the destination and purpose. Only the worker
+ * generates a secret, after the public request has returned.
+ */
+pub struct Challenge { request: Recovery, purpose: Purpose }.
+
+/** Accept a notification for background delivery without consulting the account table. */
+pub trait ChallengeQueue[Queue] {
+    /** Enqueue every valid address, including unknown ones. Return Err on infrastructure
+     * failure. Never use recipient eligibility to decide whether to enqueue.
+     */
+    (queue: Queue) enqueue(challenge: Challenge): Result[Unit, Error].
+}.
+
+/** In a worker, check eligibility and deliver a fresh single-use token to the account.
+ * Propagate failures internally. No secret is returned to the HTTP client.
+ */
+pub (challenge: Challenge) deliver(store: AccountStore, mail: Mailer): Result[Unit, Error] ->
+    challenge.request.send(challenge.purpose, store, mail).
+
+/** Configure a positive token lifetime in seconds and a password policy.
+ * Limit request size and apply per-client and per-address quotas before dispatch.
+ */
+pub struct Flows { seconds: Int, #accepts: (String) -> Bool }.
+
+/** Create one policy shared by all four account routes. */
+pub constructor Flows {
+    /** Set the challenge lifetime and the local password acceptance rule. */
+    (seconds: Int, accepts: (String) -> Bool): Flows -> Flows { seconds: seconds, #accepts: accepts }
+}.
+
+/** The same public response covers invalid, expired, superseded and consumed secrets. */
+invalid(): Response -> Response().with_status(422).json({error: "invalid_challenge"}).with_header("Cache-Control", "no-store").
+
+/** Suppress database and transport details. */
+offline(): Response -> Response().with_status(503).json({error: "recovery_unavailable"}).with_header("Cache-Control", "no-store").
+
+/** Only queue a single address. The application owns the canonical spelling. */
+address(email: String): Bool ->
+    email.byte_size() <= 254 and email.contains("@") and email.trim() == email
+        and not email.contains("\r") and not email.contains("\n") and not email.contains(",")
+        and not email.contains(";") and not email.contains(" ").
+
+/** Enqueue without looking up the account. A worker handles unknown recipients privately. */
+schedule(flows: Flows, email: String, purpose: Purpose, queue: ChallengeQueue): Response ->
+    when { true <- flows.seconds > 0 } else { _ -> offline() };
+    when { true <- address(email) } else { _ -> invalid() };
+    let challenge = Challenge(request = Recovery(email = email, seconds = flows.seconds), purpose = purpose);
+    case queue.enqueue(challenge) {
+        Err(_) -> offline();
+        Ok(_) -> Response().with_status(202).json({accepted: true}).with_header("Cache-Control", "no-store")
+    }.
+
+/** Read a public reset request. No account lookup occurs here. */
+forgot(flows: Flows, request: Request, queue: ChallengeQueue): Response ->
+    when { Ok(body) <- request.body_json(); Ok(email) <- Input.required_text(body, "email") }
+    else { _ -> invalid() };
+    schedule(flows, email, PasswordReset, queue).
+
+/** Normalize both redemption operations to the same public result. */
+result(changed: Result[Bool, Error]): Response ->
+    case changed {
+        Err(_) -> offline();
+        Ok(false) -> invalid();
+        Ok(true) -> Response.text("", 204).with_header("Cache-Control", "no-store")
+    }.
+
+/** Apply password policy before hashing. Never create a session during recovery. */
+reset(flows: Flows, request: Request, store: AccountStore): Response ->
+    let accepts = flows.#accepts;
+    when {
+        Ok(body) <- request.body_json();
+        Ok(email) <- Input.required_text(body, "email");
+        true <- address(email);
+        Ok(token) <- Input.required_text(body, "token");
+        Ok(password) <- Input.required_text(body, "password");
+        true <- accepts(password)
+    } else { _ -> invalid() };
+    result(Recovery(email = email, seconds = flows.seconds).reset(token, password, store)).
+
+/** Read the verification address from the signed-in account, never from the submitted body. */
+verify(flows: Flows, request: Request, email: String, store: AccountStore): Response ->
+    when {
+        Ok(body) <- request.body_json();
+        Ok(token) <- Input.required_text(body, "token");
+        true <- token.byte_size() == 43
+    } else { _ -> invalid() };
+    result(Recovery(email = email, seconds = flows.seconds).verify(token, store)).
+
+/** Generate consistent request fields and response codes for each operation. */
+operation(id: String, signed_in: Bool, issuing: Bool): Json ->
+    let responses = Json.object().put("422", {description: "Invalid challenge or input"})
+        .put("503", {description: "Recovery unavailable"}).put("403", {description: "CSRF check failed"});
+    let statuses = if { issuing -> responses.put("202", {description: "Accepted"}); _ -> responses.put("204", {description: "Completed"}) };
+    let secured = if { signed_in -> statuses.put("401", {description: "Sign in required"}); _ -> statuses };
+    let op = Json.encode({operationId: id, responses: secured});
+    if {
+        signed_in and issuing -> op;
+        _ -> let text = OpenApi.typed("string");
+            let schema = if {
+                signed_in -> OpenApi.object_schema(Json.encode({token: text}), ["token"]);
+                issuing -> OpenApi.object_schema(Json.encode({email: text}), ["email"]);
+                _ -> OpenApi.object_schema(Json.encode({email: text, token: text, password: text}), ["email", "token", "password"])
+            };
+            op.put("requestBody", {required: true, content: OpenApi.content(schema)})
+    }.
+
+/** Build the four named POST routes. Mount once on a CSRF-protected router.
+ * Supply a current account email resolver for both verification operations.
+ * Use RouteSet.group to add an application prefix.
+ */
+pub (flows: Flows) routes(store: AccountStore, queue: ChallengeQueue,
+    current: (Request) -> Result[String, Response]): RouteSet ->
+    RouteSet()
+        .add(Route(Post, "/forgot-password", (request: Request) -> forgot(flows, request, queue),
+            () -> operation("requestPasswordReset", false, true)).named("password.email"))
+        .add(Route(Post, "/reset-password", (request: Request) -> reset(flows, request, store),
+            () -> operation("resetPassword", false, false)).named("password.update"))
+        .add(Route(Post, "/email/verification-notification", (request: Request) ->
+            case current(request) { Err(response) -> response; Ok(email) -> schedule(flows, email, EmailVerification, queue) },
+            () -> operation("requestEmailVerification", true, true)).named("verification.send"))
+        .add(Route(Post, "/email/verify", (request: Request) ->
+            case current(request) { Err(response) -> response; Ok(email) -> verify(flows, request, email, store) },
+            () -> operation("verifyEmail", true, false)).named("verification.verify")).

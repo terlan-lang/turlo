@@ -1,0 +1,2 @@
+tickets.StockGrant grants_stock member_id project permitted
+tickets.StockItem products member_id code permitted,title,quantity --write-selected

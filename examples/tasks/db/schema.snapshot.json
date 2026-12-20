@@ -1,0 +1,1064 @@
+{
+  "schema": "terlan.db-schema-snapshot.v1",
+  "databaseProduct": "PostgreSQL",
+  "migrationSnapshotId": "sha256:9a635be2f4b16097d34f1fdb0848b5ec30e2963201693bd6178edd2eb9e379b8",
+  "schemaFingerprint": "sha256:375a8f84fb48687d67505fb02adb5e393cb2a878903dce29f9add4f9c6b6afa7",
+  "relations": [
+    {
+      "schema": "public",
+      "name": "approval_journal",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "run_id",
+          "ordinal": 1,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "version",
+          "ordinal": 2,
+          "dataType": "integer",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int4",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 3,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "state",
+          "ordinal": 4,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "signal",
+          "ordinal": 5,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": "''::text",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "wake_ms",
+          "ordinal": 6,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "0",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "recorded_at",
+          "ordinal": 7,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": false,
+          "default": "CURRENT_TIMESTAMP",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "approval_journal_check",
+          "kind": "c",
+          "definition": "CHECK ((state = 'waiting'::text) = (signal <> ''::text))"
+        },
+        {
+          "name": "approval_journal_check1",
+          "kind": "c",
+          "definition": "CHECK (state = 'sleeping'::text OR wake_ms = 0)"
+        },
+        {
+          "name": "approval_journal_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (run_id, revision)"
+        },
+        {
+          "name": "approval_journal_recorded_at_not_null",
+          "kind": "n",
+          "definition": "NOT NULL recorded_at"
+        },
+        {
+          "name": "approval_journal_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "approval_journal_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        },
+        {
+          "name": "approval_journal_run_id_check",
+          "kind": "c",
+          "definition": "CHECK (run_id > 0)"
+        },
+        {
+          "name": "approval_journal_run_id_not_null",
+          "kind": "n",
+          "definition": "NOT NULL run_id"
+        },
+        {
+          "name": "approval_journal_signal_not_null",
+          "kind": "n",
+          "definition": "NOT NULL signal"
+        },
+        {
+          "name": "approval_journal_state_check",
+          "kind": "c",
+          "definition": "CHECK (state = ANY (ARRAY['waiting'::text, 'sleeping'::text, 'completed'::text, 'cancelled'::text]))"
+        },
+        {
+          "name": "approval_journal_state_not_null",
+          "kind": "n",
+          "definition": "NOT NULL state"
+        },
+        {
+          "name": "approval_journal_version_check",
+          "kind": "c",
+          "definition": "CHECK (version > 0)"
+        },
+        {
+          "name": "approval_journal_version_not_null",
+          "kind": "n",
+          "definition": "NOT NULL version"
+        },
+        {
+          "name": "approval_journal_wake_ms_check",
+          "kind": "c",
+          "definition": "CHECK (wake_ms >= 0)"
+        },
+        {
+          "name": "approval_journal_wake_ms_not_null",
+          "kind": "n",
+          "definition": "NOT NULL wake_ms"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "approval_journal_pkey",
+          "definition": "CREATE UNIQUE INDEX approval_journal_pkey ON public.approval_journal USING btree (run_id, revision)"
+        },
+        {
+          "name": "approval_timers",
+          "definition": "CREATE INDEX approval_timers ON public.approval_journal USING btree (wake_ms, run_id) WHERE (state = 'sleeping'::text)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "request_quotas",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "bucket",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "hits",
+          "ordinal": 2,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "resets_at",
+          "ordinal": 3,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "request_quotas_bucket_not_null",
+          "kind": "n",
+          "definition": "NOT NULL bucket"
+        },
+        {
+          "name": "request_quotas_hits_check",
+          "kind": "c",
+          "definition": "CHECK (hits > 0)"
+        },
+        {
+          "name": "request_quotas_hits_not_null",
+          "kind": "n",
+          "definition": "NOT NULL hits"
+        },
+        {
+          "name": "request_quotas_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (bucket)"
+        },
+        {
+          "name": "request_quotas_resets_at_not_null",
+          "kind": "n",
+          "definition": "NOT NULL resets_at"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "request_quotas_pkey",
+          "definition": "CREATE UNIQUE INDEX request_quotas_pkey ON public.request_quotas USING btree (bucket)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "task_accounts",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "email",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "verified",
+          "ordinal": 2,
+          "dataType": "boolean",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "bool",
+          "nullable": false,
+          "default": "false",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "password_hash",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "session_epoch",
+          "ordinal": 4,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "0",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "verify_digest",
+          "ordinal": 5,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "verify_until",
+          "ordinal": 6,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "reset_digest",
+          "ordinal": 7,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "reset_until",
+          "ordinal": 8,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "task_accounts_email_not_null",
+          "kind": "n",
+          "definition": "NOT NULL email"
+        },
+        {
+          "name": "task_accounts_password_hash_not_null",
+          "kind": "n",
+          "definition": "NOT NULL password_hash"
+        },
+        {
+          "name": "task_accounts_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (email)"
+        },
+        {
+          "name": "task_accounts_session_epoch_not_null",
+          "kind": "n",
+          "definition": "NOT NULL session_epoch"
+        },
+        {
+          "name": "task_accounts_verified_not_null",
+          "kind": "n",
+          "definition": "NOT NULL verified"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "task_accounts_pkey",
+          "definition": "CREATE UNIQUE INDEX task_accounts_pkey ON public.task_accounts USING btree (email)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "task_activity",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "event_id",
+          "ordinal": 1,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "task_id",
+          "ordinal": 2,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "recorded_at",
+          "ordinal": 3,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": false,
+          "default": "CURRENT_TIMESTAMP",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "task_activity_event_id_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (event_id) REFERENCES task_outbox(id)"
+        },
+        {
+          "name": "task_activity_event_id_not_null",
+          "kind": "n",
+          "definition": "NOT NULL event_id"
+        },
+        {
+          "name": "task_activity_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (event_id)"
+        },
+        {
+          "name": "task_activity_recorded_at_not_null",
+          "kind": "n",
+          "definition": "NOT NULL recorded_at"
+        },
+        {
+          "name": "task_activity_task_id_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (task_id) REFERENCES tasks(id)"
+        },
+        {
+          "name": "task_activity_task_id_not_null",
+          "kind": "n",
+          "definition": "NOT NULL task_id"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "task_activity_pkey",
+          "definition": "CREATE UNIQUE INDEX task_activity_pkey ON public.task_activity USING btree (event_id)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "task_outbox",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "id",
+          "ordinal": 1,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": true,
+          "identityGeneration": "ALWAYS",
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "task_id",
+          "ordinal": 2,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "kind",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "processed_at",
+          "ordinal": 4,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "attempts",
+          "ordinal": 5,
+          "dataType": "integer",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int4",
+          "nullable": false,
+          "default": "0",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "available_at",
+          "ordinal": 6,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": false,
+          "default": "CURRENT_TIMESTAMP",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "failed_at",
+          "ordinal": 7,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "message_version",
+          "ordinal": 8,
+          "dataType": "integer",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int4",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "task_outbox_attempts_check",
+          "kind": "c",
+          "definition": "CHECK (attempts >= 0)"
+        },
+        {
+          "name": "task_outbox_attempts_not_null",
+          "kind": "n",
+          "definition": "NOT NULL attempts"
+        },
+        {
+          "name": "task_outbox_available_at_not_null",
+          "kind": "n",
+          "definition": "NOT NULL available_at"
+        },
+        {
+          "name": "task_outbox_failure",
+          "kind": "c",
+          "definition": "CHECK (failed_at IS NULL OR processed_at IS NULL AND attempts > 0)"
+        },
+        {
+          "name": "task_outbox_id_not_null",
+          "kind": "n",
+          "definition": "NOT NULL id"
+        },
+        {
+          "name": "task_outbox_kind_not_null",
+          "kind": "n",
+          "definition": "NOT NULL kind"
+        },
+        {
+          "name": "task_outbox_message_version_check",
+          "kind": "c",
+          "definition": "CHECK (message_version > 0)"
+        },
+        {
+          "name": "task_outbox_message_version_not_null",
+          "kind": "n",
+          "definition": "NOT NULL message_version"
+        },
+        {
+          "name": "task_outbox_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (id)"
+        },
+        {
+          "name": "task_outbox_task_id_fkey",
+          "kind": "f",
+          "definition": "FOREIGN KEY (task_id) REFERENCES tasks(id)"
+        },
+        {
+          "name": "task_outbox_task_id_kind_key",
+          "kind": "u",
+          "definition": "UNIQUE (task_id, kind)"
+        },
+        {
+          "name": "task_outbox_task_id_not_null",
+          "kind": "n",
+          "definition": "NOT NULL task_id"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "task_outbox_pkey",
+          "definition": "CREATE UNIQUE INDEX task_outbox_pkey ON public.task_outbox USING btree (id)"
+        },
+        {
+          "name": "task_outbox_ready_created",
+          "definition": "CREATE INDEX task_outbox_ready_created ON public.task_outbox USING btree (available_at, id) WHERE ((processed_at IS NULL) AND (failed_at IS NULL) AND (kind = 'task.created'::text))"
+        },
+        {
+          "name": "task_outbox_task_id_kind_key",
+          "definition": "CREATE UNIQUE INDEX task_outbox_task_id_kind_key ON public.task_outbox USING btree (task_id, kind)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "task_schedule_runs",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "name",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "minute",
+          "ordinal": 2,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "dispatched_at",
+          "ordinal": 3,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": false,
+          "default": "CURRENT_TIMESTAMP",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "task_schedule_runs_dispatched_at_not_null",
+          "kind": "n",
+          "definition": "NOT NULL dispatched_at"
+        },
+        {
+          "name": "task_schedule_runs_minute_not_null",
+          "kind": "n",
+          "definition": "NOT NULL minute"
+        },
+        {
+          "name": "task_schedule_runs_name_not_null",
+          "kind": "n",
+          "definition": "NOT NULL name"
+        },
+        {
+          "name": "task_schedule_runs_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (name, minute)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "task_schedule_runs_pkey",
+          "definition": "CREATE UNIQUE INDEX task_schedule_runs_pkey ON public.task_schedule_runs USING btree (name, minute)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "task_spans",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "span_id",
+          "ordinal": 1,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": "\"left\"(replace((gen_random_uuid())::text, '-'::text, ''::text), 16)",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "trace_id",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "parent_span_id",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "request_id",
+          "ordinal": 4,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "actor_id",
+          "ordinal": 5,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "operation",
+          "ordinal": 6,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "task_id",
+          "ordinal": 7,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "run_id",
+          "ordinal": 8,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 9,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "attempt",
+          "ordinal": 10,
+          "dataType": "integer",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int4",
+          "nullable": true,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "recorded_at",
+          "ordinal": 11,
+          "dataType": "timestamp with time zone",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "timestamptz",
+          "nullable": false,
+          "default": "clock_timestamp()",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "task_spans_operation_not_null",
+          "kind": "n",
+          "definition": "NOT NULL operation"
+        },
+        {
+          "name": "task_spans_parent_span_id_check",
+          "kind": "c",
+          "definition": "CHECK (parent_span_id ~ '^[0-9a-f]{16}$'::text AND parent_span_id <> repeat('0'::text, 16))"
+        },
+        {
+          "name": "task_spans_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (span_id)"
+        },
+        {
+          "name": "task_spans_recorded_at_not_null",
+          "kind": "n",
+          "definition": "NOT NULL recorded_at"
+        },
+        {
+          "name": "task_spans_span_id_not_null",
+          "kind": "n",
+          "definition": "NOT NULL span_id"
+        },
+        {
+          "name": "task_spans_trace_id_check",
+          "kind": "c",
+          "definition": "CHECK (trace_id ~ '^[0-9a-f]{32}$'::text AND trace_id <> repeat('0'::text, 32))"
+        },
+        {
+          "name": "task_spans_trace_id_not_null",
+          "kind": "n",
+          "definition": "NOT NULL trace_id"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "task_spans_enqueue",
+          "definition": "CREATE UNIQUE INDEX task_spans_enqueue ON public.task_spans USING btree (task_id) WHERE (operation = 'queue.enqueue'::text)"
+        },
+        {
+          "name": "task_spans_pkey",
+          "definition": "CREATE UNIQUE INDEX task_spans_pkey ON public.task_spans USING btree (span_id)"
+        },
+        {
+          "name": "task_spans_trace",
+          "definition": "CREATE INDEX task_spans_trace ON public.task_spans USING btree (trace_id, recorded_at)"
+        },
+        {
+          "name": "task_spans_workflow",
+          "definition": "CREATE UNIQUE INDEX task_spans_workflow ON public.task_spans USING btree (run_id, revision) WHERE (run_id IS NOT NULL)"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "tasks",
+      "kind": "BASE TABLE",
+      "columns": [
+        {
+          "name": "id",
+          "ordinal": 1,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": null,
+          "identity": true,
+          "identityGeneration": "ALWAYS",
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "project",
+          "ordinal": 2,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "title",
+          "ordinal": 3,
+          "dataType": "text",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "text",
+          "nullable": false,
+          "default": null,
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        },
+        {
+          "name": "revision",
+          "ordinal": 4,
+          "dataType": "bigint",
+          "userTypeSchema": "pg_catalog",
+          "userTypeName": "int8",
+          "nullable": false,
+          "default": "1",
+          "identity": false,
+          "identityGeneration": null,
+          "generated": false,
+          "generationExpression": null
+        }
+      ],
+      "constraints": [
+        {
+          "name": "tasks_id_not_null",
+          "kind": "n",
+          "definition": "NOT NULL id"
+        },
+        {
+          "name": "tasks_pkey",
+          "kind": "p",
+          "definition": "PRIMARY KEY (id)"
+        },
+        {
+          "name": "tasks_project_not_null",
+          "kind": "n",
+          "definition": "NOT NULL project"
+        },
+        {
+          "name": "tasks_revision_check",
+          "kind": "c",
+          "definition": "CHECK (revision > 0)"
+        },
+        {
+          "name": "tasks_revision_not_null",
+          "kind": "n",
+          "definition": "NOT NULL revision"
+        },
+        {
+          "name": "tasks_title_not_null",
+          "kind": "n",
+          "definition": "NOT NULL title"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "tasks_pkey",
+          "definition": "CREATE UNIQUE INDEX tasks_pkey ON public.tasks USING btree (id)"
+        }
+      ]
+    }
+  ],
+  "enums": []
+}

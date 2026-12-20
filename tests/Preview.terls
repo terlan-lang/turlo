@@ -1,0 +1,728 @@
+#!/usr/bin/env -S terlc run
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.String.
+import std.data.Json.
+import std.io.Console.{eprintln, println}.
+import std.time.Clock.monotonic_time_ns.
+import std.system.{Arguments, Process}.
+
+failure(message: String): Bool ->
+    let _printed = eprintln(message);
+    false.
+
+is_json(media_type: String): Bool ->
+    case media_type.split_once(";") {
+        Some({mime, _}) -> mime == "application/json";
+        None -> media_type == "application/json"
+    }.
+
+bearer_challenges(headers: List[String]): List[String] ->
+    case headers {
+        [] -> [];
+        [line | rest] ->
+            case line.split_once(":") {
+                Some({name, value}) ->
+                    if {
+                        name.lowercase() == "www-authenticate" -> [value.trim() | bearer_challenges(rest)];
+                        _ -> bearer_challenges(rest)
+                    };
+                None -> bearer_challenges(rest)
+            }
+    }.
+
+matches_response(output: String, status: String, expected: String): Bool ->
+    when {
+        Some({headers, payload}) <- output.split_once("\r\n\r\n");
+        Some({body, metadata}) <- payload.split_once("\nHTTP ");
+        Some({actual_status, media_type}) <- metadata.split_once(" ");
+        Ok(actual) <- Json.parse(body);
+        Ok(wanted) <- Json.parse(expected)
+    } else {
+        _ -> false
+    };
+    let expected_challenges = if { status == "401" -> ["Bearer"]; _ -> [] };
+    actual_status == status and is_json(media_type) and actual.to_string() == wanted.to_string()
+        and bearer_challenges(headers.split("\r\n")) == expected_challenges.
+
+check(
+    url: String,
+    body: String,
+    status: String,
+    expected: String,
+    authorization: String = "",
+    method: String = "POST",
+    trace: String = "",
+): Bool ->
+    let request =
+        Process.command("curl")
+            .with_arguments(
+                [
+                    "--disable",
+                    "--silent",
+                    "--include",
+                    "--show-error",
+                    "--request",
+                    method,
+                    "--noproxy",
+                    "*",
+                    "--max-time",
+                    "10",
+                    "--header",
+                    "Content-Type: application/json",
+                    "--header",
+                    authorization,
+                    "--header",
+                    trace,
+                    "--data-binary",
+                    body,
+                    "--write-out",
+                    "\nHTTP %{http_code} %{content_type}",
+                    url,
+                ],
+            )
+            .with_timeout_ms(12_000);
+    case request.run() {
+        Err(reason) -> failure(reason.message);
+        Ok(output) ->
+            if {
+                output.status != 0 -> failure(output.stderr);
+                matches_response(output.stdout, status, expected) -> true;
+                _ -> failure(
+                    String.concat(
+                        [
+                            "request to ",
+                            url,
+                            " with body ",
+                            body,
+                            " expected ",
+                            status,
+                            " ",
+                            expected,
+                            " got ",
+                            output.stdout,
+                        ],
+                    ),
+                )
+            }
+    }.
+
+public_preview(url: String): Bool ->
+    check(url, "{\"title\":\"  first task  \"}", "200", "{\"title\":\"first task\"}")
+        and check(
+    url,
+    "{\"title\":\"  Quote \\\" / backslash \\\\ / newline\\ninside  \"}",
+    "200",
+    "{\"title\":\"Quote \\\" / backslash \\\\ / newline\\ninside\"}",
+)
+        and check(url, "{", "400", "{\"error\":\"malformed_json\"}")
+        and check(url, "[]", "422", "{\"error\":\"expected_object\"}")
+        and check(url, "{\"title\":\"\\u0085\"}", "422", "{\"error\":\"blank_field\",\"field\":\"title\"}")
+        and check(url, "{\"title\":\"\\ufeff\"}", "200", "{\"title\":\"\\ufeff\"}")
+        and check(url, "{}", "422", "{\"error\":\"missing_field\",\"field\":\"title\"}")
+        and check(url, "{\"title\":null}", "422", "{\"error\":\"null_field\",\"field\":\"title\"}")
+        and check(url, "{\"title\":42}", "422", "{\"error\":\"expected_string\",\"field\":\"title\"}")
+        and check(url, "{\"title\":\"  \"}", "422", "{\"error\":\"blank_field\",\"field\":\"title\"}").
+
+project_drafts(base: String): Bool ->
+    let alpha = base.append("/projects/alpha/tasks/draft");
+    let beta = base.append("/projects/beta/tasks/draft");
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    let denied = "{\"error\":\"unauthenticated\"}";
+    check(alpha, "{", "401", denied)
+        and check(alpha, "{}", "401", denied, "Authorization: Bearer wrong-token")
+        and check(alpha, "{}", "401", denied, "Authorization: Basic turlo-http-test-credential")
+        and check(beta, "{", "403", "{\"error\":\"forbidden\"}", credential)
+        and check(alpha, "{}", "422", "{\"error\":\"missing_field\",\"field\":\"title\"}", credential)
+        and check(
+    alpha,
+    "{\"title\":\"  alpha task  \"}",
+    "200",
+    "{\"project\":\"alpha\",\"title\":\"alpha task\"}",
+    credential,
+).
+
+project_notes(base: String): Bool ->
+    let alpha = base.append("/projects/alpha/notes/preview");
+    let beta = base.append("/projects/beta/notes/preview");
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    check(alpha, "{", "401", "{\"error\":\"unauthenticated\"}")
+        and check(beta, "{", "403", "{\"error\":\"forbidden\"}", credential)
+        and check(alpha, "{", "400", "{\"error\":\"malformed_json\"}", credential)
+        and check(alpha, "[]", "422", "{\"error\":\"expected_object\"}", credential)
+        and check(alpha, "{\"text\":null}", "422", "{\"error\":\"null_field\",\"field\":\"text\"}", credential)
+        and check(alpha, "{\"text\":42}", "422", "{\"error\":\"expected_string\",\"field\":\"text\"}", credential)
+        and check(alpha, "{\"title\":\"task\"}", "422", "{\"error\":\"missing_field\",\"field\":\"text\"}", credential)
+        and check(alpha, "{\"text\":\" \"}", "422", "{\"error\":\"blank_field\",\"field\":\"text\"}", credential)
+        and check(alpha, "{\"text\":\" note \"}", "200", "{\"project\":\"alpha\",\"text\":\" note \"}", credential).
+
+create_access(base: String): Bool ->
+    let alpha = base.append("/projects/alpha/tasks");
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    check(alpha, "{", "401", "{\"error\":\"unauthenticated\"}")
+        and check(base.append("/projects/beta/tasks"), "{", "403", "{\"error\":\"forbidden\"}", credential)
+        and check(alpha, "{}", "422", "{\"error\":\"missing_field\",\"field\":\"title\"}", credential).
+
+check_sql(container: String, statement: String, expected: String): Bool ->
+    let command =
+        Process.command("docker")
+            .with_arguments(
+                [
+                    "exec",
+                    container,
+                    "psql",
+                    "-XAtq",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "tasks",
+                    "-c",
+                    statement,
+                ],
+            )
+            .with_timeout_ms(10_000);
+    case command.run() {
+        Err(reason) -> failure(reason.message);
+        Ok(result) ->
+            if {
+                result.status != 0 -> failure(result.stderr);
+                result.stdout.trim() == expected -> true;
+                _ -> failure(String.concat(["expected SQL result ", expected, ", got ", result.stdout]))
+            }
+    }.
+
+/** Check the backend before its original 1.2 second statement deadline. */
+disconnect_write(url: String, container: String, credential: String): Bool ->
+    when {
+        true <- check_sql(container, "ALTER SEQUENCE delay_probe RESTART WITH 0", "")
+    } else { _ -> failure("could not reset the disconnect probe") };
+    when {
+        Ok(output) <- Process.command("curl").with_arguments([
+            "--disable", "--silent", "--noproxy", "*", "--max-time", "0.6",
+            "--header", credential, "--header", "Content-Type: application/json",
+            "--data-binary", "{\"title\":\"abandoned\"}", url
+        ]).with_timeout_ms(2000).run()
+    } else { _ -> failure("could not run the disconnect probe") };
+    (output.status == 28 or failure("expected curl to disconnect before the response"))
+        and check_sql(container, "SELECT pg_sleep(0.15); SELECT 'after disconnect', d.is_called, "
+            + "extract(epoch FROM clock_timestamp()) * 1000 < e.last_value, "
+            + "(SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND xact_start IS NOT NULL) "
+            + "FROM delay_probe d, expiry_probe e", "after disconnect|t|t|0").
+
+/** Expect HTTP admission to bound the complete write, including connection setup. */
+expect_deadline(url: String, credential: String): Bool ->
+    let started = monotonic_time_ns();
+    when {
+        Ok(output) <- Process.command("curl").with_arguments([
+            "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "4",
+            "--header", credential, "--header", "Content-Type: application/json",
+            "--data-binary", "{\"title\":\"deadline probe\"}", "--write-out", "\n%{http_code}", url
+        ]).with_timeout_ms(5000).run()
+    } else { _ -> failure("could not run the database deadline probe") };
+    if {
+        output.status != 0 or output.stdout != "Request execution deadline exceeded\n504" ->
+            failure("expected database deadline response, got " + output.stdout + output.stderr);
+        monotonic_time_ns() - started >= 1_900_000_000 -> failure("504 arrived after the login probe window");
+        _ -> true
+    }.
+
+/** Stall TCP logins only. Local psql can still inspect the disposable database. */
+login_deadline(url: String, container: String, credential: String): Bool ->
+    check_sql(container, "CREATE SEQUENCE login_probe; "
+        + "CREATE FUNCTION delay_login() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN "
+        + "IF inet_client_addr() IS NOT NULL THEN PERFORM nextval('login_probe'); PERFORM pg_sleep(2); END IF; END $$; "
+        + "CREATE EVENT TRIGGER slow_login ON login EXECUTE FUNCTION delay_login()", "")
+        and expect_deadline(url, credential)
+        and check_sql(container, "SELECT is_called FROM login_probe", "t")
+        and check_sql(container, "DROP EVENT TRIGGER slow_login", "")
+        and check_sql(container, "SELECT pg_sleep(1); SELECT 'after login', count(*) FROM pg_stat_activity WHERE datname=current_database() AND client_addr IS NOT NULL", "after login|0").
+
+/** Force a slow deferred constraint after spending part of the budget on the insert.
+ * The two sequence values survive rollback and measure the actual backend settings.
+ */
+commit_deadline(url: String, container: String, credential: String): Bool ->
+    when {
+        true <- check_sql(container, "DROP TRIGGER slow_event ON task_outbox; "
+            + "CREATE SEQUENCE insert_probe; ALTER SEQUENCE delay_probe RESTART WITH 0; "
+            + "CREATE FUNCTION spend_budget() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            + "PERFORM setval('insert_probe', (SELECT setting::int FROM pg_settings WHERE name='statement_timeout')); "
+            + "PERFORM pg_sleep(0.35); RETURN NEW; END $$; "
+            + "CREATE TRIGGER slow_insert BEFORE INSERT ON task_outbox FOR EACH ROW EXECUTE FUNCTION spend_budget(); "
+            + "CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON task_outbox DEFERRABLE INITIALLY DEFERRED "
+            + "FOR EACH ROW EXECUTE FUNCTION delay_event()", "")
+    } else { _ -> failure("could not prepare deferred constraint") };
+    expect_deadline(url, credential)
+        and check_sql(container, "SELECT i.is_called AND d.is_called AND d.last_value BETWEEN 1 AND i.last_value - 300 "
+                + "FROM insert_probe i, delay_probe d", "t")
+        and check_sql(container, "DROP TRIGGER slow_insert ON task_outbox; DROP TRIGGER slow_commit ON task_outbox", "")
+        and check_sql(container, "SELECT (SELECT count(*) FROM tasks), (SELECT count(*) FROM task_outbox)", "0|0").
+
+/** Retain statement budgets across rollback, including the absolute time
+ * when the second statement would time out without client cancellation.
+ */
+delay_probes(): String ->
+    "CREATE SEQUENCE delay_probe MINVALUE 0; CREATE SEQUENCE expiry_probe; "
+        + "CREATE FUNCTION delay_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        + "PERFORM setval('delay_probe', (SELECT setting::int FROM pg_settings WHERE name='statement_timeout')); "
+        + "PERFORM setval('expiry_probe', (extract(epoch FROM statement_timestamp()) * 1000)::bigint + currval('delay_probe')); "
+        + "PERFORM pg_sleep(8); RETURN NEW; END $$; ".
+
+/** Force two generated model inserts to spend one HTTP budget. Sequences
+ * distinguish a child that ran and rolled back from one that never started.
+ */
+inventory_deadline(base: String, container: String): Bool ->
+    let url = base + "/related";
+    let counts = "SELECT (SELECT count(*) FROM warehouses WHERE project='deadline'), "
+        + "(SELECT count(*) FROM products WHERE project='deadline')";
+    let shrank = "SELECT w.is_called AND p.is_called AND w.last_value BETWEEN 1 AND 1200 "
+        + "AND p.last_value BETWEEN 1 AND w.last_value - 200 FROM warehouse_probe w, delay_probe p";
+    check_sql(container, delay_probes()
+        + "CREATE SEQUENCE warehouse_probe MINVALUE 0; "
+        + "CREATE FUNCTION delay_parent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        + "PERFORM setval('warehouse_probe', (SELECT setting::int FROM pg_settings WHERE name='statement_timeout')); "
+        + "PERFORM pg_sleep(0.25); RETURN NEW; END $$; "
+        + "CREATE TRIGGER slow_parent BEFORE INSERT ON warehouses FOR EACH ROW EXECUTE FUNCTION delay_parent(); "
+        + "CREATE TRIGGER slow_child BEFORE INSERT ON products FOR EACH ROW EXECUTE FUNCTION delay_event()", "")
+        and expect_deadline(url, "")
+        and check_sql(container, shrank, "t")
+        and check_sql(container, counts, "0|0")
+        and check_sql(container, "ALTER SEQUENCE warehouse_probe RESTART WITH 0", "")
+        and disconnect_write(url, container, "")
+        and check_sql(container, shrank, "t")
+        and check_sql(container, counts, "0|0")
+        and check_sql(container, "DROP TRIGGER slow_parent ON warehouses; DROP TRIGGER slow_child ON products", "")
+        and check(url, "{}", "201", "{\"saved\":true}")
+        and check_sql(container, counts, "1|1")
+        and check_sql(container, "CREATE SEQUENCE retry_probe; "
+            + "CREATE FUNCTION retry_parent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            + "IF nextval('retry_probe') = 1 THEN "
+            + "PERFORM setval('warehouse_probe', (SELECT setting::int FROM pg_settings WHERE name='statement_timeout')); "
+            + "PERFORM pg_sleep(0.25); RAISE EXCEPTION 'retry fixture' USING ERRCODE = '40001'; END IF; "
+            + "PERFORM setval('delay_probe', (SELECT setting::int FROM pg_settings WHERE name='statement_timeout')); "
+            + "RETURN NEW; END $$; "
+            + "CREATE TRIGGER retry_insert BEFORE INSERT ON warehouses FOR EACH ROW EXECUTE FUNCTION retry_parent()", "")
+        and check(base + "/retry", "{}", "201", "{\"saved\":true}")
+        and check_sql(container, "SELECT last_value FROM retry_probe", "2")
+        and check_sql(container, shrank, "t")
+        and check_sql(container, counts.replace("'deadline'", "'retry'"), "1|1").
+
+/** Sequence changes survive rollback and prove the outbox insert reached PostgreSQL. */
+database_deadline(base: String, container: String): Bool ->
+    let url = base + "/projects/alpha/tasks";
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    when {
+        true <- login_deadline(url, container, credential);
+        true <- check_sql(container, delay_probes()
+            + "CREATE TRIGGER slow_event BEFORE INSERT ON task_outbox FOR EACH ROW EXECUTE FUNCTION delay_event()", "")
+    } else { _ -> failure("could not prepare statement timeout probe") };
+    expect_deadline(url, credential)
+        and check_sql(container, "SELECT is_called AND last_value BETWEEN 1 AND 1200 FROM delay_probe", "t")
+        and check_sql(container, "SELECT pg_sleep(0.5)", "")
+        and check_sql(container, "SELECT 'after deadline', count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND xact_start IS NOT NULL", "after deadline|0")
+        and disconnect_write(url, container, credential)
+        and commit_deadline(url, container, credential)
+        and check_sql(container, "CREATE TRIGGER slow_event BEFORE INSERT ON task_outbox FOR EACH ROW EXECUTE FUNCTION delay_event()", "")
+        and check_sql(container, "ALTER DATABASE tasks SET statement_timeout = '150ms'", "")
+        and check(url, "{\"title\":\"shorter policy\"}", "503", "{\"error\":\"storage_unavailable\"}", credential)
+        and check_sql(container, "SELECT last_value FROM delay_probe", "150")
+        and check_sql(container, "DROP TRIGGER slow_event ON task_outbox", "")
+        and check(url, "{\"title\":\"recovered\"}", "201", "{\"id\":5,\"project\":\"alpha\",\"title\":\"recovered\"}", credential)
+        and check_sql(container, "SELECT (SELECT count(*) FROM tasks), (SELECT count(*) FROM task_outbox), (SELECT title FROM tasks WHERE id=5)", "1|1|recovered")
+        and resource_deadline(base, container, credential).
+
+/** Force the generated session edit to hit the tighter server limit. The row
+ * and its revision must survive and the next request must be able to edit it.
+ */
+resource_deadline(base: String, container: String, credential: String): Bool ->
+    resource_access(base)
+        and check_sql(container, "INSERT INTO tasks (id, project, title) OVERRIDING SYSTEM VALUE VALUES "
+            + "(200, 'alpha', 'Third'), (150, 'beta', 'Excluded'); "
+            + "ALTER SEQUENCE delay_probe RESTART WITH 0; "
+            + "CREATE TRIGGER slow_edit BEFORE UPDATE ON tasks FOR EACH ROW EXECUTE FUNCTION delay_event()", "")
+        and check(base + "/projects/alpha/tasks/200", "{\"title\":\"Interrupted\",\"revision\":1}",
+            "503", "{\"error\":\"storage_unavailable\"}", credential, "PATCH")
+        and check_sql(container, "SELECT is_called AND last_value = 150 FROM delay_probe", "t")
+        and check_sql(container, "SELECT title, revision FROM tasks WHERE id = 200", "Third|1")
+        and check_sql(container, "DROP TRIGGER slow_edit ON tasks", "")
+        and check_sql(container, "ALTER DATABASE tasks RESET statement_timeout", "")
+        and resource_rows(base, container).
+
+create_transaction(base: String, container: String): Bool ->
+    let url = base.append("/projects/alpha/tasks");
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    let counts = "SELECT (SELECT count(*) FROM tasks), (SELECT count(*) FROM task_outbox)";
+    check_sql(container, counts, "0|0")
+        and check(
+    url,
+    "{\"title\":\"  Sam's task  \"}",
+    "201",
+    "{\"id\":1,\"project\":\"alpha\",\"title\":\"Sam's task\"}",
+    credential,
+)
+        and check_sql(
+    container,
+    "SELECT t.id, t.project, t.title, o.kind FROM tasks t JOIN task_outbox o ON t.id = o.task_id",
+    "1|alpha|Sam's task|task.created",
+)
+        and check_sql(
+    container,
+    "ALTER TABLE task_outbox ADD CONSTRAINT reject_test_event CHECK (false) NOT VALID",
+    "",
+)
+        and check(
+    url,
+    "{\"title\":\"must roll back\"}",
+    "503",
+    "{\"error\":\"storage_unavailable\"}",
+    credential,
+)
+        and check_sql(container, counts, "1|1").
+
+/** Verify the CLI exposes the committed chain without a title or a credential. */
+trace_report(): Bool ->
+    let id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    when {
+        Ok(output) <- Process.command("../../bin/turlo").with_arguments(["trace", "show", id])
+            .with_working_directory("examples/tasks").with_timeout_ms(180_000).run();
+        true <- output.status == 0;
+        Ok(report) <- Json.parse(output.stdout);
+        Ok(spans) <- report.get("spans");
+        Ok(5) <- spans.length();
+        Ok(key) <- report.get("trace_id");
+        Ok(limited) <- report.get("truncated")
+    } else { _ -> failure("Failed to inspect committed trace") };
+    key.as_string() == Ok(id) and limited.to_string() == "false"
+        and not output.stdout.contains("sample") and not output.stdout.contains("credential").
+
+/** Follow one sampled write through an activity failure and retry. A second
+ * untraced request and a rolled-back request must not add any trace data.
+ */
+traced_write(base: String, container: String): Bool ->
+    let url = base + "/projects/alpha/tasks";
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    let parent = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-";
+    let path = "SELECT count(*) FROM task_spans h JOIN task_spans d ON d.parent_span_id=h.span_id "
+        + "JOIN task_spans q ON q.parent_span_id=d.span_id JOIN task_spans r ON r.parent_span_id=q.span_id "
+        + "JOIN task_spans p ON p.parent_span_id=q.span_id WHERE h.operation='http.create_task' "
+        + "AND h.request_id<>'' AND h.actor_id<>'' AND h.parent_span_id='00f067aa0ba902b7' "
+        + "AND d.operation='db.insert_task' AND q.operation='queue.enqueue' "
+        + "AND r.operation='queue.released' AND r.attempt=1 AND p.operation='queue.processed' AND p.attempt=2";
+    check(url, "{\"title\":\"sample\"}", "201", "{\"id\":1,\"project\":\"alpha\",\"title\":\"sample\"}", credential, "POST", parent + "01")
+        and check_sql(container, "SELECT count(*) FROM task_spans WHERE task_id=1", "3")
+        and check_sql(container, "CREATE SEQUENCE retry_probe; ALTER TABLE task_activity ADD CONSTRAINT try_again CHECK (nextval('retry_probe')>1)", "")
+        and worker_succeeds(true)
+        and check_sql(container, "UPDATE task_outbox SET available_at=now() WHERE processed_at IS NULL", "")
+        and worker_succeeds(true)
+        and check_sql(container, path, "1")
+        and check(url, "{\"title\":\"skip\"}", "201", "{\"id\":2,\"project\":\"alpha\",\"title\":\"skip\"}", credential, "POST", parent + "00")
+        and check_sql(container, "ALTER TABLE task_outbox ADD CONSTRAINT reject_event CHECK (false) NOT VALID", "")
+        and check(url, "{\"title\":\"fail\"}", "503", "{\"error\":\"storage_unavailable\"}", credential, "POST", parent + "01")
+        and check_sql(container, "SELECT count(*),count(*) FILTER (WHERE task_id=1 AND trace_id='4bf92f3577b34da6a3ce929d0e0e4736') FROM task_spans", "5|5")
+        and trace_report().
+
+worker_succeeds(expected: Bool): Bool ->
+    let command = Process.command("make").with_arguments(["--no-print-directory", "work-once"]).with_timeout_ms(120_000);
+    case command.run() {
+        Err(reason) -> failure(reason.message);
+        Ok(output) ->
+            if {
+                (output.status == 0) == expected -> true;
+                _ -> failure(String.concat(["unexpected worker result: ", output.stdout, output.stderr]))
+            }
+    }.
+
+/** A sequence models an effect outside rollback. Lose the connection after
+ * inserting activity and before acknowledging the outbox row. */
+worker_disconnect(container: String): Bool ->
+    check_sql(container, "CREATE SEQUENCE outside_effect; "
+        + "CREATE FUNCTION lose_connection() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        + "PERFORM nextval('outside_effect'); PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END $$; "
+        + "CREATE TRIGGER lose_connection AFTER INSERT ON task_activity FOR EACH ROW EXECUTE FUNCTION lose_connection()", "")
+        and worker_succeeds(false)
+        and check_sql(container, "SELECT is_called, (SELECT count(*) FROM task_activity), "
+            + "(SELECT count(*) FROM task_outbox WHERE processed_at IS NULL AND attempts = 0 AND failed_at IS NULL) "
+            + "FROM outside_effect", "t|0|1")
+        and check_sql(container, "DROP TRIGGER lose_connection ON task_activity; "
+            + "CREATE FUNCTION record_effect() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            + "PERFORM nextval('outside_effect'); RETURN NEW; END $$; "
+            + "CREATE TRIGGER record_effect AFTER INSERT ON task_activity FOR EACH ROW EXECUTE FUNCTION record_effect()", "").
+
+/** Sequences retain the statement budgets even when each attempt rolls back. */
+worker_deadline(container: String): Bool ->
+    when {
+        true <- check_sql(container, "CREATE SEQUENCE worker_attempt; CREATE SEQUENCE first_budget; CREATE SEQUENCE next_budget; "
+            + "CREATE FUNCTION delayed_activity() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE ms integer; BEGIN "
+            + "SELECT setting::int INTO ms FROM pg_settings WHERE name='statement_timeout'; "
+            + "IF nextval('worker_attempt') = 1 THEN PERFORM setval('first_budget', ms); "
+            + "PERFORM pg_sleep(0.2); RAISE EXCEPTION 'retry'; END IF; "
+            + "PERFORM setval('next_budget', ms); PERFORM pg_sleep(6); RETURN NEW; END $$; "
+            + "CREATE TRIGGER delayed_activity BEFORE INSERT ON task_activity FOR EACH ROW EXECUTE FUNCTION delayed_activity()", "");
+        Ok(output) <- Process.command("make").with_arguments(["--no-print-directory", "work-once"])
+            .with_environment([Process.environment_entry("TURLO_WORK_TIMEOUT_MS", "1500")])
+            .with_timeout_ms(120_000).run()
+    } else { _ -> failure("could not run worker deadline check") };
+    if {
+        output.status == 0 or not output.stderr.contains("Worker deadline exceeded") ->
+            failure("expected worker deadline failure: " + output.stdout + output.stderr);
+        _ -> check_sql(container, "SELECT a.last_value, f.is_called AND n.is_called AND f.last_value <= 1500 "
+                + "AND n.last_value > 0 AND n.last_value < f.last_value - 150 "
+                + "FROM worker_attempt a, first_budget f, next_budget n", "2|t")
+            and check_sql(container, "DROP TRIGGER delayed_activity ON task_activity", "")
+    }.
+
+queue_admin(arguments: List[String], expected: String, success: Bool): Bool ->
+    case Process.command("../../bin/turlo").with_working_directory("examples/tasks")
+        .with_arguments(arguments).with_timeout_ms(120_000).run() {
+        Err(reason) -> failure(reason.message);
+        Ok(output) -> if {
+            success and output.status == 0 and output.stdout.contains(expected) ->
+                if {
+                    arguments == ["queue", "stats"] -> output.stdout.trim() == expected;
+                    arguments == ["queue", "failed"] -> case Json.parse(output.stdout) {
+                        Ok(_) -> true;
+                        Err(_) -> failure("Expected a single JSON document")
+                    };
+                    _ -> true
+                };
+            not success and output.status != 0 and output.stderr.contains(expected) -> true;
+            _ -> failure("Unexpected queue administration result " + output.stdout + output.stderr)
+        }
+    }.
+
+/** Check the operator snapshot against a disposable migrated fixture. Use different
+ * counts so exchanging any two labels fails. Exclude processed and unrelated rows.
+ */
+queue_stats(container: String): Bool ->
+    queue_admin(["queue", "stats"], Json.encode({ready: 0, delayed: 0, failed: 0, unsupported: 0}).to_string(), true)
+        and check_sql(container, "INSERT INTO tasks(project, title) SELECT 'alpha', 'queued' FROM generate_series(1,12); "
+            + "INSERT INTO task_outbox(task_id, kind, message_version, attempts, available_at, failed_at, processed_at) "
+            + "SELECT id, CASE WHEN id=12 THEN 'other' ELSE 'task.created' END, CASE WHEN id >= 6 THEN 2 ELSE 1 END, "
+            + "CASE WHEN id BETWEEN 4 AND 6 THEN 1 ELSE 0 END, "
+            + "CASE WHEN id BETWEEN 2 AND 3 THEN now() + interval '1 hour' ELSE now() END, "
+            + "CASE WHEN id BETWEEN 4 AND 6 THEN now() END, CASE WHEN id=11 THEN now() END FROM tasks", "")
+        and queue_admin(["queue", "stats"], Json.encode({ready: 1, delayed: 2, failed: 3, unsupported: 4}).to_string(), true)
+        and check_sql(container, "SELECT count(*), sum(attempts), count(failed_at), count(processed_at) FROM task_outbox", "12|3|3|1").
+
+consume_event(container: String): Bool ->
+    let delivery = "SELECT attempts, failed_at IS NOT NULL, available_at > now() + interval '1 minute' FROM task_outbox WHERE id = 1";
+    let state = "SELECT (SELECT count(*) FROM task_outbox WHERE processed_at IS NULL), (SELECT count(*) FROM task_activity)";
+    let fail_first_four = "ALTER TABLE task_activity ADD CHECK (nextval('test_attempts') > 4)";
+    check_sql(container, "ALTER TABLE task_outbox DROP CONSTRAINT reject_test_event", "")
+        and worker_disconnect(container)
+        and worker_deadline(container)
+        and check_sql(container, state, "1|0")
+        and check_sql(container, delivery, "1|f|f")
+        and check_sql(container, "CREATE SEQUENCE test_attempts", "")
+        and check_sql(container, fail_first_four, "")
+        and worker_succeeds(false)
+        and check_sql(container, "SELECT last_value FROM test_attempts", "3")
+        and check_sql(container, state, "1|0")
+        and check_sql(container, delivery, "4|f|f")
+        and worker_succeeds(false)
+        and check_sql(container, delivery, "5|t|f")
+        and worker_succeeds(true)
+        and check_sql(container, "SELECT last_value FROM test_attempts", "4")
+        and queue_admin(["queue", "failed"], "\"attempts\":5", true)
+        and queue_admin(["queue", "retry", "1", "3600000"], "Requeued job 1", true)
+        and check_sql(container, delivery, "0|f|t")
+        and queue_admin(["queue", "retry", "1"], "No matching failed job", false)
+        and worker_succeeds(true)
+        and check_sql(container, state, "1|0")
+        and check_sql(container, "UPDATE task_outbox SET available_at = now() WHERE id = 1", "")
+        and worker_succeeds(true)
+        and check_sql(container, "SELECT last_value FROM test_attempts", "5")
+        and check_sql(container, state, "0|1")
+        and check_sql(container, "SELECT event_id, task_id FROM task_activity", "1|1")
+        and check_sql(container, "SELECT last_value >= 2 FROM outside_effect", "t")
+        and check_sql(container, "DROP TRIGGER record_effect ON task_activity", "")
+        and check_sql(container, "UPDATE task_outbox SET processed_at = NULL WHERE id = 1", "")
+        and worker_succeeds(true)
+        and check_sql(container, state, "0|1")
+        and worker_succeeds(true)
+        and check_sql(container, "SELECT last_value FROM test_attempts", "6").
+
+listing_access(base: String): Bool ->
+    let url = base.append("/projects/alpha/tasks");
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    check(url + "?page=0", "", "401", "{\"error\":\"unauthenticated\"}", "", "GET")
+        and check(url, "", "401", "{\"error\":\"unauthenticated\"}", "Authorization: Bearer wrong-token", "GET")
+        and check(base + "/projects/beta/tasks?page=0", "", "403", "{\"error\":\"forbidden\"}", credential, "GET")
+        and check(url + "?page=0", "", "422", "{\"error\":\"invalid_pagination\",\"field\":\"page\"}", credential, "GET")
+        and check(url + "?sort=title", "", "422", "{\"error\":\"invalid_sort\",\"field\":\"sort\"}", credential, "GET")
+        and check(url + "?cursor=0", "", "422", "{\"error\":\"invalid_pagination\",\"field\":\"cursor\"}", credential, "GET")
+        and check(url + "?cursor=start&page=1", "", "422", "{\"error\":\"invalid_pagination\",\"field\":\"page\"}", credential, "GET")
+        and check(base + "/projects/beta/tasks?cursor=bad", "", "403", "{\"error\":\"forbidden\"}", credential, "GET")
+        and check(url + "?per_page=101", "", "422", "{\"error\":\"invalid_pagination\",\"field\":\"per_page\"}", credential, "GET")
+        and check(url + "?page=9223372036854775807&per_page=2", "", "422", "{\"error\":\"invalid_pagination\",\"field\":\"page\"}", credential, "GET").
+
+/** Encode a public task row consistently across the counted and cursor fixtures. */
+task_item(id: Int, title: String): Json -> Json.encode({id: id, project: "alpha", title: title}).
+
+listing_rows(base: String, container: String): Bool ->
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    let url = base + "/projects/alpha/tasks";
+    let first = [task_item(1, "Sam's task"), task_item(100, "Second")];
+    let second = [task_item(200, "Third")];
+    check_sql(container,
+        "INSERT INTO tasks (id, project, title) OVERRIDING SYSTEM VALUE VALUES (200, 'alpha', 'Third'), (150, 'beta', 'Excluded'), (100, 'alpha', 'Second')", "")
+        and check(url, "", "200", Json.encode({data: first.concat(second), page: 1, per_page: 20, total: 3, last_page: 1, has_more: false}).to_string(), credential, "GET")
+        and check(url + "?title=d&sort=-id&per_page=1", "", "200", Json.encode({data: second, page: 1, per_page: 1, total: 2, last_page: 2, has_more: true}).to_string(), credential, "GET")
+        and check(url + "?title=%25&sort=id", "", "200", Json.encode({data: [], page: 1, per_page: 20, total: 0, last_page: 1, has_more: false}).to_string(), credential, "GET")
+        and check(url + "?page=1&per_page=2", "", "200", Json.encode({data: first, page: 1, per_page: 2, total: 3, last_page: 2, has_more: true}).to_string(), credential, "GET")
+        and check(url + "?page=%32&per_page=2", "", "200", Json.encode({data: second, page: 2, per_page: 2, total: 3, last_page: 2, has_more: false}).to_string(), credential, "GET")
+        and check(url + "?page=3&per_page=2", "", "200", Json.encode({data: [], page: 3, per_page: 2, total: 3, last_page: 2, has_more: false}).to_string(), credential, "GET")
+        and check(url + "?page=9223372036854775807&per_page=1", "", "200", Json.encode({data: [], page: 9223372036854775807, per_page: 1, total: 3, last_page: 3, has_more: false}).to_string(), credential, "GET")
+        and check(url + "?page=invalid&page=1&per_page=2", "", "200", Json.encode({data: first, page: 1, per_page: 2, total: 3, last_page: 2, has_more: true}).to_string(), credential, "GET").
+
+cursor_rows(base: String, container: String): Bool ->
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    let url = base + "/projects/alpha/tasks?title=Cursor&per_page=2&cursor=";
+    let first = task_item(300, "Cursor A");
+    let boundary = task_item(400, "Cursor B");
+    let inserted = task_item(450, "Cursor C");
+    let last = task_item(500, "Cursor D");
+    check_sql(container,
+        "INSERT INTO tasks (id, project, title) OVERRIDING SYSTEM VALUE VALUES (300,'alpha','Cursor A'),(400,'alpha','Cursor B'),(410,'beta','Cursor hidden'),(420,'alpha','Other'),(500,'alpha','Cursor D')", "")
+        and check(url + "start", "", "200", Json.encode({data: [first, boundary], per_page: 2, next_cursor: 400}).to_string(), credential, "GET")
+        and check_sql(container, "DELETE FROM tasks WHERE id = 400", "")
+        and check_sql(container,
+            "INSERT INTO tasks (id, project, title) OVERRIDING SYSTEM VALUE VALUES (250,'alpha','Cursor earlier'),(350,'alpha','Cursor prior'),(450,'alpha','Cursor C')", "")
+        and check(url + "400", "", "200", Json.encode({data: [inserted, last], per_page: 2, next_cursor: Json.null()}).to_string(), credential, "GET")
+        and check(url + "start&sort=-id", "", "200", Json.encode({data: [last, inserted], per_page: 2, next_cursor: 450}).to_string(), credential, "GET")
+        and check(url + "450&sort=-id", "", "200", Json.encode({data: [task_item(350, "Cursor prior"), first], per_page: 2, next_cursor: 300}).to_string(), credential, "GET")
+        and check(url + "500", "", "200", Json.encode({data: [], per_page: 2, next_cursor: Json.null()}).to_string(), credential, "GET").
+
+/** Exercise the complete optimistic write cycle, including database defaults and rejected changes. */
+inventory_writes(products: String, credential: String): Bool ->
+    let path = products + "/washer";
+    let create = Json.encode({code: "washer", warehouse: "main"}).to_string();
+    let initial = Json.encode({code: "washer", description: "Unclassified", quantity: 0, revision: 1}).to_string();
+    let edit = Json.encode({revision: 1, description: Json.null(), quantity: 4}).to_string();
+    let changed = Json.encode({code: "washer", description: Json.null(), quantity: 4, revision: 2}).to_string();
+    let conflict = Json.encode({error: "revision_conflict"}).to_string();
+    let invalid = Json.encode({error: "invalid_input"}).to_string();
+    check(products, "{", "401", "{\"error\":\"unauthenticated\"}")
+        and check(products, "{", "400", "{\"error\":\"malformed_json\"}", credential)
+        and check(products, Json.encode({warehouse: "main", code: "washer", project: "beta"}).to_string(), "422", invalid, credential)
+        and check(products, Json.encode({warehouse: "main", code: "washer", quantity: -1}).to_string(), "422", invalid, credential)
+        and check(products, create, "201", initial, credential)
+        and check(path, Json.encode({revision: 1}).to_string(), "422", invalid, credential, "PATCH")
+        and check(path, Json.encode({revision: 1, quantity: -1}).to_string(), "422", invalid, credential, "PATCH")
+        and check(path, edit, "200", changed, credential, "PATCH")
+        and check(path, edit, "409", conflict, credential, "PATCH")
+        and check(path, Json.encode({revision: 1}).to_string(), "409", conflict, credential, "DELETE")
+        and check(path, "", "200", changed, credential, "GET")
+        and check(path, Json.encode({revision: 2}).to_string(), "200", changed, credential, "DELETE")
+        and check(path, "", "404", "{\"error\":\"product_not_found\"}", credential, "GET").
+
+/** Check the generated scoped product routes through the packaged HTTP server. */
+inventory_detail(base: String): Bool ->
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    let path = base + "/projects/alpha/products/Sam%27s%20bolt";
+    let products = base + "/projects/alpha/products";
+    let item = Json.encode({code: "Sam's bolt", description: Json.null(), quantity: 0, revision: 1});
+    let page = Json.encode({data: [item], page: 1, per_page: 1, total: 1, last_page: 1, has_more: false});
+    check(base + "/health", "", "200", "{\"status\":\"ok\"}", "", "GET")
+        and check(products + "?per_page=1", "", "200", page.to_string(), credential, "GET")
+        and check(products + "?page=0", "", "422", Json.encode({error: "invalid_pagination", field: "page"}).to_string(), credential, "GET")
+        and check(base + "/projects/beta/products?page=0", "", "403", "{\"error\":\"forbidden\"}", credential, "GET")
+        and check(path, "", "401", "{\"error\":\"unauthenticated\"}", "", "GET")
+        and check(base + "/projects/beta/products/Sam%27s%20bolt", "", "403", "{\"error\":\"forbidden\"}", credential, "GET")
+        and check(base + "/projects/alpha/products/missing", "", "404", "{\"error\":\"product_not_found\"}", credential, "GET")
+        and check(path, "", "200", item.to_string(), credential, "GET")
+        and check(base + "/projects/alpha/warehouses/main/products/Sam%27s%20bolt", "", "200", item.to_string(), credential, "GET")
+        and check(base + "/projects/alpha/warehouses/other/products/Sam%27s%20bolt", "", "404", "{\"error\":\"product_not_found\"}", credential, "GET")
+        and inventory_writes(products, credential).
+
+resource_access(base: String): Bool ->
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    check(base + "/projects/alpha/tasks/bad", "{", "401", "{\"error\":\"unauthenticated\"}", "", "PATCH")
+        and check(base + "/projects/beta/tasks/bad", "{", "403", "{\"error\":\"forbidden\"}", credential, "PATCH")
+        and check(base + "/projects/alpha/tasks/bad", "{", "422", "{\"error\":\"invalid_task_id\"}", credential, "PATCH")
+        and check(base + "/projects/alpha/tasks/200", "{", "400", "{\"error\":\"malformed_json\"}", credential, "PATCH")
+        and check(base + "/projects/alpha/tasks/200", "{\"title\":\"Edit\"}", "422", "{\"error\":\"invalid_revision\"}", credential, "PATCH").
+
+resource_rows(base: String, container: String): Bool ->
+    let credential = "Authorization: Bearer turlo-http-test-credential";
+    let url = base + "/projects/alpha/tasks/200";
+    let original = Json.encode({id: 200, project: "alpha", title: "Third", revision: 1}).to_string();
+    let updated = Json.encode({id: 200, project: "alpha", title: "Edited ' task", revision: 2}).to_string();
+    check(url, "", "200", original, credential, "GET")
+        and check(url, "{\"title\":\" Edited ' task \",\"revision\":1}", "200", updated, credential, "PATCH")
+        and check(url, "{\"title\":\"Lost write\",\"revision\":1}", "409", "{\"error\":\"revision_conflict\"}", credential, "PATCH")
+        and check(url, "", "200", updated, credential, "GET")
+        and check(base + "/projects/alpha/tasks/150", "", "404", "{\"error\":\"task_not_found\"}", credential, "GET")
+        and check(base + "/projects/alpha/tasks/150", "{\"title\":\"Cross-project write\",\"revision\":1}", "404", "{\"error\":\"task_not_found\"}", credential, "PATCH")
+        and check_sql(container, "SELECT title, revision FROM tasks WHERE id = 200", "Edited ' task|2")
+        and check_sql(container, "SELECT title, revision FROM tasks WHERE id = 150", "Excluded|1").
+
+check_routes(base: String): Bool ->
+    public_preview(base.append("/tasks/preview"))
+        and project_drafts(base)
+        and project_notes(base)
+        and create_access(base)
+        and listing_access(base)
+        and resource_access(base)
+        and (case Arguments.get(1) {
+    Some(container) -> create_transaction(base, container) and consume_event(container) and listing_rows(base, container)
+        and cursor_rows(base, container) and resource_rows(base, container)
+        // The fixed pagination IDs bypass the identity sequence. Resume generated IDs above them.
+        and check_sql(container, "SELECT setval(pg_get_serial_sequence('tasks', 'id'), max(id)) = max(id) FROM tasks", "t");
+    None ->
+        check(
+            base.append("/projects/alpha/tasks"),
+            "{\"title\":\"no storage\"}",
+            "503",
+            "{\"error\":\"storage_unavailable\"}",
+            "Authorization: Bearer turlo-http-test-credential",
+        ) and check(base + "/projects/alpha/tasks", "", "503", "{\"error\":\"storage_unavailable\"}",
+            "Authorization: Bearer turlo-http-test-credential", "GET")
+        and check(base + "/projects/alpha/tasks/1", "", "503", "{\"error\":\"storage_unavailable\"}",
+            "Authorization: Bearer turlo-http-test-credential", "GET")
+        and check(base + "/projects/alpha/tasks/1", "{\"title\":\"Edit\",\"revision\":1}", "503", "{\"error\":\"storage_unavailable\"}",
+            "Authorization: Bearer turlo-http-test-credential", "PATCH")
+}).
+
+assert(
+    case Arguments.get(0) {
+        Some("--queue-stats") -> case Arguments.get(1) {
+            Some(container) -> queue_stats(container);
+            None -> failure("queue stats test requires a disposable PostgreSQL fixture")
+        };
+        Some(base) ->
+            case Arguments.get(1) {
+                Some("--inventory") -> inventory_detail(base);
+                Some("--inventory-deadline") -> case Arguments.get(2) {
+                    Some(container) -> inventory_deadline(base, container);
+                    None -> failure("inventory deadline test requires a disposable PostgreSQL fixture")
+                };
+                Some("--traces") -> case Arguments.get(2) {
+                    Some(container) -> traced_write(base, container);
+                    None -> failure("Trace checks require disposable PostgreSQL")
+                };
+                Some("--db-deadline") -> case Arguments.get(2) {
+                    Some(container) -> database_deadline(base, container);
+                    None -> failure("database deadline test requires a disposable PostgreSQL fixture")
+                };
+                Some("--unconfigured") ->
+                    check(base.append("/projects/alpha/tasks/draft"), "{", "503", "{\"error\":\"auth_unavailable\"}")
+                        and check(base.append("/projects/alpha/tasks"), "{", "503", "{\"error\":\"auth_unavailable\"}")
+                        and check(base.append("/projects/alpha/tasks?page=0"), "", "503", "{\"error\":\"auth_unavailable\"}", "", "GET")
+                        and check(base.append("/projects/alpha/tasks/bad"), "{", "503", "{\"error\":\"auth_unavailable\"}", "", "PATCH")
+                        and check(base.append("/projects/alpha/notes/preview"), "{", "503", "{\"error\":\"auth_unavailable\"}");
+                _ -> check_routes(base)
+            };
+        None -> failure("usage: Preview.terls -- BASE_URL [TEST_DATABASE_CONTAINER]")
+    },
+);
+println(case Arguments.get(0) {
+    Some("--queue-stats") -> "Empty and mixed queue depth snapshots passed";
+    _ -> case Arguments.get(1) {
+        Some("--inventory") -> "Inventory HTTP listing, detail, creation, revision checks, edits, deletion and project isolation passed";
+        Some("--inventory-deadline") -> "Inventory HTTP deadline, shrinking statement timeouts, disconnect rollback and retry passed";
+        _ -> "Task HTTP contract checks passed"
+    }
+}).

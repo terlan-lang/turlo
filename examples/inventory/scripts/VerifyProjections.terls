@@ -1,0 +1,368 @@
+#!/usr/bin/env -S terlc run
+/** Run typed column projections against real inventory rows and inspect the selected SQL. */
+import inventory.{Product, Warehouse, Profile, Delivery}.
+import inventory.Delivery.NewDelivery.
+import inventory.Profile.NewProfile.
+import inventory.Product.{NewProduct, ProductChange, ProductField, ProductDescending}.
+import inventory.Warehouse.NewWarehouse.
+import postgres.Driver.connect.
+import std.core.{Unit, Error, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Ok, Err}.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, Row, batch_execute, transaction}.
+import turlo.database.PostgresSessions.{PooledSession, Session, TransactionSession}.
+import turlo.orm.Projections.Projection.
+import turlo.orm.Records.MissingRecord.
+import turlo.orm.Retrieval.MultipleRecords.
+import turlo.orm.Timestamps.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.orm.QueryEvents.{ExecutedQuery, QueryEvents, QueryListener}.
+
+/** Record the statement without exposing bound values. */
+struct Capture { path: String }.
+
+impl QueryListener for Capture {
+    (listener: Capture) executed(event: ExecutedQuery): Unit ->
+        let output = File.append_text(listener.path, event.sql + "\n");
+        assert(output == Ok(Unit));
+        Unit.
+}.
+
+/** The application chooses its output type. The mapper handles SQL and row decoding. */
+struct Stock { sku: String, available: Int }.
+
+stock(pair: {String, Int}): Stock ->
+    let {code, quantity} = pair;
+    Stock(sku = code, available = quantity).
+
+delivery_lookup(pool: Pool, id: Int): Bool ->
+    when { Ok([single]) <- Delivery.bind(pool, "batch-projection").find_many([id, id]) }
+    else { _ -> false };
+    single.key.id == id.
+
+/** Inspect a read before execution and compare set membership with input slots. */
+collections(pool: Pool, path: String): Bool ->
+    let mapper = Product.bind(pool, "gamma").observing(QueryEvents().listen(Capture(path = path)));
+    let ordered = mapper.query().filter(Product.by_warehouse("west")).order_by_quantity(true);
+    let keys = ["a", "c", "a", "Sam's bolt", "d"];
+    let query = ordered.filter(Product.field_code().in_set(keys));
+    when { Ok(Unit) <- File.write_text(path, "") } else { _ -> false };
+    let plan = query.statement();
+    when {
+        Ok([]) <- ordered.find_many([]);
+        Ok("") <- File.read_text(path)
+    } else { _ -> false };
+    assert(query.statement() == plan);
+    when { Ok("") <- File.read_text(path) } else { _ -> false };
+    assert(plan.params == [Json.string("gamma"), Json.string("west"), Json.string(Json.encode(keys).to_string())]);
+    assert(not plan.sql.contains("Sam") and not plan.sql.contains("gamma"));
+    assert(not plan.sql.contains("west") and not plan.sql.contains("LIMIT"));
+    when { Ok([d, a]) <- query.get() } else { _ -> false };
+    assert(d.key.code == "d" and a.key.code == "a" and d.value.quantity == 6);
+    when { Ok(log) <- File.read_text(path) } else { _ -> false };
+    assert(log == plan.sql + "\n");
+    when { Ok(found) <- ordered.find_many(keys) } else { _ -> false };
+    assert(found == [d, a]);
+    when { Ok([first, middle, last]) <- mapper.find_many(keys) } else { _ -> false };
+    assert(first == a and middle.key.code == "c" and last == d);
+    when {
+        Ok([]) <- ordered.filter(Product.by_project("beta")).get();
+        Ok([main, west]) <- Warehouse.bind(pool, "gamma").find_many(["west", "main", "west"])
+    } else { _ -> false };
+    assert(main.key.depot == "main" and west.key.depot == "west");
+    when {
+        Ok([]) <- mapper.find_many(["Sam's bolt"])
+    } else { _ -> false };
+    true.
+
+/** Keep every selected row and return the truth of a correlated or shared
+ * predicate. Scope and projected bindings precede the outer filters. */
+matches(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let stores = Warehouse.bind(pool, "gamma").observing(events).query().order_by_label();
+    let stocked = Product.field_warehouse().values([Product.field_quantity().greater_than(5)]);
+    let carries = Warehouse.field_depot().matches_in(stocked).any();
+    let labels = Warehouse.column_label();
+    let both = stores.filter(Warehouse.by_depot("main").or_where(Warehouse.by_depot("west")));
+    let combined = both.union_all(stores.filter(Warehouse.by_depot("west")));
+    let foreign = Warehouse.bind(pool, "beta").query();
+    when {
+        Ok([{"Annex", true}, {"Central", false}]) <- both.select_match(labels, carries);
+        Ok(sql) <- File.read_text(path);
+        true <- sql.split("\n").length() == 2 and sql.contains("EXISTS (SELECT 1") and sql.contains("IS TRUE AS __matched");
+        true <- sql.contains("quantity > ($2)") and sql.contains("code IS NOT DISTINCT FROM $3") and sql.contains("code IS NOT DISTINCT FROM $4");
+        false <- sql.contains("main") or sql.contains("west") or sql.contains("gamma");
+        Ok([{"Annex", true}, {"Annex", true}, {"Central", false}]) <- combined.select_match(labels, carries);
+        Ok([{"Annex", true}, {"Central", true}]) <- both.select_match(labels, Warehouse.where_exists(stocked));
+        Ok([{"South", true}]) <- foreign.select_match(labels, carries);
+        Ok([{"North", false}]) <- Warehouse.bind(pool, "alpha").query().select_match(labels, carries);
+        Ok(["Annex"]) <- stores.filter(carries).select(labels);
+        Ok([]) <- stores.filter(Warehouse.by_depot("absent")).select_match(labels, carries);
+        Err(_) <- stores.union(foreign).select_match(labels, carries);
+        Err(_) <- stores.union(foreign).first(labels)
+    } else { _ -> _ <- println("Warehouse match projection failed"); false };
+    let all = Product.bind(pool, "gamma").query().order_by(ProductDescending);
+    let code = Product.column_code();
+    let backup = Product.column_backup();
+    let predicate = Product.field_backup().equal_to("west");
+    let west = all.filter(Product.by_warehouse("west"));
+    let absent = all.filter(Product.by_code("missing"));
+    when {
+        Ok([{"d", false}, {"c", true}, {"b", true}, {"a", false}]) <- all.select_match(code, predicate);
+        Ok([{{"d", None}, false}, {{"a", None}, true}]) <- west.select_match(code.and_select(backup), predicate.or_where(Product.by_code("a")));
+        Ok([None, Some("west"), Some("west"), None]) <- all.select(backup);
+        Ok([]) <- absent.select(backup);
+        Ok(Some(None)) <- all.first(backup);
+        Ok(None) <- absent.first(backup);
+        Ok(Some(None)) <- west.union_all(all).first(backup);
+        Ok(None) <- absent.union(absent).first(backup);
+        Ok(Some("d")) <- west.union(all).first(code);
+        Ok(["d", "d", "c", "b", "a", "a"]) <- west.union_all(all).select(code)
+    } else { _ -> _ <- println("Nullable scalar projection failed"); false };
+    true.
+
+/** Check cardinality before decoding, including identical values and SQL NULL. */
+retrieval(pool: Pool, path: String): Bool ->
+    let all = Product.bind(pool, "gamma").query();
+    let absent = all.filter(Product.by_project("beta"));
+    let one = all.filter(Product.by_code("b"));
+    let tied = all.filter(Product.by_quantity(5)).order_by_warehouse().order_by(ProductDescending);
+    let code = Product.column_code();
+    when {
+        Ok(None) <- absent.first();
+        Err(MissingRecord) <- absent.sole();
+        Ok(None) <- absent.first(code);
+        Err(MissingRecord) <- absent.sole(code);
+        Ok(Some(saved)) <- one.first();
+        Ok(unique) <- one.sole();
+        true <- saved == unique and unique.key.code == "b" and unique.key.project == "gamma";
+        Ok(Some(None)) <- one.first(Product.column_description());
+        Ok(None) <- one.sole(Product.column_description());
+        Ok(Some(top)) <- tied.first();
+        true <- top.key.code == "c";
+        Err(MultipleRecords) <- tied.sole();
+        Err(MultipleRecords) <- tied.sole(Product.column_quantity());
+        Ok(Some({"c", 5})) <- tied.first(code.and_select(Product.column_quantity()));
+        [field] <- code.fields()
+    } else { _ -> false };
+    let failure = Error(Undo, "decoder rejected");
+    let broken = Projection[ProductField, String](field, (row: Row) -> Err(failure));
+    let watched = Product.bind(pool, "alpha").observing(QueryEvents().listen(Capture(path = path)))
+        .query().filter(Product.by_code("Sam's bolt"));
+    when {
+        true <- one.select_match(broken, Product.by_quantity(5)) == Err(failure);
+        true <- one.union(one).first(broken) == Err(failure);
+        true <- one.select(broken) == Err(failure);
+        true <- one.first(broken) == Err(failure);
+        true <- one.sole(broken) == Err(failure);
+        Err(MultipleRecords) <- tied.sole(broken);
+        Ok(Some(0)) <- watched.first(Product.column_quantity());
+        Ok(0) <- watched.sole(Product.column_quantity());
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    let prefix = "SELECT quantity FROM public.products WHERE project = $1 AND code IS NOT DISTINCT FROM $2 ORDER BY code ASC LIMIT ";
+    sql == prefix + "1\n" + prefix + "2\n".
+
+/** A failed transaction must never look like an empty or ambiguous result. */
+failed_read(connection: Connection): Result[Unit, Error] ->
+    let items = Product.bind(connection, "gamma").query();
+    when {
+        Err(_) <- batch_execute(connection, "SELECT 1 / 0");
+        Err(reason) <- items.first();
+        true <- reason.message.contains("current transaction is aborted");
+        true <- items.sole() == Err(reason)
+    } else { _ -> Err(Error(Undo, "lost storage failure")) };
+    Err(Error(Undo, "storage failure preserved")).
+
+products(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let all = Product.bind(pool, "gamma").observing(events).query();
+    let projection = Product.column_code().and_select(Product.column_quantity()).map(stock);
+    let selected = all.filter(Product.by_quantity(5)).order_by_warehouse();
+    when {
+        Ok(items) <- selected.select(projection);
+        true <- items == [Stock(sku = "b", available = 5), Stock(sku = "c", available = 5), Stock(sku = "a", available = 5)];
+        Ok(first) <- File.read_text(path);
+        true <- first == "SELECT code, quantity FROM public.products WHERE project = $1 AND quantity IS NOT DISTINCT FROM $2 ORDER BY warehouse DESC, code DESC\n";
+        Ok(["a", "b", "c", "d"]) <- all.select(Product.column_code());
+        Ok([]) <- all.filter(Product.by_project("beta")).select(projection);
+        Ok([Some(""), None, None, None]) <- all.select(Product.column_description());
+        Ok([{"a", "a"}]) <- all.filter(Product.by_code("a")).select(Product.column_code().and_select(Product.column_code()));
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.contains("SELECT product_description AS description, product_description IS NULL AS __null_description FROM public.products")
+        and not sql.contains("SELECT code, code") and not sql.contains("beta").
+
+aliases(pool: Pool): Bool ->
+    let warehouses = Warehouse.bind(pool, "gamma").query().order_by_label();
+    let profiles = Profile.bind(pool, "projection");
+    when {
+        Ok(Some(first)) <- warehouses.first();
+        true <- first.key.depot == "west" and first.value.label == "Annex";
+        Ok("Central") <- warehouses.filter(Warehouse.by_depot("main")).sole(Warehouse.column_label());
+        Ok([{"west", "Annex"}, {"main", "Central"}]) <- warehouses.select(Warehouse.column_depot().and_select(Warehouse.column_label()));
+        Ok(_) <- profiles.create(NewProfile("a", Json.object()).with_notes(Some(Json.null())));
+        Ok(_) <- profiles.create(NewProfile("b", Json.object()));
+        Ok(Some(Some(first_note))) <- profiles.query().first(Profile.column_notes());
+        true <- first_note.is_null();
+        Ok([Some(document), None]) <- profiles.query().select(Profile.column_notes());
+        Ok(["private", "private"]) <- profiles.query().select(Profile.column_visibility())
+    } else { _ -> false };
+    document.is_null().
+
+type Undo.
+
+/** Projected writes must stay on the transaction connection. */
+rollback(connection: Connection): Result[Unit, Error] ->
+    let items = Product.bind(connection, "write-projection");
+    when {
+        Ok(["d"]) <- Product.create_many_in(TransactionSession(connection), "write-projection",
+            [NewProduct("d", "main").with_quantity(9)], Product.column_code());
+        Ok([3, 6, 3, 10]) <- items.query().update_returning(ProductChange().add_quantity(1), Product.column_quantity());
+        Ok(["a", "b", "c", "d"]) <- items.query().delete_returning(Product.column_code())
+    } else { _ -> Err(Error(Undo, "unexpected projected values")) };
+    Err(Error(Undo, "rollback")).
+
+/** A decoder can fail after PostgreSQL executes the mutation. Propagate its error. */
+reject_first(connection: Connection): Result[Unit, Error] ->
+    let items = Product.bind(connection, "write-projection").query(order = ProductDescending);
+    let view = Product.column_code().and_select(Product.column_quantity()).map(stock);
+    when {
+        Ok(Some(top)) <- items.update_returning_first(ProductChange().add_quantity(1), view);
+        true <- top == Stock(sku = "c", available = 3);
+        [field] <- Product.column_code().fields()
+    } else { _ -> Err(Error(Undo, "unexpected projected stock")) };
+    let rejected = Projection[ProductField, String](field, (row: Row) -> Err(Error(Undo, "decoder rejected")));
+    case items.delete_returning_first(rejected) {
+        Err(reason) -> Err(reason);
+        Ok(_) -> Err(Error(Undo, "decoder error lost"))
+    }.
+
+/** Exercise generated identities, defaults, aliasing and hidden sort keys. */
+writes(pool: Pool, path: String): Bool ->
+    let events = QueryEvents().listen(Capture(path = path));
+    let warehouses = Warehouse.bind(pool, "write-projection").observing(events);
+    let items = Product.bind(pool, "write-projection").observing(events);
+    let profiles = Profile.bind(pool, "write-projection");
+    let stock_view = Product.column_code().and_select(Product.column_quantity()).map(stock);
+    let labels = Product.column_description().and_select(Product.column_description());
+    let ordered = items.query().order_by_quantity(descending = true);
+    let deliveries = Delivery.bind(pool, "write-projection");
+    when {
+        Some(sent) <- Timestamps.parse("2024-02-29T22:30:45.123456Z");
+        Ok(id) <- deliveries.create(NewDelivery(sent), Delivery.column_id());
+        Ok([{saved, instant}]) <- deliveries.query().delete_returning(Delivery.column_id().and_select(Delivery.column_sent_at()));
+        true <- saved == id and instant == "2024-02-29T22:30:45.123456Z";
+        Ok("North") <- warehouses.create(NewWarehouse("main", "North"), Warehouse.column_label());
+        Ok(first) <- items.create(NewProduct("a", "main").with_quantity(2), stock_view);
+        true <- first == Stock(sku = "a", available = 2);
+        Ok({Some(""), Some("")}) <- items.create(NewProduct("b", "main").with_quantity(5).with_description(Some("")), labels);
+        Ok("c") <- items.create(NewProduct("c", "main").with_quantity(2).with_description(None), Product.column_code());
+        Err(_) <- items.create(NewProduct("c", "main"), Product.column_code());
+        Err(_) <- ordered.update_returning(ProductChange(), Product.column_code());
+        Err(failure) <- transaction[Unit](pool, rollback);
+        true <- failure.message == "rollback";
+        Err(rejected) <- transaction[Unit](pool, reject_first);
+        true <- rejected.message == "decoder rejected";
+        Ok([2, 5, 2]) <- items.query().select(Product.column_quantity());
+        Ok(["b", "a", "c"]) <- ordered.update_returning(ProductChange().add_quantity(1), Product.column_code());
+        Ok(changed) <- ordered.filter(Product.by_code("b")).update_returning(ProductChange().add_quantity(1), stock_view);
+        true <- changed == [Stock(sku = "b", available = 7)];
+        Ok(removed) <- ordered.delete_returning(labels);
+        true <- removed == [{Some(""), Some("")}, {Some("Unclassified"), Some("Unclassified")}, {None, None}];
+        Ok([]) <- ordered.delete_returning(Product.column_code());
+        Ok([]) <- ordered.update_returning(ProductChange().add_quantity(1), stock_view);
+        Ok(["main"]) <- warehouses.query().order_by_label().delete_returning(Warehouse.column_depot());
+        Ok(Some(document)) <- profiles.create(NewProfile("a", Json.object()).with_notes(Some(Json.null())), Profile.column_notes());
+        true <- document.is_null();
+        Ok("private") <- profiles.create(NewProfile("b", Json.object()), Profile.column_visibility());
+        Ok([Some(before), None]) <- profiles.query().delete_returning(Profile.column_notes());
+        true <- before.is_null();
+        Ok(sql) <- File.read_text(path)
+    } else { _ -> false };
+    sql.split("\n").length() == 12 and sql.contains("RETURNING display_name AS label\n")
+        and sql.contains("RETURNING code, quantity AS __order_quantity, code AS __order_code) SELECT code FROM changed")
+        and sql.contains("SELECT description, __null_description FROM changed")
+        and not sql.contains("__null_description, product_description")
+        and not sql.contains("write-projection").
+
+/** A trigger may suppress just one insert. Roll back the trigger and the surviving row. */
+suppressed(connection: Connection): Result[Unit, Error] ->
+    when {
+        Ok(_) <- batch_execute(connection,
+            "CREATE FUNCTION skip_projection() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'; "
+            + "CREATE TRIGGER skip_projection BEFORE INSERT ON products FOR EACH ROW "
+            + "WHEN (NEW.code = 'skip') EXECUTE FUNCTION skip_projection()")
+    } else { Err(reason) -> Err(reason) };
+    case Product.create_many_in(TransactionSession(connection), "batch-projection",
+        [NewProduct("survivor", "main"), NewProduct("skip", "main")], Product.column_code()) {
+        Err(reason) -> Err(reason);
+        Ok(_) -> Err(Error(Undo, "incomplete batch accepted"))
+    }.
+
+/** Check mixed draft shapes, ordered results and the SQL sent to the listener. */
+batches(pool: Pool, path: String): Bool ->
+    let storage = PooledSession(pool);
+    let watched = storage.listen(Capture(path = path));
+    let products = Product.bind(pool, "batch-projection");
+    let columns = Product.column_code().and_select(Product.column_description());
+    when {
+        Ok([]) <- Product.create_many_in(Session(None), "batch-projection", [], columns);
+        Ok(_) <- Warehouse.bind(pool, "batch-projection").create(NewWarehouse("main", "North"));
+        Ok(values) <- Product.create_many_in(watched, "batch-projection", [
+            NewProduct("z", "main"), NewProduct("a", "main").with_description(None),
+            NewProduct("y's", "main").with_description(Some("")), NewProduct("b", "main")], columns);
+        true <- values == [{"z", Some("Unclassified")}, {"a", None}, {"y's", Some("")}, {"b", Some("Unclassified")}];
+        Ok(sql) <- File.read_text(path);
+        [_, ""] <- sql.split("\n");
+        true <- sql.contains("RETURNING src.__slot, code, product_description AS description, product_description IS NULL AS __null_description) SELECT code, description, __null_description FROM written ORDER BY __slot DESC");
+        false <- sql.contains("batch-projection") or sql.contains("y's");
+        Ok(items) <- Product.create_many_in(storage, "batch-projection", [
+            NewProduct("f", "main").with_quantity(7), NewProduct("e", "main")],
+            Product.column_code().and_select(Product.column_quantity()).map(stock));
+        true <- items == [Stock(sku = "f", available = 7), Stock(sku = "e", available = 0)];
+        Err(_) <- Product.create_many_in(storage, "batch-projection",
+            [NewProduct("discard", "main"), NewProduct("a", "main")], Product.column_code());
+        Ok(None) <- products.find("discard");
+        [field] <- Product.column_code().fields()
+    } else { _ -> false };
+    let broken = Projection[ProductField, String](field, (row: Row) -> row.string("missing"));
+    when {
+        Err(_) <- Product.create_many_in(storage, "batch-projection",
+            [NewProduct("one", "main"), NewProduct("two", "main")], broken);
+        Ok(None) <- products.find("one");
+        Ok(None) <- products.find("two");
+        Err(missing) <- transaction[Unit](pool, suppressed);
+        true <- missing.message == "Expected one inserted record per input";
+        Ok(None) <- products.find("survivor");
+        Some(sent) <- Timestamps.parse("2024-02-29T22:30:45.123456Z");
+        Ok([first, second]) <- Delivery.create_many_in(storage, "batch-projection",
+            [NewDelivery(sent), NewDelivery(sent)], Delivery.column_id());
+        true <- first != second;
+        true <- delivery_lookup(pool, second);
+        Ok([Some(document), None]) <- Profile.create_many_in(storage, "batch-projection",
+            [NewProfile("b", Json.object()).with_notes(Some(Json.null())), NewProfile("a", Json.object())],
+            Profile.column_notes())
+    } else { _ -> false };
+    document.is_null().
+
+run(): Bool ->
+    when {
+        Some(url) <- Environment.get("TERLAN_DATABASE_URL");
+        Ok(pool) <- connect(url);
+        Err(failure) <- transaction[Unit](pool, failed_read);
+        true <- failure.message == "storage failure preserved";
+        Ok(root) <- Directory.create_temporary("turlo-projections")
+    } else { _ -> false };
+    let flagged = matches(pool, root + "/matches");
+    let reads = collections(pool, root + "/collections") and retrieval(pool, root + "/bounded");
+    let projected = products(pool, root + "/sql") and aliases(pool);
+    let changes = writes(pool, root + "/writes") and batches(pool, root + "/batches");
+    let removed = Directory.remove_all(root);
+    flagged and reads and projected and changes and removed == Ok(Unit).
+
+assert(run());
+println("Boolean projections, union scalars, statement inspection, get, find_many, first, sole, typed read, single and batch insert, update and delete projections passed").

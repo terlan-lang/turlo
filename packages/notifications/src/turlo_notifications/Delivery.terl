@@ -1,0 +1,70 @@
+/** Route queued notices with per-channel consent and transactional delivery receipts. */
+module turlo_notifications.Delivery.
+
+import std.core.{Error, Result, Unit}.
+import std.core.Option.Some.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import std.db.Postgres.{Connection, execute}.
+import turlo.queue.PostgresJobs.{JobHandler, QueuedJob}.
+import turlo.queue.Queue.WorkerExpired.
+import turlo.runtime.Work.Budget.
+import turlo_notifications.Notifications.{InvalidNotice, Notice}.
+
+/** One channel submission. Forward key to the provider for deduplication after a lost acknowledgement. */
+pub struct Submission { notice: Notice, channel: String, key: String }.
+
+/** Application routing policy. Resolve only known channel names and propagate provider failures. */
+pub trait Channels[Target] {
+    /** Check current preferences on the worker connection before each uncommitted attempt. */
+    (target: Target) allows(connection: Connection, item: Submission): Result[Bool, Error].
+    /** Record local effects on connection. Bound external calls by budget and pass item.key unchanged. */
+    (target: Target) deliver(connection: Connection, item: Submission, budget: Budget): Result[Unit, Error].
+}.
+
+/** Reject unrecognized contracts or malformed identities before consulting preferences. */
+decode(job: QueuedJob): Result[Submission, Error] ->
+    when {
+        true <- job.kind == "turlo.notification" and job.version == 1;
+        Ok([Some(recipient), Some(topic), Some(event), Some(title), Some(body), Some(channel)]) <-
+            job.payload.string_fields(["recipient", "topic", "event_id", "title", "body", "channel"]);
+        true <- recipient.trim() != "" and topic.trim() != "" and event.trim() != "";
+        true <- channel != "" and channel.trim() == channel
+    } else { _ -> Err(Error(InvalidNotice, "Invalid queued notification")) };
+    let notice = Notice(recipient = recipient, topic = topic, event_id = event, title = title, body = body);
+    Ok(Submission(notice = notice, channel = channel, key = notice.delivery_key(channel))).
+
+/** A worker adapter for the application's channel policy. Use with Jobs.consumer. */
+pub struct Handler { #run: (Connection, Submission, Budget) -> Result[Unit, Error] }.
+
+/** Reserve a receipt under the job savepoint. A failed lookup or submission rolls back the reservation. */
+route(connection: Connection, item: Submission, budget: Budget, target: Channels): Result[Unit, Error] ->
+    let params = [Json.encode(item.key)];
+    let claim = "INSERT INTO public.turlo_notification_receipts(delivery_key,accepted) VALUES ($1,false) ON CONFLICT DO NOTHING";
+    when { Ok(count) <- execute(connection, claim, params) } else { Err(reason) -> Err(reason) };
+    when { 1 <- count } else { _ -> Ok(Unit) };
+    when { Ok(allowed) <- target.allows(connection, item) } else { Err(reason) -> Err(reason) };
+    when { true <- allowed } else { _ -> Ok(Unit) };
+    when { true <- budget.active() } else { _ -> Err(Error(WorkerExpired, "Delivery deadline exceeded")) };
+    when {
+        Ok(_) <- target.deliver(connection, item, budget);
+        Ok(updated) <- execute(connection, "UPDATE public.turlo_notification_receipts SET accepted=true WHERE delivery_key=$1", params)
+    } else { Err(reason) -> Err(reason) };
+    if { updated == 1 -> Ok(Unit); _ -> Err(Error(InvalidNotice, "Missing notification receipt")) }.
+
+/** Keep the concrete policy type available to native closure specialization. */
+bind[T](run: (Connection, Submission, Budget) -> Result[Unit, Error], _target: T): Handler ->
+    Handler { #run: run }.
+
+/** Bind a provider once for all jobs on a dedicated notification queue. */
+pub handler[Target](target: Channels[Target]): Handler ->
+    bind[Target]((connection: Connection, item: Submission, budget: Budget) -> route(connection, item, budget, target), target).
+
+/** Handle one channel at a time under the existing queue retry and quarantine policy. */
+pub impl JobHandler for Handler {
+    /** Treat a committed suppression or duplicate as successfully processed work. */
+    (handler: Handler) perform(connection: Connection, job: QueuedJob, budget: Budget): Result[Unit, Error] ->
+        when { Ok(item) <- decode(job) } else { Err(reason) -> Err(reason) };
+        let run = handler.#run;
+        run(connection, item, budget).
+}.

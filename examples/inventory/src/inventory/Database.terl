@@ -1,0 +1,22 @@
+/** Connect inventory through the database package selected at generation time. */
+module inventory.Database.
+
+import std.core.{Error, Result}.
+import std.core.Result.Err.
+import postgres.Driver.{Pool, connect}.
+
+/** The requested driver name does not match the installed provider. */
+pub type UnregisteredDriver.
+
+/** Open a pool for postgres or return UnregisteredDriver before trying any other name.
+ * Connection errors are returned by the registered driver.
+ */
+pub connect_driver(driver: String, url: String): Result[Pool, Error] ->
+    if {
+        driver == "postgres" -> connect(url);
+        _ -> Err(Error(UnregisteredDriver, "Database driver '" + driver + "' is not registered in this application"))
+    }.
+
+/** Open the default postgres pool using the supplied connection URL. */
+pub connect_default(url: String): Result[Pool, Error] ->
+    connect_driver("postgres", url).

@@ -1,0 +1,1057 @@
+
+/** The mapper supplies the scope. PostgreSQL assigns any identity column. */
+pub struct New__MODEL__ { #fields: List[Assignment] }.
+
+/** Construct an insert with every required value and no optional overrides. */
+pub constructor New__MODEL__ {
+    /** Supply all required insert fields. Omitted columns use database defaults. */
+    (__REQUIRED__): New__MODEL__ ->
+        New__MODEL__ { #fields: [__INITIAL__] }
+}.
+
+/** Copy the writable fields of this snapshot into a new insert draft.
+ * The destination supplies the scope. Managed timestamps, revision, identity
+ * and read-only columns are omitted. Use a fresh key for caller-assigned IDs.
+ * Optional fields keep their values until explicitly reset to defaults. */
+pub (snapshot: __MODEL__) replicate(__COPY_KEY__): New__MODEL__ ->
+    New__MODEL__ { #fields: [__COPY_FIELDS__] }.
+
+/** A mapping from one source model into writable __MODEL__ columns. */
+pub struct __MODEL__From[Field] { #columns: List[{name: String, source: Field}] }.
+
+/** Bind the same required columns as New__MODEL__ to typed source fields. */
+pub constructor __MODEL__From[Field] {
+    /** Omitted optional fields receive their PostgreSQL defaults. */
+    (__FROM_REQUIRED__): __MODEL__From[Field] ->
+        __MODEL__From { #columns: [__FROM_INITIAL__] }
+}.
+__FROM_SETTERS__
+/** Insert matching rows in one scoped statement and return the inserted
+ * count. The caller's transaction and query listeners apply. Record
+ * callbacks do not run. A constraint failure rejects the entire statement. */
+pub (mapper: __MODEL__Mapper) insert_from[Field](rows: InsertRows[__SCOPE_TYPE__, Field], mapping: __MODEL__From[Field]): Result[Int, Error] ->
+    let names = [column.name | column <- mapping.#columns];
+    let columns = if { names.is_empty() -> ""; _ -> ", " + String.join(names, ", ") };
+    let plan = rows.statement(mapper.#scope, [column.source | column <- mapping.#columns]);
+    let sql = "INSERT INTO public.__TABLE__ (__SCOPE_COLUMN__" + columns + ") " + plan.sql;
+    mapper.#events.execute(mapper.#target, sql, plan.params).
+
+/** A partial edit. Unspecified fields retain their stored values. */
+pub struct __MODEL__Change { #fields: List[Assignment], #increments: List[String] }.
+
+/** Begin an edit without assignments. */
+pub constructor __MODEL__Change {
+    /** Use at least one field setter before updating. */
+    (): __MODEL__Change -> __MODEL__Change { #fields: [], #increments: [] }
+}.
+
+/** Collect draft values assigned to the named field. */
+assigned_values(fields: List[Assignment], name: String): List[Json] ->
+    [entry.value | entry <- fields, entry.name == name].
+
+/** Remove assignments for one field and preserve the remaining order. */
+without_field(fields: List[Assignment], name: String): List[Assignment] ->
+    [entry | entry <- fields, entry.name != name].
+
+/** Drop a field from the pending increments. */
+without_increment(fields: List[String], name: String): List[String] ->
+    [item | item <- fields, item != name].
+
+/** Replace an earlier setting of the same column so each appears once. */
+assign(fields: List[Assignment], name: String, value: Json): List[Assignment] ->
+    let rest = without_field(fields, name);
+    [{name: name, value: value} | rest].
+
+/** Absolute and relative assignments replace one another. Only generated integer
+ * methods request arithmetic. HTTP fields always carry absolute values. */
+edit_field(input: __MODEL__Change, name: String, value: Json, adding: Bool = false): __MODEL__Change ->
+    let other = without_increment(input.#increments, name);
+    let increments = if { adding -> [name | other]; _ -> other };
+    __MODEL__Change { #fields: assign(input.#fields, name, value), #increments: increments }.
+__SETTERS__
+/** Bind only supplied fields. SQL fragments contain generated column names and slot numbers. */
+type Bindings = {names: String, slots: String, edits: String, params: List[Json]}.
+
+/** Number assignments after the scope on insert or the scope, key and revision on update. */
+bindings(fields: List[Assignment], plan: Bindings, increments: List[String] = []): Bindings ->
+    case fields {
+        [] -> plan;
+        [field | rest] -> let slot = "$" + (plan.params.length() + 1).to_string();
+            let value = if {
+                [name | name <- increments, name == field.name] == [] -> slot;
+                _ -> __COLUMN_NAME__ + " + " + slot + "::bigint"
+            };
+            bindings(rest, {names: plan.names + ", " + __COLUMN_NAME__, slots: plan.slots + ", " + slot,
+                edits: plan.edits + ", " + __COLUMN_NAME__ + " = " + value,
+                params: plan.params.concat([field.value])}, increments)
+    }.
+
+/** The database suppressed an insert without returning a stored row. */
+type MissingInsert.
+
+/** Bind one draft and return exactly the mapped expressions selected by the caller. */
+insert_row(mapper: __MODEL__Mapper, input: New__MODEL__, fields: String): Result[Row, Error] ->
+    let plan = bindings(input.#fields, {names: "", slots: "", edits: "",
+        params: [Json.encode(mapper.#scope)]});
+    let statement = "INSERT INTO public.__TABLE__ (__SCOPE_COLUMN__" + plan.names
+        + ") VALUES ($1" + plan.slots + ") RETURNING " + fields;
+    case mapper.#events.one(mapper.#target, statement, plan.params) {
+        Err(error) -> Err(error);
+        Ok(None) -> Err(Error(MissingInsert, "Insert returned no row"));
+        Ok(Some(row)) -> Ok(row)
+    }.
+
+/** Insert on the bound target and read all assigned defaults from the returned row. */
+pub (mapper: __MODEL__Mapper) create(input: New__MODEL__): Result[__MODEL__Record, Error] ->
+    when { Ok(row) <- insert_row(mapper, input, "__RETURNING__") } else { Err(reason) -> Err(reason) };
+    decode(row).
+
+/** Insert one draft and decode only the requested fields, including database defaults. */
+pub (mapper: __MODEL__Mapper) create[T](input: New__MODEL__, projection: Projection[__MODEL__Field, T]): Result[T, Error] ->
+    let fields = projected_sql(projection.fields());
+    when { Ok(row) <- insert_row(mapper, input, fields) } else { Err(reason) -> Err(reason) };
+    projection.read(row).
+
+/** Insert drafts in order with one scoped statement and return the inserted
+ * count. PostgreSQL skips conflicts on any applicable unique key. Other
+ * statement errors roll back the batch. Empty input skips storage. Query
+ * listeners observe the statement. Record callbacks do not run. */
+pub (mapper: __MODEL__Mapper) create_many_or_ignore(rows: List[New__MODEL__]): Result[Int, Error] ->
+    when { false <- rows.is_empty() } else { _ -> Ok(0) };
+    let plan = insert_plan(mapper.#scope, rows);
+    mapper.#events.execute(mapper.#target, plan.sql + " ON CONFLICT DO NOTHING", plan.params).
+
+/** Generate a single parameterized insert with a shared scope and per-row defaults. */
+insert_plan(scope: __SCOPE_TYPE__, rows: List[New__MODEL__]): {sql: String, params: List[Json]} ->
+    let values = InsertValues(Json.encode(scope), [__INSERT_NAMES__], [row.#fields | row <- rows]);
+    let sql = "INSERT INTO public.__TABLE__ (__SCOPE_COLUMN__, __INSERT_COLUMNS__) VALUES "
+        + values.sql;
+    {sql: sql, params: values.params}.
+
+/** Return true when PostgreSQL inserted the draft and false when it skipped
+ * the row. Existing rows keep their values and revisions. Propagate database
+ * failures. Use find_or_create on eligible models to retrieve the winner. */
+pub (mapper: __MODEL__Mapper) create_or_ignore(input: New__MODEL__): Result[Bool, Error] ->
+    when { Ok(count) <- mapper.create_many_or_ignore([input]) } else { Err(reason) -> Err(reason) };
+    Ok(count == 1).
+
+/** An empty edit must not consume a revision. */
+type EmptyChange.
+
+/** Lock the scoped candidate and classify missing, stale and successful writes in one
+ * statement. A concurrent delete or replacement cannot change a later diagnostic read.
+ */
+mutation(action: String): String ->
+    let predicate = " WHERE __SCOPE_COLUMN__ = $1 AND __KEY_COLUMN__ = $2";
+    "WITH candidate AS (SELECT __RETURNING__ FROM public.__TABLE__" + predicate
+        + " FOR UPDATE), changed AS (" + action + predicate
+        + " AND revision = $3 AND EXISTS (SELECT 1 FROM candidate WHERE revision = $3)"
+        + " RETURNING __RETURNING__) SELECT *, true AS __written FROM changed"
+        + " UNION ALL SELECT *, false AS __written FROM candidate".
+
+/** Ordinary writes return only the stored snapshot or a stale candidate. */
+mutate(mapper: __MODEL__Mapper, action: String, params: List[Json]): Result[__MODEL__Record, UpdateError] ->
+    let statement = mutation(action) + " WHERE NOT EXISTS (SELECT 1 FROM changed)";
+    case mapper.#events.one(mapper.#target, statement, params) {
+        Err(error) -> Err(error);
+        Ok(None) -> Err(MissingRecord);
+        Ok(Some(row)) -> case row.bool("__written") {
+            Err(error) -> Err(error);
+            Ok(false) -> Err(RevisionConflict);
+            Ok(true) -> case decode(row) { Ok(record) -> Ok(record); Err(error) -> Err(error) }
+        }
+    }.
+
+/** Build one scoped update for both plain edits and transactional listeners. */
+update_plan(mapper: __MODEL__Mapper, key: __MODEL__Key, revision: Int, change: __MODEL__Change): Result[Bindings, UpdateError] ->
+    if {
+        key.__SCOPE__ != mapper.#scope -> Err(MissingRecord);
+        revision <= 0 or revision == 9223372036854775807 -> Err(InvalidRevision);
+        change.#fields.is_empty() -> Err(Error(EmptyChange, "Expected at least one writable field"));
+        _ -> Ok(edit_bindings(change, [Json.encode(mapper.#scope), Json.encode(key.__KEY__), Json.int(revision)]))
+    }.
+
+/** Scope always occupies the first slot, including in deferred predicates. */
+edit_bindings(change: __MODEL__Change, params: List[Json]): Bindings ->
+    bindings(change.#fields, {names: "", slots: "", edits: "UPDATE public.__TABLE__ SET revision = revision + 1__TOUCH__",
+        params: params}, change.#increments).
+
+/** Match the selected rows at write time. Order affects only returned records. */
+selection_write(builder: __MODEL__Query, change: Option[__MODEL__Change]): Result[Conditions, Error] ->
+    let selection = builder.#selection;
+    let mapper = selection.scope;
+    let params = [Json.encode(mapper.#scope)];
+    let base = case change {
+        None -> Ok({sql: "DELETE FROM public.__TABLE__", params: params});
+        Some(edit) -> if {
+            edit.#fields.is_empty() -> Err(Error(EmptyChange, "Expected at least one writable field"));
+            _ -> let plan = edit_bindings(edit, params);
+                Ok({sql: plan.edits, params: plan.params})
+        }
+    };
+    when { Ok(action) <- base } else { Err(reason) -> Err(reason) };
+    Ok(conditions(selection.predicates, {sql: action.sql + " WHERE __SCOPE_COLUMN__ = $1", params: action.params})).
+
+/** Request only the PostgreSQL affected count. */
+write_count(builder: __MODEL__Query, change: Option[__MODEL__Change]): Result[Int, Error] ->
+    when { Ok(plan) <- selection_write(builder, change) } else { Err(reason) -> Err(reason) };
+    let mapper = builder.#selection.scope;
+    mapper.#events.execute(mapper.#target, plan.sql, plan.params).
+
+/** Only the outer read is limited. Lists decode backwards, while a first result
+ * uses the requested order directly. Empty fields denote a full record. */
+returning_sql(builder: __MODEL__Query, statement: String, fields: List[__MODEL__Field], first: Bool): String ->
+    let start = "WITH changed AS (" + statement + " RETURNING ";
+    let limit = if { first -> " LIMIT 1"; _ -> "" };
+    when { false <- fields.is_empty() } else {
+        _ -> start + "__RETURNING__) SELECT *, true AS __present FROM changed ORDER BY "
+            + ordering(builder, "", not first) + limit
+    };
+    let selected = projected_sql(fields);
+    let output = projected_outputs(fields);
+    let sorts = String.concat([", " + item.source + " AS __order_" + item.column | item <- builder.#sorts]);
+    start + selected + sorts + ", __KEY_COLUMN__ AS __order___KEY__) SELECT " + output
+        + " FROM changed ORDER BY " + ordering(builder, "__order_", not first) + limit.
+
+/** Return the stored snapshots directly, including values that left the filter. */
+write_rows(builder: __MODEL__Query, change: Option[__MODEL__Change]): Result[List[__MODEL__Record], Error] ->
+    when { Ok(plan) <- selection_write(builder, change) } else { Err(reason) -> Err(reason) };
+    let mapper = builder.#selection.scope;
+    let sql = returning_sql(builder, plan.sql, [], false);
+    when { Ok(rows) <- mapper.#events.rows(mapper.#target, sql, plan.params) } else { Err(reason) -> Err(reason) };
+    page_rows(rows, []).
+
+/** Projected results omit hidden ordering columns. */
+write_projection[T](builder: __MODEL__Query, change: Option[__MODEL__Change], projection: Projection[__MODEL__Field, T]): Result[List[T], Error] ->
+    when { Ok(plan) <- selection_write(builder, change) } else { Err(reason) -> Err(reason) };
+    let mapper = builder.#selection.scope;
+    let sql = returning_sql(builder, plan.sql, projection.fields(), false);
+    when { Ok(rows) <- mapper.#events.rows(mapper.#target, sql, plan.params) } else { Err(reason) -> Err(reason) };
+    projection.read_reversed(rows).
+
+/** Keep missing rows distinct from successfully decoded nullable columns. */
+write_first[T](builder: __MODEL__Query, change: Option[__MODEL__Change], fields: List[__MODEL__Field],
+    read: (Row) -> Result[T, Error]): Result[Option[T], Error] ->
+    when { Ok(plan) <- selection_write(builder, change) } else { Err(reason) -> Err(reason) };
+    let mapper = builder.#selection.scope;
+    let sql = returning_sql(builder, plan.sql, fields, true);
+    when { Ok(found) <- mapper.#events.one(mapper.#target, sql, plan.params) } else { Err(reason) -> Err(reason) };
+    when { Some(row) <- found } else { None -> Ok(None) };
+    when { Ok(value) <- read(row) } else { Err(reason) -> Err(reason) };
+    Ok(Some(value)).
+
+/** Update every match in the bound scope and return the affected count. Each
+ * row advances one revision. Supply revision filters explicitly. Empty edits
+ * fail. Query listeners observe the statement. Record callbacks do not run. */
+pub (builder: __MODEL__Query) update_all(change: __MODEL__Change): Result[Int, Error] ->
+    write_count(builder, Some(change)).
+
+/** Update every match or insert one draft in the same scoped statement.
+ * Absolute assignments override draft values. Increments apply only to
+ * existing rows. An empty change leaves matches untouched. Supply insert
+ * attributes explicitly because arbitrary predicates cannot infer them.
+ * Return the number written. Concurrent misses require a unique constraint
+ * for deduplication. As with update_all, record callbacks do not run. */
+pub (builder: __MODEL__Query) update_or_insert(change: __MODEL__Change, draft: New__MODEL__): Result[Int, Error] ->
+    let selection = builder.#selection;
+    let mapper = selection.scope;
+    let params = [Json.encode(mapper.#scope)];
+    let empty = change.#fields.is_empty();
+    let plan = edit_bindings(change, params);
+    let action = if { empty -> "SELECT 1 FROM public.__TABLE__"; _ -> plan.edits };
+    let matched = conditions(selection.predicates, {sql: action + " WHERE __SCOPE_COLUMN__ = $1", params: plan.params});
+    let ending = if { empty -> " LIMIT 1"; _ -> " RETURNING 1" };
+    let edits = [field | field <- change.#fields, [name | name <- change.#increments, name == field.name] == []];
+    let rest = [field | field <- draft.#fields, [edit | edit <- edits, edit.name == field.name] == []];
+    let insert = bindings(edits.concat(rest), {names: "", slots: "", edits: "", params: matched.params});
+    let updated = if { empty -> "0"; _ -> "(SELECT count(*) FROM matched)" };
+    let sql = "WITH matched AS (" + matched.sql + ending + "), added AS (INSERT INTO public.__TABLE__ (__SCOPE_COLUMN__"
+        + insert.names + ") SELECT $1" + insert.slots + " WHERE NOT EXISTS (SELECT 1 FROM matched) RETURNING 1)"
+        + " SELECT " + updated + " + count(*) AS __total FROM added";
+    case mapper.#events.one(mapper.#target, sql, insert.params) {
+        Err(reason) -> Err(reason);
+        Ok(None) -> Err(Error(MissingInsert, "Expected the conditional write count"));
+        Ok(Some(row)) -> row.int("__total")
+    }.
+
+/** Apply update_all and return the updated snapshots in selection order
+ * using their new field values. This materializes every changed row. */
+pub (builder: __MODEL__Query) update_returning(change: __MODEL__Change): Result[List[__MODEL__Record], Error] ->
+    write_rows(builder, Some(change)).
+
+/** Update the selection and return only the projected fields in post-update order. */
+pub (builder: __MODEL__Query) update_returning[T](change: __MODEL__Change, projection: Projection[__MODEL__Field, T]): Result[List[T], Error] ->
+    write_projection[T](builder, Some(change), projection).
+
+/** Update every match and return the first updated record in post-update order.
+ * No match yields None. Only the result is limited to one row. */
+pub (builder: __MODEL__Query) update_returning_first(change: __MODEL__Change): Result[Option[__MODEL__Record], Error] ->
+    write_first[__MODEL__Record](builder, Some(change), [], decode).
+
+/** Update every match and project the first updated row in post-update order.
+ * No match yields None. A stored NULL in a nullable column yields Some(None). */
+pub (builder: __MODEL__Query) update_returning_first[T](change: __MODEL__Change, projection: Projection[__MODEL__Field, T]): Result[Option[T], Error] ->
+    write_first[T](builder, Some(change), projection.fields(), (row: Row) -> projection.read(row)).
+
+/** Delete every match in the bound scope and return the affected count.
+ * Supply revision filters explicitly. Only query listeners run. */
+pub (builder: __MODEL__Query) delete_all(): Result[Int, Error] ->
+    write_count(builder, None).
+
+/** Delete every match and return the removed snapshots in selection order.
+ * No record callbacks run. This materializes all removed rows. */
+pub (builder: __MODEL__Query) delete_returning(): Result[List[__MODEL__Record], Error] ->
+    write_rows(builder, None).
+
+/** Delete the selection and return only the projected fields in original order. */
+pub (builder: __MODEL__Query) delete_returning[T](projection: Projection[__MODEL__Field, T]): Result[List[T], Error] ->
+    write_projection[T](builder, None, projection).
+
+/** Delete every match and return the first removed record in original order.
+ * No match yields None. Only the result is limited to one row. */
+pub (builder: __MODEL__Query) delete_returning_first(): Result[Option[__MODEL__Record], Error] ->
+    write_first[__MODEL__Record](builder, None, [], decode).
+
+/** Delete every match and project the first removed row in original order.
+ * No match yields None. A stored NULL in a nullable column yields Some(None). */
+pub (builder: __MODEL__Query) delete_returning_first[T](projection: Projection[__MODEL__Field, T]): Result[Option[T], Error] ->
+    write_first[T](builder, None, projection.fields(), (row: Row) -> projection.read(row)).
+
+/** Generated optimistic updates retain the original key and scope. */
+pub impl UpdateProvider[__MODEL__Key, __MODEL__, __MODEL__Change] for __MODEL__Mapper {
+    /** Compare the expected revision and increment it once on a successful edit. */
+    (mapper: __MODEL__Mapper) update_record(key: __MODEL__Key, revision: Int, change: __MODEL__Change): Result[Loaded[__MODEL__Key, __MODEL__], UpdateError] ->
+        when { Ok(plan) <- update_plan(mapper, key, revision, change) } else { Err(error) -> Err(error) };
+        mutate(mapper, plan.edits, plan.params).
+}.
+
+/** Generated deletes require both the scoped key and the last observed revision. */
+pub impl DeleteProvider[__MODEL__Key, __MODEL__] for __MODEL__Mapper {
+    /** Return the row removed by this operation or a typed failure. */
+    (mapper: __MODEL__Mapper) delete_record(key: __MODEL__Key, revision: Int): Result[Loaded[__MODEL__Key, __MODEL__], UpdateError] ->
+        if {
+            key.__SCOPE__ != mapper.#scope -> Err(MissingRecord);
+            revision <= 0 -> Err(InvalidRevision);
+            _ -> mutate(mapper, "DELETE FROM public.__TABLE__",
+                [Json.encode(mapper.#scope), Json.encode(key.__KEY__), Json.int(revision)])
+        }.
+}.
+
+/** Apply one revision-checked edit with a transaction and request deadline. */
+pub update_in(storage: Session, key: __MODEL__Key, revision: Int, change: __MODEL__Change): Result[__MODEL__Record, UpdateError] ->
+    storage.edit[__MODEL__Record](connect, (connection) -> session_mapper(storage, connection, key.__SCOPE__).update_record(key, revision, change)).
+
+/** Delete one authorized revision and return its snapshot in a budgeted transaction. */
+pub delete_in(storage: Session, key: __MODEL__Key, revision: Int): Result[__MODEL__Record, UpdateError] ->
+    storage.edit[__MODEL__Record](connect, (connection) -> session_mapper(storage, connection, key.__SCOPE__).delete_record(key, revision)).
+
+/** Read the locked original and the updated row from the same statement, in that order. */
+notify_update[Listener](connection: Connection, mapper: __MODEL__Mapper, key: __MODEL__Key,
+    revision: Int, change: __MODEL__Change, listener: Updated[Listener, __MODEL__Record]): Result[__MODEL__Record, UpdateError] ->
+    when { Ok(plan) <- update_plan(mapper, key, revision, change) } else { Err(error) -> Err(error) };
+    case mapper.#events.rows(connection, mutation(plan.edits) + " ORDER BY __written", plan.params) {
+        Err(error) -> Err(error);
+        Ok([]) -> Err(MissingRecord);
+        Ok([before, stored]) -> when {
+            Ok(previous) <- decode(before);
+            Ok(saved) <- decode(stored);
+            Ok(_) <- PostgresSessions.limit(connection);
+            Ok(_) <- listener.updated(connection, previous, saved)
+        } else { Err(error) -> Err(error) };
+        Ok(saved);
+        Ok(_) -> Err(RevisionConflict)
+    }.
+
+/** Update one revision and notify the listener before commit. Propagate a borrowed
+ * session's failure to its owner to roll back the update and all dependent writes.
+ */
+pub update_with[Listener](storage: Session, key: __MODEL__Key, revision: Int, change: __MODEL__Change,
+    listener: Updated[Listener, __MODEL__Record]): Result[__MODEL__Record, UpdateError] ->
+    storage.edit[__MODEL__Record](connect, (connection) -> notify_update(connection,
+        session_mapper(storage, connection, key.__SCOPE__), key, revision, change, listener)).
+
+/** Delete one revision and notify the listener with the removed row before commit.
+ * Missing and stale revisions skip the listener. Propagate errors to a borrowed owner.
+ */
+pub delete_with[Listener](storage: Session, key: __MODEL__Key, revision: Int,
+    listener: Deleted[Listener, __MODEL__Record]): Result[__MODEL__Record, UpdateError] ->
+    storage.edit[__MODEL__Record](connect, (connection) ->
+        when { Ok(removed) <- session_mapper(storage, connection, key.__SCOPE__).delete_record(key, revision) }
+        else { Err(error) -> Err(error) };
+        when {
+            Ok(_) <- PostgresSessions.limit(connection);
+            Ok(_) <- listener.deleted(connection, removed)
+        } else { Err(error) -> Err(error) };
+        Ok(removed)).
+
+/** Read a locked or removed set in ascending key order through the session's query listeners. */
+destruction_rows(storage: Session, connection: Connection, scope: __SCOPE_TYPE__, statement: String, values: Json): Result[List[__MODEL__Record], Error] ->
+    let params = [Json.encode(scope), Json.string(values.to_string())];
+    when { Ok(rows) <- storage.events.rows(connection, statement, params) } else { Err(reason) -> Err(reason) };
+    page_rows(rows, []).
+
+/** Delete matching scoped keys once without application callbacks. Empty
+ * input skips storage. Use destroy_with to guard or observe each record. */
+pub destroy_in(storage: Session, scope: __SCOPE_TYPE__, keys: List[__KEY_TYPE__]): Result[Int, Error] ->
+    destroy_with(storage, scope, keys, Deletion[__MODEL__Record]()).
+
+/** Delete matching keys once in one scope. Missing keys are skipped. Guards
+ * see locked snapshots in ascending key order before the revision-checked
+ * delete. Listeners see the removed rows in that order. Any failure rolls
+ * back this operation, including callback writes on the same connection. */
+pub destroy_with(storage: Session, scope: __SCOPE_TYPE__, keys: List[__KEY_TYPE__],
+    hooks: Deletion[__MODEL__Record]): Result[Int, Error] ->
+    when { false <- keys.is_empty() } else { _ -> Ok(0) };
+    let lock_sql = "SELECT __RETURNING__, true AS __present FROM public.__TABLE__ WHERE __SCOPE_COLUMN__ = $1 "
+        + "AND __KEY_COLUMN__ IN (SELECT value::__KEY_CAST__ FROM jsonb_array_elements_text($2::jsonb)) ORDER BY __KEY_COLUMN__ DESC FOR UPDATE";
+    let remove_sql = "WITH removed AS (DELETE FROM public.__TABLE__ WHERE __SCOPE_COLUMN__ = $1 "
+        + "AND (__KEY_COLUMN__, revision) IN (SELECT (value->>'k')::__KEY_CAST__, (value->>'r')::bigint FROM jsonb_array_elements($2::jsonb)) "
+        + "RETURNING __RETURNING__) SELECT *, true AS __present FROM removed ORDER BY __KEY__ DESC";
+    storage.atomic[Int](connect, (connection) ->
+        when { Ok(locked) <- destruction_rows(storage, connection, scope, lock_sql, Json.encode(keys)) }
+        else { Err(reason) -> Err(reason) };
+        let expected = [{k: row.key.__KEY__, r: row.revision} | row <- locked];
+        hooks.apply(connection, locked, () -> destruction_rows(storage, connection, scope, remove_sql, Json.encode(expected)))).
+
+/** Default listener for operations without application hooks. */
+pub struct __MODEL__NoEvent {}.
+
+/** Accept updates without dependent work. */
+pub impl Updated[__MODEL__Record] for __MODEL__NoEvent {
+    /** Leave the update ready for commit. */
+    (_listener: __MODEL__NoEvent) updated(_connection: Connection, _previous: __MODEL__Record, _saved: __MODEL__Record): Result[Unit, Error] -> Ok(Unit).
+}.
+
+/** Accept deletes without dependent work. */
+pub impl Deleted[__MODEL__Record] for __MODEL__NoEvent {
+    /** Leave the deletion ready for commit. */
+    (_listener: __MODEL__NoEvent) deleted(_connection: Connection, _removed: __MODEL__Record): Result[Unit, Error] -> Ok(Unit).
+}.
+
+/** Leave the caller's transaction ready for commit. */
+pub impl Created[__MODEL__Record] for __MODEL__NoEvent {
+    /** Accept the stored snapshot without further database work. */
+    (_listener: __MODEL__NoEvent) created(_connection: Connection, _record: __MODEL__Record): Result[Unit, Error] -> Ok(Unit).
+}.
+
+/** Insert on an existing transaction and notify the listener before commit.
+ * Propagate errors to the transaction boundary so both operations roll back.
+ */
+pub create_on[Listener](connection: Connection, parent: __SCOPE_TYPE__, row: New__MODEL__,
+    listener: Created[Listener, __MODEL__Record]): Result[__MODEL__Record, Error] ->
+    insert_observed(connection, parent, row, listener, QueryEvents()).
+
+/** Preserve the originating session observers while notifying the creation listener. */
+insert_observed[Listener](connection: Connection, parent: __SCOPE_TYPE__, row: New__MODEL__,
+    listener: Created[Listener, __MODEL__Record], events: QueryEvents): Result[__MODEL__Record, Error] ->
+    when {
+        Ok(_) <- PostgresSessions.limit(connection);
+        Ok(record) <- bind(connection, parent).observing(events).create(row);
+        Ok(_) <- listener.created(connection, record)
+    } else { Err(error) -> Err(error) };
+    Ok(record).
+
+/** Run an insert and its transactional creation listener as one unit. */
+pub create_with[Listener](storage: Session, parent: __SCOPE_TYPE__, row: New__MODEL__,
+    listener: Created[Listener, __MODEL__Record]): Result[__MODEL__Record, Error] ->
+    storage.run[__MODEL__Record](connect, (connection) -> insert_observed(connection, parent, row, listener, storage.events)).
+
+/** Insert with the same request budget and transaction boundary as a scoped lookup. */
+pub create_in(storage: Session, parent: __SCOPE_TYPE__, row: New__MODEL__): Result[__MODEL__Record, Error] ->
+    create_with(storage, parent, row, __MODEL__NoEvent()).
+
+
+/** One new record and its authorized scope. A batch can span several scopes. */
+pub type __MODEL__Insert = {__SCOPE__: __SCOPE_TYPE__, input: New__MODEL__}.
+
+/** Collect values separately from the generated field names. */
+batch_values(fields: List[Assignment], data: Json): Json ->
+    case fields {
+        [] -> data;
+        [field | rest] -> batch_values(rest, data.put(__COLUMN_NAME__, field.value))
+    }.
+
+/** Use only generated field names to select an insert branch. */
+batch_shape(fields: List[Assignment]): String ->
+    String.join([__COLUMN_NAME__ | field <- fields], ",").
+
+/** A missing assignment must use the database default. Generate one branch
+ * per supplied column list, keeping explicit NULL distinct from omission.
+ */
+batch_branches(rows: List[__MODEL__Insert], seen: Json, sql: String): String ->
+    case rows {
+        [] -> sql;
+        [row | rest] -> let fields = row.input.#fields;
+            let shape = batch_shape(fields);
+            case seen.get(shape) {
+                Ok(_) -> batch_branches(rest, seen, sql);
+                Err(_) -> let columns = ["__SCOPE_COLUMN__" | [__COLUMN_NAME__ | field <- fields]];
+                    let values = [__BATCH_VALUE__ | name <- columns];
+                    let branch = " WHEN NOT MATCHED AND src.__shape = '" + shape + "' THEN INSERT ("
+                        + String.join(columns, ", ") + ") VALUES (" + String.join(values, ", ") + ")";
+                    batch_branches(rest, seen.put(shape, true), sql + branch)
+            }
+    }.
+
+/** Prepare one parameter element without placing caller data in SQL. */
+batch_item(row: __MODEL__Insert): Json ->
+    let fields = row.input.#fields;
+    let data = batch_values(fields, Json.encode({__SCOPE_COLUMN__: row.__SCOPE__}));
+    Json.encode({shape: batch_shape(fields), data: data}).
+
+/** Notify in input order after all rows decode. The same transaction owns every event. */
+notify_batch[Listener](connection: Connection, records: List[__MODEL__Record],
+    listener: Created[Listener, __MODEL__Record]): Result[Unit, Error] ->
+    case records {
+        [] -> Ok(Unit);
+        [record | rest] -> when {
+            Ok(_) <- PostgresSessions.limit(connection);
+            Ok(_) <- listener.created(connection, record)
+        } else { Err(error) -> Err(error) };
+        notify_batch(connection, rest, listener)
+    }.
+
+/** Read the array backwards so prepending rebuilds the caller's order. */
+inserted(items: Json, remaining: Int, records: List[__MODEL__Record]): Result[List[__MODEL__Record], Error] ->
+    if {
+        remaining == 0 -> Ok(records);
+        _ -> when { Ok(row) <- items.at(remaining - 1) }
+            else { _ -> Err(Error(MissingInsert, "Missing inserted row")) };
+            when { Ok(record) <- batch_record(row) } else { Err(_) -> Err(Error(MissingInsert, "Invalid inserted row")) };
+            inserted(items, remaining - 1, [record | records])
+    }.
+
+/** Decode one aggregate to avoid per-column round trips to the database worker. */
+decode_batch(result: Row, expected: Int): Result[List[__MODEL__Record], Error] ->
+    when { Ok(data) <- result.json("__records") } else { Err(error) -> Err(error) };
+    when { Ok(count) <- data.length(); true <- count == expected }
+    else { _ -> Err(Error(MissingInsert, "Expected one inserted record per input")) };
+    inserted(data, expected, []).
+
+/** Insert all supplied scopes in one PostgreSQL MERGE and return snapshots in input
+ * order. Propagate failures to the enclosing transaction to roll back rows and events.
+ */
+pub create_many_on[Listener](connection: Connection, rows: List[__MODEL__Insert],
+    listener: Created[Listener, __MODEL__Record]): Result[List[__MODEL__Record], Error] ->
+    batch_observed(connection, rows, listener, QueryEvents()).
+
+/** Preserve each draft's ordinal across branches for different sets of defaults. */
+batch_plan(rows: List[__MODEL__Insert], fields: String): {sql: String, params: List[Json]} ->
+    let statement = "WITH written AS (MERGE INTO public.__TABLE__ USING (SELECT slot AS __slot,"
+        + " item->>'shape' AS __shape,__DOCUMENTS__ jsonb_populate_record(NULL::public.__TABLE__, item->'data') AS __draft"
+        + " FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS k(item,slot)) AS src ON false"
+        + batch_branches(rows, Json.object(), "")
+        + " RETURNING src.__slot, " + fields + ")";
+    let items = [batch_item(row) | row <- rows];
+    {sql: statement, params: [Json.string(Json.encode(items).to_string())]}.
+
+/** Execute one ordered insert on the bound target, reporting only statement metadata. */
+batch_records(target: Pool | Connection, rows: List[__MODEL__Insert], events: QueryEvents): Result[List[__MODEL__Record], Error] ->
+    when { false <- rows.is_empty() } else { _ -> Ok([]) };
+    let plan = batch_plan(rows, "__RETURNING__");
+    let sql = plan.sql + " SELECT json_agg(written ORDER BY __slot) AS __records FROM written";
+    when { Ok(stored) <- events.one(target, sql, plan.params) } else { Err(error) -> Err(error) };
+    when { Some(result) <- stored } else { _ -> Err(Error(MissingInsert, "Missing insert result")) };
+    decode_batch(result, rows.length()).
+
+/** Keep the insert and all creation listeners on the same limited transaction. */
+batch_observed[Listener](connection: Connection, rows: List[__MODEL__Insert],
+    listener: Created[Listener, __MODEL__Record], events: QueryEvents): Result[List[__MODEL__Record], Error] ->
+    when { false <- rows.is_empty() } else { _ -> Ok([]) };
+    when {
+        Ok(_) <- PostgresSessions.limit(connection);
+        Ok(records) <- batch_records(connection, rows, events);
+        Ok(_) <- notify_batch(connection, records, listener)
+    } else { Err(error) -> Err(error) };
+    Ok(records).
+
+/** Commit the entire batch and its creation events together. Empty input skips storage. */
+pub create_many_with[Listener](storage: Session, rows: List[__MODEL__Insert],
+    listener: Created[Listener, __MODEL__Record]): Result[List[__MODEL__Record], Error] ->
+    if {
+        rows.is_empty() -> Ok([]);
+        _ -> storage.run[List[__MODEL__Record]](connect, (connection) -> batch_observed(connection, rows, listener, storage.events))
+    }.
+
+/** Insert one scope of drafts atomically, retaining defaults and input order. */
+pub create_many_in(storage: Session, parent: __SCOPE_TYPE__, rows: List[New__MODEL__]): Result[List[__MODEL__Record], Error] ->
+    create_many_with(storage, [{__SCOPE__: parent, input: row} | row <- rows], __MODEL__NoEvent()).
+
+/** Build and insert one scoped factory batch in sequence order. Invalid batches
+ * fail before storage. Empty batches skip SQL. A borrowed session keeps the
+ * caller's transaction and query listeners. */
+pub seed_in(storage: Session, parent: __SCOPE_TYPE__, factory: Factory[New__MODEL__],
+    count: Int = 1, start: Int = 1): Result[List[__MODEL__Record], FactoryError | Error] ->
+    __MODEL__Creation().seed(storage, parent, factory, count, start).
+
+/** Prepare drafts and run stored-record callbacks in order. A callback failure
+ * rolls back the batch and dependent writes, preserving earlier caller work. */
+pub (hooks: __MODEL__Creation) seed(storage: Session, parent: __SCOPE_TYPE__, factory: Factory[New__MODEL__],
+    count: Int = 1, start: Int = 1): Result[List[__MODEL__Record], FactoryError | Error] ->
+    when { Ok(rows) <- factory_rows(parent, factory, count, start) } else { Err(reason) -> Err(reason) };
+    case hooks.create_many_in(storage, rows) {
+        Ok(records) -> Ok(records);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Bind the requested scope once per draft for both factory result shapes. */
+factory_rows(parent: __SCOPE_TYPE__, factory: Factory[New__MODEL__], count: Int, start: Int): Result[List[__MODEL__Insert], FactoryError] ->
+    when { Ok(drafts) <- factory.drafts(count, start) } else { Err(reason) -> Err(reason) };
+    Ok([{__SCOPE__: parent, input: draft} | draft <- drafts]).
+
+/** Insert ordered drafts without model hooks or returned records. Each statement
+ * binds at most 30,000 parameters and 1,000 rows. Query listeners observe each
+ * statement. Empty input skips storage. A conflict or skipped row rolls back
+ * all groups together, preserving earlier work in a borrowed transaction. */
+pub insert_many_in(storage: Session, parent: __SCOPE_TYPE__, rows: List[New__MODEL__]): Result[Int, Error] ->
+    when { false <- rows.is_empty() } else { _ -> Ok(0) };
+    let prefix = "INSERT INTO public.__TABLE__ (__SCOPE_COLUMN__, __INSERT_COLUMNS__) VALUES ";
+    let fields = [row.#fields | row <- rows];
+    storage.atomic[Int](connect, (connection) ->
+        insert_batches(Json.encode(parent), [__INSERT_NAMES__], fields, (values: InsertValues) ->
+            storage.events.execute(connection, prefix + values.sql, values.params))).
+
+/** Apply factory states and finalizers before the same atomic direct insert.
+ * Invalid batches skip storage. Success returns the affected count. */
+pub insert_many_in(storage: Session, parent: __SCOPE_TYPE__, factory: Factory[New__MODEL__],
+    count: Int, start: Int = 1): Result[Int, FactoryError | Error] ->
+    when { Ok(rows) <- factory.drafts(count, start) } else { Err(reason) -> Err(reason) };
+    case insert_many_in(storage, parent, rows) {
+        Ok(written) -> Ok(written);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Insert a factory batch and load a typed path after creation callbacks,
+ * before commit. A failed load rolls back the batch and dependent writes.
+ * Empty batches skip storage. Root snapshots preserve draft order. */
+pub (hooks: __MODEL__Creation) seed_loaded[T](storage: Session, parent: __SCOPE_TYPE__,
+    factory: Factory[New__MODEL__], path: RelationshipPath[__SCOPE_TYPE__, __MODEL__Record, T],
+    count: Int = 1, start: Int = 1): Result[List[Node[__MODEL__Record, T]], FactoryError | Error] ->
+    when { Ok(rows) <- factory_rows(parent, factory, count, start) } else { Err(reason) -> Err(reason) };
+    when { false <- rows.is_empty() } else { _ -> Ok([]) };
+    case storage.atomic[List[Node[__MODEL__Record, T]]](connect, (connection) ->
+        when {
+            Ok(records) <- hooks.insert_graph(storage, connection, rows, (_session: Session, _rows: List[__MODEL__Record]) -> Ok(Unit));
+            Ok(_) <- PostgresSessions.limit(connection)
+        } else { Err(reason) -> Err(reason) };
+        path.load_nodes({scope: parent, target: connection, events: storage.events}, records)) {
+        Ok(nodes) -> Ok(nodes);
+        Err(reason) -> Err(reason)
+    }.
+
+/** Decode projected rows in input order and reject a suppressed insert before commit. */
+batch_selected[T](connection: Connection, rows: List[__MODEL__Insert],
+    projection: Projection[__MODEL__Field, T], events: QueryEvents): Result[List[T], Error] ->
+    let fields = projection.fields();
+    let plan = batch_plan(rows, projected_sql(fields));
+    let output = projected_outputs(fields);
+    let sql = plan.sql + " SELECT " + output + " FROM written ORDER BY __slot DESC";
+    when {
+        Ok(_) <- PostgresSessions.limit(connection);
+        Ok(stored) <- events.rows(connection, sql, plan.params)
+    } else { Err(error) -> Err(error) };
+    when { true <- stored.length() == rows.length() }
+    else { _ -> Err(Error(MissingInsert, "Expected one inserted record per input")) };
+    projection.read_reversed(stored).
+
+/** Insert drafts in one scope and return only the selected values in input order.
+ * Empty input skips storage. Decode errors propagate through the session transaction.
+ * Query listeners observe the statement. Use create_many_with for record callbacks.
+ */
+pub create_many_in[T](storage: Session, parent: __SCOPE_TYPE__, rows: List[New__MODEL__],
+    projection: Projection[__MODEL__Field, T]): Result[List[T], Error] ->
+    when { false <- rows.is_empty() } else { _ -> Ok([]) };
+    let inputs = [{__SCOPE__: parent, input: row} | row <- rows];
+    storage.run[List[T]](connect, (connection) -> batch_selected[T](connection, inputs, projection, storage.events)).
+
+/** Ordered draft transformations and stored-record listeners for __MODEL__. */
+pub struct __MODEL__Creation {
+    #prepare: (Connection, __SCOPE_TYPE__, New__MODEL__) -> Result[New__MODEL__, Error],
+    #notify: (Connection, QueryEvents, __MODEL__Record, Bool) -> Result[Unit, Error],
+}.
+
+/** Build an immutable insert pipeline without opening a connection. */
+pub constructor __MODEL__Creation {
+    /** Start with no transformations or listeners. */
+    (): __MODEL__Creation -> __MODEL__Creation {
+        #prepare: (_connection: Connection, _scope: __SCOPE_TYPE__, draft: New__MODEL__) -> Ok(draft),
+        #notify: (_connection: Connection, _events: QueryEvents, _record: __MODEL__Record, _enabled: Bool) -> Ok(Unit)
+    }
+}.
+
+/** Append a typed transformation. Each callback sees the preceding result. */
+pub (hooks: __MODEL__Creation) prepare[Listener](listener: Creating[Listener, __SCOPE_TYPE__, New__MODEL__]): __MODEL__Creation ->
+    __MODEL__Creation {
+        #prepare: (connection: Connection, scope: __SCOPE_TYPE__, draft: New__MODEL__) ->
+            let invoke = hooks.#prepare;
+            when { Ok(next) <- invoke(connection, scope, draft); Ok(_) <- PostgresSessions.limit(connection) }
+            else { Err(reason) -> Err(reason) };
+            listener.creating(connection, scope, next),
+        #notify: hooks.#notify
+    }.
+
+/** Append a listener for returned records, before commit. */
+pub (hooks: __MODEL__Creation) listen[Listener](listener: Created[Listener, __MODEL__Record]): __MODEL__Creation ->
+    __MODEL__Creation {
+        #prepare: hooks.#prepare,
+        #notify: (connection: Connection, events: QueryEvents, record: __MODEL__Record, enabled: Bool) ->
+            let invoke = hooks.#notify;
+            when { Ok(_) <- invoke(connection, events, record, enabled) } else { Err(reason) -> Err(reason) };
+            when { true <- enabled } else { _ -> Ok(Unit) };
+            when { Ok(_) <- PostgresSessions.limit(connection) }
+            else { Err(reason) -> Err(reason) };
+            listener.created(connection, record)
+    }.
+
+/** Skip existing Created listeners on this copy. Keep draft preparation,
+ * dependent after_creating callbacks and listeners added to the copy later. */
+pub (hooks: __MODEL__Creation) without_listeners(): __MODEL__Creation ->
+    __MODEL__Creation {
+        #prepare: hooks.#prepare,
+        #notify: (connection: Connection, events: QueryEvents, record: __MODEL__Record, _enabled: Bool) ->
+            let invoke = hooks.#notify;
+            invoke(connection, events, record, false)
+    }.
+
+/** Append a stored-record callback in registration order. Use the supplied
+ * session for dependent writes before commit. Return an error to abort. */
+pub (hooks: __MODEL__Creation) after_creating(callback: (Session, __MODEL__Record) -> Result[Unit, Error]): __MODEL__Creation ->
+    __MODEL__Creation {
+        #prepare: hooks.#prepare,
+        #notify: (connection: Connection, events: QueryEvents, record: __MODEL__Record, enabled: Bool) ->
+            let invoke = hooks.#notify;
+            when { Ok(_) <- invoke(connection, events, record, enabled); Ok(_) <- PostgresSessions.limit(connection) }
+            else { Err(reason) -> Err(reason) };
+            callback(TransactionSession(connection).observing(events), record)
+    }.
+
+/** Restore input order after preparing each draft left to right. */
+ordered_drafts(rows: List[__MODEL__Insert], result: List[__MODEL__Insert]): List[__MODEL__Insert] ->
+    case rows {
+        [] -> result;
+        [row | rest] -> ordered_drafts(rest, [row | result])
+    }.
+
+/** Finish preparation before issuing any insert for this batch. */
+prepare_drafts(hooks: __MODEL__Creation, connection: Connection, rows: List[__MODEL__Insert],
+    result: List[__MODEL__Insert]): Result[List[__MODEL__Insert], Error] ->
+    when { [row | rest] <- rows } else { _ -> Ok(ordered_drafts(result, [])) };
+    let invoke = hooks.#prepare;
+    when { Ok(input) <- invoke(connection, row.__SCOPE__, row.input) } else { Err(reason) -> Err(reason) };
+    prepare_drafts(hooks, connection, rest, [{__SCOPE__: row.__SCOPE__, input: input} | result]).
+
+/** Deliver stored snapshots in the original draft order. */
+created_records(hooks: __MODEL__Creation, connection: Connection, events: QueryEvents, rows: List[__MODEL__Record]): Result[Unit, Error] ->
+    when { [row | rest] <- rows } else { _ -> Ok(Unit) };
+    let invoke = hooks.#notify;
+    when { Ok(_) <- invoke(connection, events, row, true) } else { Err(reason) -> Err(reason) };
+    created_records(hooks, connection, events, rest).
+
+/** Prepare all inputs, insert once and notify on the same transaction.
+ * Any failure rolls back the batch and callback writes, even in a borrowed session. */
+pub (hooks: __MODEL__Creation) create_many_in(storage: Session, rows: List[__MODEL__Insert]): Result[List[__MODEL__Record], Error] ->
+    hooks.create_graph(storage, rows, (_session: Session, _records: List[__MODEL__Record]) -> Ok(Unit)).
+
+/** Run dependent factory branches after insertion and before record listeners.
+ * The whole graph shares one transaction or caller savepoint. */
+(hooks: __MODEL__Creation) create_graph(storage: Session, rows: List[__MODEL__Insert],
+    children: (Session, List[__MODEL__Record]) -> Result[Unit, Error]): Result[List[__MODEL__Record], Error] ->
+    when { false <- rows.is_empty() } else { _ -> Ok([]) };
+    storage.atomic[List[__MODEL__Record]](connect, (connection) ->
+        hooks.insert_graph(storage, connection, rows, children)).
+
+/** Run one nonempty insert pipeline on the caller's atomic connection. */
+(hooks: __MODEL__Creation) insert_graph(storage: Session, connection: Connection, rows: List[__MODEL__Insert],
+    children: (Session, List[__MODEL__Record]) -> Result[Unit, Error]): Result[List[__MODEL__Record], Error] ->
+    when {
+        Ok(drafts) <- prepare_drafts(hooks, connection, rows, []);
+        Ok(_) <- PostgresSessions.limit(connection);
+        Ok(records) <- batch_records(connection, drafts, storage.events);
+        Ok(_) <- children(storage.borrow(connection), records);
+        Ok(_) <- created_records(hooks, connection, storage.events, records)
+    } else { Err(reason) -> Err(reason) };
+    Ok(records).
+
+/** Transform one input and notify listeners on its stored snapshot. */
+pub (hooks: __MODEL__Creation) create_in(storage: Session, scope: __SCOPE_TYPE__, draft: New__MODEL__): Result[__MODEL__Record, Error] ->
+    when { Ok([record]) <- hooks.create_many_in(storage, [{__SCOPE__: scope, input: draft}]) }
+    else { Err(reason) -> Err(reason); _ -> Err(Error(MissingInsert, "Expected one prepared record")) };
+    Ok(record).
+
+/** Retain comparison flags alongside the decoded locked snapshot. */
+type LockedRevision = {record: __MODEL__Record, row: Row}.
+
+/** Generated comparison descriptors contain only validated SQL identifiers. */
+comparison_columns(): List[ComparisonColumn] -> [__COMPARISON_COLUMNS__].
+
+/** Read the authorized current row under a transaction lock before any guard. */
+locked_revision(mapper: __MODEL__Mapper, key: __MODEL__Key, revision: Int,
+    fields: List[Assignment]): Result[LockedRevision, UpdateError] ->
+    when { true <- revision > 0 } else { _ -> Err(InvalidRevision) };
+    let plan = Changes.project(comparison_columns(), fields,
+        {sql: "SELECT __RETURNING__", params: [Json.encode(mapper.#scope), Json.encode(key.__KEY__)]});
+    let sql = plan.sql + " FROM public.__TABLE__ WHERE __SCOPE_COLUMN__ = $1 AND __KEY_COLUMN__ = $2 FOR UPDATE";
+    when { Ok(found) <- mapper.#events.one(mapper.#target, sql, plan.params) }
+    else { Err(reason) -> Err(reason) };
+    when { Some(row) <- found } else { _ -> Err(MissingRecord) };
+    when { Ok(record) <- decode(row) } else { Err(reason) -> Err(reason) };
+    when { true <- record.revision == revision } else { _ -> Err(RevisionConflict) };
+    Ok({record: record, row: row}).
+
+/** Delete exactly one matching revision. Guards see the locked snapshot.
+ * Missing and stale records skip both phases. Any error undoes hook writes. */
+pub delete_guarded(storage: Session, key: __MODEL__Key, revision: Int,
+    hooks: Deletion[__MODEL__Record]): Result[__MODEL__Record, UpdateError] ->
+    storage.guarded_edit[__MODEL__Record](connect, (connection) ->
+        let mapper = session_mapper(storage, connection, key.__SCOPE__);
+        when { Ok(locked) <- locked_revision(mapper, key, revision, []) } else { Err(reason) -> Err(reason) };
+        hooks.apply_one(connection, locked.record, () -> mapper.delete_record(key, revision))).
+
+/** A change covering all writable snapshot values. Identity, scope,
+ * revision, managed timestamps and read-only fields stay with the destination. */
+pub (snapshot: __MODEL__) replacement(): __MODEL__Change ->
+    __MODEL__Change { #fields: [__SAVE_FIELDS__], #increments: [] }.
+
+/** Ordered transformations and listeners for one optimistic update. */
+pub struct __MODEL__Update {
+    #prepare: (Connection, __MODEL__Record, __MODEL__Change) -> Result[__MODEL__Change, Error],
+    #notify: (Connection, __MODEL__Record, __MODEL__Record) -> Result[Unit, Error],
+}.
+
+/** Build a typed edit pipeline without opening a transaction. */
+pub constructor __MODEL__Update {
+    /** Start with no transformations or listeners. */
+    (): __MODEL__Update -> __MODEL__Update {
+        #prepare: (_connection: Connection, _record: __MODEL__Record, change: __MODEL__Change) -> Ok(change),
+        #notify: (_connection: Connection, _previous: __MODEL__Record, _saved: __MODEL__Record) -> Ok(Unit)
+    }
+}.
+
+/** Inspect the locked record and transform or reject the proposed change. */
+pub (hooks: __MODEL__Update) prepare[Listener](listener: Updating[Listener, __MODEL__Record, __MODEL__Change]): __MODEL__Update ->
+    __MODEL__Update {
+        #prepare: (connection: Connection, record: __MODEL__Record, change: __MODEL__Change) ->
+            let invoke = hooks.#prepare;
+            when { Ok(next) <- invoke(connection, record, change); Ok(_) <- PostgresSessions.limit(connection) }
+            else { Err(reason) -> Err(reason) };
+            listener.updating(connection, record, next),
+        #notify: hooks.#notify
+    }.
+
+/** Skip existing Updated listeners on this copy. Keep preparation and revision checks. */
+pub (hooks: __MODEL__Update) without_listeners(): __MODEL__Update ->
+    __MODEL__Update {
+        #prepare: hooks.#prepare,
+        #notify: (_connection: Connection, _previous: __MODEL__Record, _saved: __MODEL__Record) -> Ok(Unit)
+    }.
+
+/** Append a transactional listener for successful edits, in registration order. */
+pub (hooks: __MODEL__Update) listen[Listener](listener: Updated[Listener, __MODEL__Record]): __MODEL__Update ->
+    __MODEL__Update {
+        #prepare: hooks.#prepare,
+        #notify: (connection: Connection, previous: __MODEL__Record, saved: __MODEL__Record) ->
+            let invoke = hooks.#notify;
+            when { Ok(_) <- invoke(connection, previous, saved); Ok(_) <- PostgresSessions.limit(connection) }
+            else { Err(reason) -> Err(reason) };
+            listener.updated(connection, previous, saved)
+    }.
+
+/** Use the comparisons from the lock query before and after preparation. */
+different_fields(locked: LockedRevision, change: __MODEL__Change, full: Bool): Result[__MODEL__Change, Error] ->
+    when { false <- full } else { _ -> Ok(change) };
+    let stored = locked.record.value.replacement();
+    when { Ok(fields) <- Changes.pending(comparison_columns(), locked.row, change.#fields, stored.#fields, change.#increments) }
+    else { Err(reason) -> Err(reason) };
+    Ok(__MODEL__Change { #fields: fields, #increments: change.#increments }).
+
+/** A transformation cannot redirect a conditional update to another selector. */
+pub type __MODEL__ProtectedEdit.
+
+/** Reuse the lock query unless a preparer changed the value of a document or instant. */
+checked_revision(connection: Connection, mapper: __MODEL__Mapper, locked: LockedRevision,
+    pending: __MODEL__Change, next: __MODEL__Change, full: Bool): Result[LockedRevision, UpdateError] ->
+    when {
+        false <- full;
+        true <- Changes.needs_check(comparison_columns(), pending.#fields, next.#fields)
+    } else { _ -> Ok(locked) };
+    when { Ok(_) <- PostgresSessions.limit(connection) } else { Err(reason) -> Err(reason) };
+    locked_revision(mapper, locked.record.key, locked.record.revision, next.#fields).
+
+/** Run transformations against the current revision and notify only on a write. */
+prepared_update(hooks: __MODEL__Update, connection: Connection, mapper: __MODEL__Mapper, key: __MODEL__Key,
+    revision: Int, change: __MODEL__Change, full: Bool, protected_fields: List[Assignment]): Result[__MODEL__Record, UpdateError] ->
+    when { true <- revision < 9223372036854775807 } else { _ -> Err(InvalidRevision) };
+    let fields = if { full -> []; _ -> change.#fields };
+    when { Ok(locked) <- locked_revision(mapper, key, revision, fields) } else { Err(reason) -> Err(reason) };
+    let previous = locked.record;
+    when { Ok(pending) <- different_fields(locked, change, full) } else { Err(reason) -> Err(reason) };
+    when { false <- pending.#fields.is_empty() } else { _ -> Ok(previous) };
+    let prepare = hooks.#prepare;
+    when { Ok(next) <- prepare(connection, previous, pending) } else { Err(reason) -> Err(reason) };
+    when { [] <- [field | field <- next.#fields, item <- protected_fields, field.name == item.name] }
+    else { _ -> Err(Error(__MODEL__ProtectedEdit, "Update hook assigned a selected conflict field")) };
+    when { Ok(checked) <- checked_revision(connection, mapper, locked, pending, next, full) } else { Err(reason) -> Err(reason) };
+    when { Ok(edit) <- different_fields(checked, next, full) } else { Err(reason) -> Err(reason) };
+    when { false <- edit.#fields.is_empty() } else { _ -> Ok(previous) };
+    when { Ok(_) <- PostgresSessions.limit(connection) } else { Err(reason) -> Err(reason) };
+    when { Ok(saved) <- mapper.update_record(key, revision, edit) } else { Err(reason) -> Err(reason) };
+    let notify = hooks.#notify;
+    when { Ok(_) <- notify(connection, previous, saved) } else { Err(reason) -> Err(reason) };
+    Ok(saved).
+
+/** Apply changed fields at the expected revision. Identical values and
+ * empty edits preserve the revision and skip notification. */
+pub (hooks: __MODEL__Update) update_in(storage: Session, record: __MODEL__Record,
+    change: __MODEL__Change): Result[__MODEL__Record, UpdateError] ->
+    storage.guarded_edit[__MODEL__Record](connect, (connection) ->
+        prepared_update(hooks, connection, session_mapper(storage, connection, record.key.__SCOPE__),
+            record.key, record.revision, change, false, [])).
+
+/** Replace all writable values at the destination revision, including equal
+ * values. The source snapshot supplies no identity or managed columns. */
+pub (hooks: __MODEL__Update) save_in(storage: Session, record: __MODEL__Record,
+    snapshot: __MODEL__): Result[__MODEL__Record, UpdateError] ->
+    storage.guarded_edit[__MODEL__Record](connect, (connection) ->
+        prepared_update(hooks, connection, session_mapper(storage, connection, record.key.__SCOPE__),
+            record.key, record.revision, snapshot.replacement(), true, [])).
+
+/** Generated column names and the draft values for one scoped conflict target. */
+type ConflictKey = {columns: String, values: List[Assignment], changes: List[Assignment], unique: Bool}.
+
+/** The stored row and whether this call inserted it. */
+pub type __MODEL__Save = {record: __MODEL__Record, created: Bool}.
+
+/** Bind scope first. Break ties in primary key order for nonunique matches. */
+find_match(mapper: __MODEL__Mapper, key: ConflictKey): Result[Option[__MODEL__Record], Error] ->
+    let plan = bindings(key.values, {names: "", slots: "", edits: "", params: [Json.encode(mapper.#scope)]});
+    let comparison = if {
+        [field | field <- key.values, field.value.is_null()].is_empty() -> " = ";
+        _ -> " IS NOT DISTINCT FROM "
+    };
+    let sql = "SELECT __RETURNING__ FROM public.__TABLE__ WHERE (" + key.columns + ")" + comparison + "($1" + plan.slots + ") ORDER BY __KEY_COLUMN__ LIMIT 1";
+    case mapper.#events.one(mapper.#target, sql, plan.params) {
+        Err(reason) -> Err(reason);
+        Ok(None) -> Ok(None);
+        Ok(Some(row)) -> when { Ok(record) <- decode(row) } else { Err(reason) -> Err(reason) };
+            Ok(Some(record))
+    }.
+
+/** Use a named conflict target only for declared keys. A concurrent insert can be invisible in the
+ * first statement's snapshot, so the conflict read must be a new statement. */
+insert_if_missing(mapper: __MODEL__Mapper, key: ConflictKey, input: New__MODEL__): Result[__MODEL__Save, UpdateError] ->
+    let plan = bindings(input.#fields, {names: "", slots: "", edits: "", params: [Json.encode(mapper.#scope)]});
+    let target = if { key.unique -> " (" + key.columns + ")"; _ -> "" };
+    let sql = "INSERT INTO public.__TABLE__ (__SCOPE_COLUMN__" + plan.names
+        + ") VALUES ($1" + plan.slots + ") ON CONFLICT" + target + " DO NOTHING RETURNING __RETURNING__";
+    case mapper.#events.one(mapper.#target, sql, plan.params) {
+        Err(reason) -> Err(reason);
+        Ok(Some(row)) -> when { Ok(saved) <- decode(row) } else { Err(reason) -> Err(reason) };
+            Ok({record: saved, created: true});
+        Ok(None) -> case find_match(mapper, key) {
+            Err(reason) -> Err(reason);
+            Ok(None) -> if {
+                key.unique -> Err(MissingRecord);
+                _ -> Err(Error(__MODEL__MatchConflict, "Insert skipped without a matching record"))
+            };
+            Ok(Some(saved)) -> Ok({record: saved, created: false})
+        }
+    }.
+
+/** A preparer changed a field used to identify the requested record. */
+pub type __MODEL__MatchChanged.
+
+/** Only the inserting writer retains preparation writes and receives the stored snapshot. */
+attempt_creation(hooks: __MODEL__Creation, connection: Connection, mapper: __MODEL__Mapper,
+    input: New__MODEL__, key: ConflictKey): Result[__MODEL__Save, UpdateError] ->
+    let prepare = hooks.#prepare;
+    when { Ok(draft) <- prepare(connection, mapper.#scope, input) } else { Err(reason) -> Err(reason) };
+    let prepared = [field | requested <- key.values, field <- draft.#fields, field.name == requested.name];
+    when { true <- prepared == key.values }
+    else { _ -> Err(Error(__MODEL__MatchChanged, "Preparation changed the selected match fields")) };
+    when { Ok(_) <- PostgresSessions.limit(connection) } else { Err(reason) -> Err(reason) };
+    when { Ok(result) <- insert_if_missing(mapper, key, draft) } else { Err(reason) -> Err(reason) };
+    when { true <- result.created } else { _ -> Ok(result) };
+    let notify = hooks.#notify;
+    when { Ok(_) <- notify(connection, mapper.#events, result.record, true) } else { Err(reason) -> Err(reason) };
+    Ok(result).
+
+/** Skip preparation on a hit. On a simultaneous miss, discard the losing
+ * attempt's side effects before returning the conflicting record. */
+find_selected(hooks: __MODEL__Creation, connection: Connection, mapper: __MODEL__Mapper,
+    input: New__MODEL__, key: ConflictKey): Result[__MODEL__Save, UpdateError] ->
+    case find_match(mapper, key) {
+        Err(reason) -> Err(reason);
+        Ok(Some(saved)) -> Ok({record: saved, created: false});
+        Ok(None) -> PostgresSessions.tentative_insert[__MODEL__Save](connection,
+            (active) -> attempt_creation(hooks, active, mapper, input, key),
+            (result) -> result.created)
+    }.
+
+/** Share optimistic edits and protection of match fields across both selectors. */
+update_selected(storage: Session, parent: __SCOPE_TYPE__, input: New__MODEL__, key: ConflictKey,
+    hooks: __MODEL__Creation, updates: __MODEL__Update): Result[__MODEL__Save, UpdateError] ->
+    storage.guarded_edit[__MODEL__Save](connect, (connection) ->
+        let mapper = session_mapper(storage, connection, parent);
+        when { Ok(result) <- find_selected(hooks, connection, mapper, input, key) } else { Err(reason) -> Err(reason) };
+        when { false <- result.created } else { _ -> Ok(result) };
+        when { false <- key.changes.is_empty() } else { _ -> Ok(result) };
+        let change = __MODEL__Change { #fields: key.changes, #increments: [] };
+        when { Ok(saved) <- prepared_update(updates, connection, mapper, result.record.key,
+            result.record.revision, change, false, key.values) } else { Err(reason) -> Err(reason) };
+        Ok({record: saved, created: false})).
+
+/** A conditional lookup needs at least one field and every selected value. */
+pub type __MODEL__MissingMatch.
+
+/** PostgreSQL skipped an insert and a fresh lookup found no matching record. */
+pub type __MODEL__MatchConflict.
+
+/** A set of draft fields for an equality lookup within one authorized scope.
+ * A match does not imply database uniqueness. Concurrent misses can both insert. */
+pub struct __MODEL__Match { #names: List[String] }.
+
+/** Select match fields independently of the database's upsert targets. */
+pub constructor __MODEL__Match {
+    /** Select at least one field before using the match. */
+    (): __MODEL__Match -> __MODEL__Match { #names: [] }
+}.
+
+/** Keep repeated selectors idempotent and preserve the original order. */
+select_match(selection: __MODEL__Match, name: String): __MODEL__Match ->
+    case [item | item <- selection.#names, item == name] {
+        [] -> __MODEL__Match { #names: selection.#names.concat([name]) };
+        _ -> selection
+    }.
+__MATCH_SELECTORS__
+/** Collect explicitly supplied values, including nulls. Never edit the key or a match field. */
+selected_fields(selection: __MODEL__Match, input: New__MODEL__): Result[ConflictKey, Error] ->
+    let values = [field | name <- selection.#names, field <- input.#fields, field.name == name];
+    when { false <- values.is_empty(); true <- values.length() == selection.#names.length() }
+    else { _ -> Err(Error(__MODEL__MissingMatch, "Supply each selected match field")) };
+    let changes = [field | field <- input.#fields, field.name != "__KEY__",
+        [name | name <- selection.#names, name == field.name] == []];
+    let columns = String.join(["__SCOPE_COLUMN__" | [__MATCH_COLUMN__ | field <- values]], ", ");
+    Ok({columns: columns, values: values, changes: changes, unique: false}).
+
+/** Return the first scoped match by primary key or prepare and insert the draft.
+ * Back the selection with a unique constraint when concurrent writers must agree. */
+pub (selection: __MODEL__Match) find_or_create(storage: Session, parent: __SCOPE_TYPE__, input: New__MODEL__,
+    creation: __MODEL__Creation): Result[__MODEL__Save, UpdateError] ->
+    when { Ok(key) <- selected_fields(selection, input) } else { Err(reason) -> Err(reason) };
+    storage.atomic_edit[__MODEL__Save](connect, (connection) ->
+        find_selected(creation, connection, session_mapper(storage, connection, parent), input, key)).
+
+/** Update supplied nonmatching fields at the observed revision or insert on a miss.
+ * The first scoped primary key wins a tie. Only the applicable pipeline runs. */
+pub (selection: __MODEL__Match) update_or_create(storage: Session, parent: __SCOPE_TYPE__, input: New__MODEL__,
+    creation: __MODEL__Creation, updates: __MODEL__Update): Result[__MODEL__Save, UpdateError] ->
+    when { Ok(key) <- selected_fields(selection, input) } else { Err(reason) -> Err(reason) };
+    update_selected(storage, parent, input, key, creation, updates).
+
+/** Find or insert with no callbacks. Concurrent misses need a unique constraint to converge. */
+pub (selection: __MODEL__Match) find_or_create(storage: Session, parent: __SCOPE_TYPE__, input: New__MODEL__): Result[__MODEL__Save, UpdateError] ->
+    selection.find_or_create(storage, parent, input, __MODEL__Creation()).
+
+/** Update the first scoped match or insert with no callbacks. */
+pub (selection: __MODEL__Match) update_or_create(storage: Session, parent: __SCOPE_TYPE__, input: New__MODEL__): Result[__MODEL__Save, UpdateError] ->
+    selection.update_or_create(storage, parent, input, __MODEL__Creation(), __MODEL__Update()).

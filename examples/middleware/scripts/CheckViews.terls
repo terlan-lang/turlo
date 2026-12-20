@@ -1,0 +1,25 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.Some.
+import std.http.Router.
+import std.io.Console.println.
+import middleware.Views.
+import turlo.testing.Testing.Browser.
+
+let client = Browser(Router().get("/welcome", Views.greeting));
+let page = client.get("/welcome?name=%3Cb%3EA%26B%3C%2Fb%3E").response;
+assert(page.status_code() == 200);
+assert(page.content_type() == "text/html; charset=utf-8");
+assert(case page.body_text() {
+    Some(html) -> html.contains("<title>Welcome</title>")
+        and not html.contains("</meta>")
+        and html.contains("content=\"&lt;b&gt;A&amp;B&lt;/b&gt;\"")
+        and html.contains("<main><h1>Welcome</h1><p>&lt;b&gt;A&amp;B&lt;&#47;b&gt;</p>");
+    _ -> false
+});
+let quoted = client.get("/welcome?name=%22Ada%22").response;
+assert(case quoted.body_text() {
+    Some(html) -> html.contains("content=\"&quot;Ada&quot;\"");
+    _ -> false
+});
+assert(client.get("/welcome").status(422));
+println("Terlan layout, child markup, metadata and escaped request values passed").

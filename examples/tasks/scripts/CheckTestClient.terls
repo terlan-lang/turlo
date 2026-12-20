@@ -1,0 +1,62 @@
+#!/usr/bin/env -S terlc run
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.core.{Error, String}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.http.{Request, Response}.
+import std.io.Console.println.
+import tasks.Configuration.
+import tasks.Http.
+import tasks.Store.
+import turlo.testing.TestClient.TestClient.
+
+type FakeStorageFailure.
+
+matches(response: Response, status: Int, body: String): Bool ->
+    response.status_code() == status and response.body_text() == Some(body).
+
+let alpha = Configuration.parse(Some(Hash.sha256("alpha-token")), Some("alpha"), None);
+let beta = Configuration.parse(Some(Hash.sha256("beta-token")), Some("beta"), None);
+let first = TestClient(Http.router_with(alpha, (project, title) -> if {
+    project == "alpha" and title == "First task" -> Ok(41);
+    _ -> Err(Error(FakeStorageFailure, "Unexpected write arguments"))
+}, Store.reader(None)));
+let second = TestClient(Http.router_with(beta, (project, title) -> if {
+    project == "beta" and title == "Second task" -> Ok(72);
+    _ -> Err(Error(FakeStorageFailure, "Unexpected write arguments"))
+}, Store.reader(None)));
+let alpha_request = Request(method = "POST", path = "/projects/alpha/tasks",
+    headers = [{"authorization", "Bearer alpha-token"}], body = "{\"title\":\"  First task  \"}");
+let beta_request = Request(method = "POST", path = "/projects/beta/tasks",
+    headers = [{"authorization", "Bearer beta-token"}], body = "{\"title\":\"Second task\"}");
+let alpha_body = Json.encode({id: 41, project: "alpha", title: "First task"}).to_string();
+assert(matches(first.send(alpha_request), 201, alpha_body));
+assert(matches(second.send(beta_request), 201,
+    Json.encode({id: 72, project: "beta", title: "Second task"}).to_string()));
+assert(matches(first.send(alpha_request), 201, alpha_body));
+
+// Every call to this fake returns 503. Earlier pipeline failures must retain
+// their own status and body, even when the submitted JSON is malformed.
+let unavailable = TestClient(Http.router_with(alpha, (project, title) ->
+    Err(Error(FakeStorageFailure, "Private database failure detail")), Store.reader(None)));
+assert(matches(unavailable.send(alpha_request), 503,
+    Json.encode({error: "storage_unavailable"}).to_string()));
+let denied = unavailable.send(Request(method = "POST", path = "/projects/alpha/tasks", body = "{"));
+assert(matches(denied, 401, Json.encode({error: "unauthenticated"}).to_string()));
+assert(denied.header_values("www-authenticate") == ["Bearer"]);
+assert(matches(unavailable.send(beta_request), 401,
+    Json.encode({error: "unauthenticated"}).to_string()));
+assert(matches(unavailable.send(Request(method = "POST", path = "/projects/beta/tasks",
+    headers = [{"authorization", "Bearer alpha-token"}], body = "{")), 403,
+    Json.encode({error: "forbidden"}).to_string()));
+assert(matches(unavailable.send(Request(method = "POST", path = "/projects/alpha/tasks",
+    headers = [{"authorization", "Bearer alpha-token"}], body = "{")), 400,
+    Json.encode({error: "malformed_json"}).to_string()));
+assert(matches(unavailable.send(Request(method = "POST", path = "/projects/alpha/tasks",
+    headers = [{"authorization", "Bearer alpha-token"}], body = "{}")), 422,
+    Json.encode({error: "missing_field", field: "title"}).to_string()));
+assert(matches(unavailable.send(Request(method = "POST", path = "/projects/alpha/tasks",
+    headers = [{"authorization", "Bearer alpha-token"}], body = "{\"title\":\" \"}")), 422,
+    Json.encode({error: "blank_field", field: "title"}).to_string()));
+println("In-process task writes, isolated storage fakes, authorization, validation, and failure responses passed").

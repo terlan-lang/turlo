@@ -1,0 +1,66 @@
+/** Share required text field rules between runtime decoding and OpenAPI descriptions. */
+module turlo.validation.Fields.
+
+import std.core.{Result, String}.
+import std.collections.List.
+import std.core.Result.{Err, Ok}.
+import std.data.Json.
+import turlo.validation.Input.{BlankField, ExpectedObject, ExpectedString, InputError, MalformedJson, MissingField, NullField, error_body, required_text}.
+import turlo.http.OpenApi.
+import turlo.validation.Validation.{Nonblank, ValueRule}.
+
+/** A required JSON string property identified by name. At least one character must survive
+ * whitespace trimming.
+ */
+pub struct NonblankText {
+    name: String,
+}.
+
+/** Read the named property and preserve its original text. Report missing, null, wrong-type
+ * and blank values separately.
+ */
+pub (field: NonblankText) read(body: Json): Result[String, InputError] ->
+    let rule = Nonblank;
+    case required_text(body, field.name) {
+        Err(error) -> Err(error);
+        Ok(text) ->
+            if {
+                rule.violations(text).is_empty() -> Ok(text);
+                _ -> Err(BlankField(field.name))
+            }
+    }.
+
+/** Describe a required string property using the same Unicode whitespace ranges as the
+ * runtime nonblank rule.
+ */
+pub (field: NonblankText) property_schema(): Json ->
+    // Explicit Unicode White_Space ranges match the VM's String.trim().
+    let pattern = "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]";
+    OpenApi.typed("string").put("pattern", pattern).
+
+/** Require this property in a JSON object. */
+pub (field: NonblankText) object_schema(): Json ->
+    OpenApi.object_schema(Json.object().put(field.name, field.property_schema()), [field.name]).
+
+/** Describe each exact failure body separately. Clients can narrow on the error code
+ * and know which failures include the field name. Only well-formed JSON reaches this step.
+ */
+pub (field: NonblankText) error_schema(): Json ->
+    let bodies = [
+        error_body(ExpectedObject),
+        error_body(MissingField(field.name)),
+        error_body(NullField(field.name)),
+        error_body(ExpectedString(field.name)),
+        error_body(BlankField(field.name)),
+    ];
+    OpenApi.object_schema(
+        Json.encode({error: OpenApi.typed("string"), field: OpenApi.string_enum([field.name])}),
+        ["error"],
+    ).put("oneOf", [Json.object().put("const", body) | body <- bodies]).
+
+/** Describe the 400 malformed JSON and 422 invalid field responses for this property. */
+pub (field: NonblankText) error_responses(): Json ->
+    let malformed = OpenApi.typed("object").put("const", error_body(MalformedJson));
+    Json.object()
+        .put("400", OpenApi.response("Malformed JSON", malformed))
+        .put("422", OpenApi.response("Invalid input", field.error_schema())).

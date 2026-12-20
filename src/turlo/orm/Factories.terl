@@ -1,0 +1,673 @@
+/** Sequence-driven values and explicit batch persistence for seeds and tests. */
+module turlo.orm.Factories.
+
+import std.collections.List.
+import std.core.String.
+import std.random.Random.
+import std.random.Random.Generator.
+import std.core.{Error, Int, Result, Unit}.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.vm.{Message, Process}.
+import std.vm.Process.Process.
+import turlo.runtime.Tasks.Parallel.
+import turlo.runtime.Work.Budget.
+
+/** A deterministic source of values indexed by positive sequence numbers. Building values
+ * requires no persistence.
+ */
+pub trait ValueFactory[Provider, Value] {
+    /** Build the value for one sequence number. The same factory can serve independent batches
+     * with different starting positions.
+     */
+    (provider: Provider) build(sequence: Int): Value.
+}.
+
+/** Persist a complete batch through an application provider. The provider chooses
+ * transaction boundaries and the representation returned to callers.
+ */
+pub trait BatchWriter[Provider, Value, Stored] {
+    /** Store the supplied nonempty list and return the stored results or an error. Implement
+     * atomicity here if the batch must succeed as a unit.
+     */
+    (provider: Provider) persist_batch(values: List[Value]): Result[List[Stored], Error].
+}.
+
+/** A batch size, group width or code length is outside zero through 1000. */
+pub type InvalidCount.
+/** A fixture code requires at least one character in its alphabet. */
+pub type EmptyAlphabet.
+/** The first sequence number must be positive, including for an empty batch. */
+pub type InvalidStart.
+/** The last sequence number would exceed the integer range. */
+pub type SequenceOverflow.
+/** The lower bound of a numeric provider exceeds its upper bound. */
+pub type InvalidRange.
+/** A requested sequence position has no remaining distinct sample. */
+pub type UniqueExhausted.
+/** Seeded providers require a nonnegative Terlan random seed. */
+pub type InvalidSeed.
+/** Decimal scale must be between zero and eighteen inclusive. */
+pub type InvalidScale.
+/** A whole-number endpoint would exceed Int after applying the decimal scale. */
+pub type ScaleOverflow.
+/** Invalid batch or provider configuration. */
+pub type FactoryError = InvalidCount | InvalidStart | SequenceOverflow | InvalidRange | UniqueExhausted | InvalidSeed | InvalidScale | ScaleOverflow | EmptyAlphabet.
+
+/** A direct insert could not write every supplied draft. The
+ * generated writer rolls back the batch and reports this database error code. */
+pub type IncompleteBatch.
+
+/** A batch of up to 1000 values numbered consecutively from a positive start. Zero count
+ * produces an empty list.
+ */
+pub struct FactoryBatch { count: Int, start: Int }.
+/** Specify how many values to produce and the sequence number for the first value. */
+pub constructor FactoryBatch {
+    /** Default to one value starting at sequence one. Validation occurs when making or creating
+     * the batch.
+     */
+    (count: Int = 1, start: Int = 1): FactoryBatch -> FactoryBatch {count: count, start: start}
+}.
+
+/** Check the count, start and final sequence number before invoking a provider. */
+validate(batch: FactoryBatch): Result[Int, FactoryError] ->
+    if {
+        batch.count < 0 or batch.count > 1000 -> Err(InvalidCount);
+        batch.start <= 0 -> Err(InvalidStart);
+        batch.count == 0 -> Ok(0);
+        _ -> case batch.start.checked_add(batch.count - 1) {
+            None -> Err(SequenceOverflow);
+            Some(last) -> Ok(last)
+        }
+    }.
+
+/** Build consecutive values in sequence order without incrementing past the last item. */
+build_values[Provider, Value](provider: ValueFactory[Provider, Value], sequence: Int, remaining: Int): List[Value] ->
+    if {
+        remaining == 0 -> [];
+        remaining == 1 -> [provider.build(sequence)];
+        _ -> [provider.build(sequence) | build_values(provider, sequence + 1, remaining - 1)]
+    }.
+
+/** Validate the sequence and build the requested values in memory. An invalid batch returns
+ * FactoryError before invoking the factory.
+ */
+pub (batch: FactoryBatch) make[Provider, Value](provider: ValueFactory[Provider, Value]): Result[List[Value], FactoryError] ->
+    when { Ok(_) <- validate(batch) } else { Err(error) -> Err(error) };
+    Ok(build_values(provider, batch.start, batch.count)).
+
+/** Build the values and persist a nonempty batch with one writer call. Return an empty list
+ * without a write for zero count. Propagate configuration and storage errors separately.
+ */
+pub (batch: FactoryBatch) create[Source, Writer, Value, Stored](
+    factory: ValueFactory[Source, Value],
+    writer: BatchWriter[Writer, Value, Stored],
+): Result[List[Stored], FactoryError | Error] ->
+    case batch.make(factory) {
+        Err(error) -> Err(error);
+        Ok([]) -> Ok([]);
+        Ok(values) -> case writer.persist_batch(values) {
+            Err(error) -> Err(error);
+            Ok(stored) -> Ok(stored)
+        }
+    }.
+
+/** A reproducible fixture sequence with application-defined settings.
+ * Pass the returned remainder to the next consumer. Reusing an earlier
+ * value deliberately replays that part of the sequence. */
+pub struct Fixtures[P] { provider: P, seed: Int, #used: Int }.
+
+/** Start a new sequence for a test or seed run. */
+pub constructor Fixtures[P] {
+    /** Supply the provider and a nonnegative random seed. */
+    (provider: P, seed: Int = 0): Fixtures[P] ->
+        Fixtures { provider: provider, seed: seed, #used: 0 }
+}.
+
+/** Substitute application settings without restarting the sequence.
+ * Use the same unique domain in both providers for distinct values. */
+pub (samples: Fixtures[P]) with_provider[P, Q](provider: Q): Fixtures[Q] ->
+    Fixtures { provider: provider, seed: samples.seed, #used: samples.#used }.
+
+/** A deterministic source of sample values for one factory row. The batch
+ * supplies a positive sequence. No global random generator or clock is used. */
+pub struct Fake { sequence: Int }.
+
+/** Format a stable scoped identifier or label using an application prefix. */
+pub (fake: Fake) numbered(prefix: String): String ->
+    prefix + fake.sequence.to_string().
+
+/** Generate a distinct address under the reserved example.test domain. */
+pub (fake: Fake) email(prefix: String = "user"): String ->
+    fake.numbered(prefix) + "@example.test".
+
+/** Cycle through the supplied values in order. The required first choice
+ * makes an empty choice list impossible. */
+pub (fake: Fake) choose[T](first: T, others: List[T]): T ->
+    let offset = if { fake.sequence < 1 -> 0; _ -> (fake.sequence - 1) rem (others.length() + 1) };
+    choice_at(first, others, offset).
+
+/** Resolve a choice without indexing past the last element. */
+choice_at[T](first: T, others: List[T], offset: Int): T ->
+    when { true <- offset > 0; [next | rest] <- others } else { _ -> first };
+    choice_at(next, rest, offset - 1).
+
+/** A reusable row definition with immutable, composable state transformations. */
+pub struct Factory[T] { #row: (Fake, Int) -> Result[T, FactoryError], #check: (Int) -> Result[Unit, FactoryError], #states: List[(T) -> T],
+    #sequences: List[(Fake, T, Int) -> T], #making: List[(T) -> T] }.
+
+/** Define a factory with a single function returning a draft for each row. */
+pub constructor Factory[T] {
+    /** Start with no state transformations. */
+    (row: (Fake) -> T): Factory[T] ->
+        provider[T]((fake: Fake, index: Int) -> Ok(row(fake)), (_last: Int) -> Ok(Unit))
+}.
+
+/** Reject an invalid application configuration before building any drafts.
+ * Preserve the source checks when valid. Empty batches still succeed. */
+pub (factory: Factory[T]) requiring(valid: Bool, reason: FactoryError): Factory[T] ->
+    if { valid -> factory; _ -> failed[T](reason) }.
+
+/** Preserve the source's preflight check when mapping samples into drafts. */
+provider[T](row: (Fake, Int) -> Result[T, FactoryError], check: (Int) -> Result[Unit, FactoryError]): Factory[T] ->
+    Factory { #row: row, #check: check, #states: List[(T) -> T](),
+        #sequences: List[(Fake, T, Int) -> T](), #making: List[(T) -> T]() }.
+
+/** Apply a named function or inline transformation after the previous states.
+ * The original factory remains unchanged. */
+pub (factory: Factory[T]) state[T](change: (T) -> T): Factory[T] ->
+    Factory { #row: factory.#row, #check: factory.#check, #states: factory.#states.concat([change]),
+        #sequences: factory.#sequences, #making: factory.#making }.
+
+/** Vary a draft after all states. Each callback receives the row's Fake,
+ * the current draft and a zero-based index that resets for every batch. */
+pub (factory: Factory[T]) sequence[T](change: (Fake, T, Int) -> T): Factory[T] ->
+    Factory { #row: factory.#row, #check: factory.#check, #states: factory.#states,
+        #sequences: factory.#sequences.concat([change]), #making: factory.#making }.
+
+/** Finalize each draft after states and sequences, in registration order.
+ * Runs for both drafts and insert, before the batch reaches the writer. */
+pub (factory: Factory[T]) after_making[T](change: (T) -> T): Factory[T] ->
+    Factory { #row: factory.#row, #check: factory.#check, #states: factory.#states,
+        #sequences: factory.#sequences, #making: factory.#making.concat([change]) }.
+
+/** Keep the same row context and index throughout one chain of callbacks. */
+vary[T](fake: Fake, value: T, index: Int, changes: List[(Fake, T, Int) -> T]): T ->
+    case changes {
+        [] -> value;
+        [change | rest] -> vary[T](fake, change(fake, value, index), index, rest)
+    }.
+
+/** Apply transformations in declaration order. */
+transform[T](value: T, states: List[(T) -> T]): T ->
+    case states {
+        [] -> value;
+        [change | rest] -> transform[T](change(value), rest)
+    }.
+
+/** Complete one value before any transformation into a different draft type. */
+draft_value[T](factory: Factory[T], fake: Fake, index: Int): Result[T, FactoryError] ->
+    let row = factory.#row;
+    when { Ok(value) <- row(fake, index) } else { Err(reason) -> Err(reason) };
+    let initial = transform[T](value, factory.#states);
+    let varied = vary[T](fake, initial, index, factory.#sequences);
+    Ok(transform[T](varied, factory.#making)).
+
+/** Convert completed samples into a typed factory, retaining sequence numbers,
+ * batch indices and exhaustion checks. Uniqueness applies to source samples. */
+pub (factory: Factory[T]) map[U](convert: (Fake, T) -> U): Factory[U] ->
+    provider[U]((fake: Fake, index: Int) ->
+        when { Ok(value) <- draft_value[T](factory, fake, index) } else { Err(reason) -> Err(reason) };
+        Ok(convert(fake, value)), factory.#check).
+
+/** Combine two independent providers at the same absolute position. Both
+ * preflight checks run before any callbacks. Each side completes its own
+ * states, sequences and finalizers before the row is assembled. */
+pub (left: Factory[T]) combine[U, V](right: Factory[U], build: (Fake, T, U) -> V): Factory[V] ->
+    let check_left = left.#check;
+    let check_right = right.#check;
+    provider[V]((fake: Fake, index: Int) ->
+        when {
+            Ok(a) <- draft_value[T](left, fake, index);
+            Ok(b) <- draft_value[U](right, fake, index)
+        } else { Err(reason) -> Err(reason) };
+        Ok(build(fake, a, b)),
+        (last: Int) ->
+            when { Ok(_) <- check_left(last) } else { Err(reason) -> Err(reason) };
+            check_right(last)).
+
+/** Build drafts without incrementing past the final sequence number. */
+draft_rows[T](factory: Factory[T], start: Int, count: Int, index: Int): Result[List[T], FactoryError] ->
+    when { Ok(value) <- draft_value[T](factory, Fake(sequence = start), index) }
+    else { Err(reason) -> Err(reason) };
+    when { true <- count > 1 } else { _ -> Ok([value]) };
+    when { Ok(rest) <- draft_rows[T](factory, start + 1, count - 1, index + 1) }
+    else { Err(reason) -> Err(reason) };
+    Ok([value | rest]).
+
+/** Generate consecutive drafts using the same bounds as FactoryBatch. */
+pub (factory: Factory[T]) drafts[T](count: Int = 1, start: Int = 1): Result[List[T], FactoryError] ->
+    when { Ok(last) <- validate(FactoryBatch(count, start)) } else { Err(error) -> Err(error) };
+    when { false <- count == 0 } else { _ -> Ok([]) };
+    let check = factory.#check;
+    when { Ok(_) <- check(last) } else { Err(reason) -> Err(reason) };
+    draft_rows[T](factory, start, count, 0).
+
+/** Generate a batch from the current provider and seed. Count validation
+ * precedes provider construction. An empty request uses no positions.
+ * The returned remainder advances only after the complete batch succeeds. */
+pub (samples: Fixtures[P]) take[P, T](build: (P, Int) -> Factory[T], count: Int = 1):
+    Result[{values: List[T], rest: Fixtures[P]}, FactoryError] ->
+    when { Ok(_) <- validate(FactoryBatch(count)) } else { Err(reason) -> Err(reason) };
+    when { true <- count > 0 } else { _ -> Ok({values: [], rest: samples}) };
+    when { true <- samples.seed >= 0 } else { _ -> Err(InvalidSeed) };
+    when { Some(last) <- samples.#used.checked_add(count) } else { _ -> Err(SequenceOverflow) };
+    let factory = build(samples.provider, samples.seed);
+    when { Ok(values) <- factory.drafts(count, samples.#used + 1) } else { Err(reason) -> Err(reason) };
+    let rest = Fixtures { provider: samples.provider, seed: samples.seed, #used: last };
+    Ok({values: values, rest: rest}).
+
+/** Only sequence positions cross the coordinator mailbox. An equal start
+ * and end requests the final position after all workers have returned. */
+struct Claim { before: Int, limit: Int, reply: Process[Position] }.
+
+/** The position before a claim. A stale claimant retries from here. */
+struct Position { used: Int }.
+
+/** Accept a checked range only if no other worker claimed it first. */
+allocate(used: Int): Unit ->
+    let request = Message.unwrap[Claim](Process.receive[Claim]());
+    _ <- Process.send[Position](request.reply, Message.wrap[Position](Position(used = used)));
+    if {
+        request.before == request.limit -> Unit;
+        request.before == used -> allocate(request.limit);
+        _ -> allocate(used)
+    }.
+
+/** VM entry for one parallel fixture run. Positions are relative to
+ * the starting sequence so the first claim never needs initialization. */
+pub spawn_27852(): Unit -> allocate(0).
+
+/** Submit one claim from a worker with a dedicated task mailbox. */
+claim(owner: Process[Claim], before: Int, limit: Int): Int ->
+    let message = Claim(before = before, limit = limit, reply = Process.current[Position]());
+    _ <- Process.send[Claim](owner, Message.wrap[Claim](message));
+    let position = Message.unwrap[Position](Process.receive[Position]());
+    position.used.
+
+/** A worker's view of one shared sequence. Use only inside the parallel
+ * callback. Each accepted batch owns a contiguous range of positions. */
+pub struct SharedFixtures[P] { #samples: Fixtures[P], #owner: Process[Claim] }.
+
+/** Change this worker's settings while retaining the shared position. */
+pub (shared: SharedFixtures[P]) using[P, Q](provider: Q): SharedFixtures[Q] ->
+    SharedFixtures { #samples: shared.#samples.with_provider(provider), #owner: shared.#owner }.
+
+/** Check finite domains locally before reserving positions. Contention
+ * repeats the bounds check without invoking row callbacks twice. */
+reserve(owner: Process[Claim], offset: Int, before: Int, count: Int,
+    check: (Int) -> Result[Unit, FactoryError]): Result[Int, FactoryError] ->
+    when { Some(limit) <- before.checked_add(count); Some(last) <- offset.checked_add(limit) }
+    else { _ -> Err(SequenceOverflow) };
+    when { Ok(_) <- check(last) } else { Err(reason) -> Err(reason) };
+    let current = claim(owner, before, limit);
+    if {
+        current == before -> Ok(last - count + 1);
+        _ -> reserve(owner, offset, current, count, check)
+    }.
+
+/** Draw a batch from the workers' common sequence. Empty requests and
+ * rejected preflight checks consume no positions. The worker owns the
+ * entire reservation once accepted, even if later work fails. */
+pub (shared: SharedFixtures[P]) draw[P, T](build: (P, Int) -> Factory[T], count: Int = 1):
+    Result[List[T], FactoryError] ->
+    when { Ok(_) <- validate(FactoryBatch(count)) } else { Err(reason) -> Err(reason) };
+    when { true <- count > 0 } else { _ -> Ok([]) };
+    let samples = shared.#samples;
+    when { true <- samples.seed >= 0 } else { _ -> Err(InvalidSeed) };
+    let factory = build(samples.provider, samples.seed);
+    when { Ok(start) <- reserve(shared.#owner, samples.#used, 0, count, factory.#check) }
+    else { Err(reason) -> Err(reason) };
+    draft_rows[T](factory, start, count, 0).
+
+/** Run independent consumers with a common sequence and return their
+ * results in input order plus the unused tail. Reservation order follows
+ * demand. Keep the shared handle inside the callback and await all draws
+ * before returning. A task failure cancels the run without undoing I/O. */
+pub (samples: Fixtures[P]) parallel[P, A, B](workers: Parallel, inputs: List[A], budget: Budget,
+    work: (SharedFixtures[P], A, Budget) -> Result[B, Error]):
+    Result[{values: List[B], rest: Fixtures[P]}, Error] ->
+    let owner = Process.entry[Claim](27852).spawn();
+    let shared = SharedFixtures { #samples: samples, #owner: owner };
+    let result = workers.map[A, B](inputs, budget, (item: A, current: Budget) -> work(shared, item, current));
+    when { Ok(values) <- result } else { Err(reason) -> _ <- Process.cancel[Claim](owner); Err(reason) };
+    let used = claim(owner, 0, 0);
+    let rest = Fixtures { provider: samples.provider, seed: samples.seed, #used: samples.#used + used };
+    Ok({values: values, rest: rest}).
+
+/** Join consecutive samples into a single string per output row. Zero
+ * produces empty strings without consuming the source. Each group starts
+ * a new batch-local index while absolute source positions keep advancing. */
+pub (source: Factory[String]) join(count: Int, separator: String = " "): Factory[String] ->
+    when { true <- count >= 0 and count <= 1000 } else { _ -> failed[String](InvalidCount) };
+    join_groups(source, count, separator, Factory((fake: Fake) -> count)).
+
+/** Draw a group size from the inclusive range for each output position.
+ * Reserve the maximum width per group so restarts need no earlier draws.
+ * A bounded source must cover every reserved position. Only selected
+ * positions run source callbacks. */
+pub (source: Factory[String]) join(lengths: Numbers, seed: Int, separator: String = " "): Factory[String] ->
+    when { true <- lengths.low <= lengths.high } else { _ -> failed[String](InvalidRange) };
+    when { true <- lengths.low >= 0 and lengths.high <= 1000 } else { _ -> failed[String](InvalidCount) };
+    join_groups(source, lengths.high, separator, lengths.sample(seed)).
+
+/** Validate the entire reservation before reading the first group. */
+join_groups(source: Factory[String], width: Int, separator: String, sizes: Factory[Int]): Factory[String] ->
+    let check_sizes = sizes.#check;
+    let check_words = source.#check;
+    provider[String]((fake: Fake, index: Int) ->
+        when { Ok(count) <- draft_value[Int](sizes, fake, index) } else { Err(reason) -> Err(reason) };
+        when { true <- count > 0 } else { _ -> Ok("") };
+        let start = (fake.sequence - 1) * width + 1;
+        when { Ok(values) <- draft_rows[String](source, start, count, 0) }
+        else { Err(reason) -> Err(reason) };
+        Ok(String.join(values, separator)),
+        (last: Int) ->
+            when { Ok(_) <- check_sizes(last) } else { Err(reason) -> Err(reason) };
+            when { true <- width > 0 } else { _ -> Ok(Unit) };
+            when { Some(end) <- last.checked_mul(width) } else { _ -> Err(SequenceOverflow) };
+            check_words(end)).
+
+/** A reusable nonempty sequence of application-supplied sample values. */
+pub struct Choices[T] { #first: T, #others: List[T] }.
+
+/** Supply at least one value. The first position is sequence one. */
+pub constructor Choices[T] {
+    /** Preserve duplicates for weighted cycles. */
+    (first: T, ...others: T): Choices[T] -> Choices { #first: first, #others: others }
+}.
+
+/** Append a list of application values while retaining a nonempty selection. */
+pub (choices: Choices[T]) including[T](values: List[T]): Choices[T] ->
+    Choices { #first: choices.#first, #others: choices.#others.concat(values) }.
+
+/** Cycle through every entry, including repeats, in declaration order. */
+pub (choices: Choices[T]) cycle(): Factory[T] ->
+    Factory((fake: Fake) -> fake.choose(choices.#first, choices.#others)).
+
+/** Sample with replacement. Each occurrence has equal weight. Reusing
+ * the seed and sequence reproduces the same selection on this runtime. */
+pub (choices: Choices[T]) sample(seed: Int): Factory[T] ->
+    Numbers(0, choices.#others.length()).sample(seed)
+        .map((fake: Fake, offset: Int) -> choice_at(choices.#first, choices.#others, offset)).
+
+/** Keep the first occurrence of each choice in declaration order. */
+distinct_tail[T](first: T, values: List[T]): List[T] ->
+    when { [next | rest] <- [value | value <- values, value != first] } else { _ -> [] };
+    [next | distinct_tail[T](next, rest)].
+
+/** Draw each distinct choice once by absolute sequence position.
+ * A batch beyond the end fails with UniqueExhausted before building any draft. */
+pub (choices: Choices[T]) unique(): Factory[T] ->
+    let others = distinct_tail[T](choices.#first, choices.#others);
+    let size = others.length() + 1;
+    provider[T]((fake: Fake, index: Int) -> Ok(choice_at(choices.#first, others, fake.sequence - 1)),
+        (last: Int) -> if { last > size -> Err(UniqueExhausted); _ -> Ok(Unit) }).
+
+/** Fixed-length fixture identifiers over an ordered alphabet of Unicode characters. */
+pub struct Codes { length: Int, alphabet: String }.
+
+/** Choose the number of characters and an optional application alphabet. */
+pub constructor Codes {
+    /** The default alphabet contains ASCII digits and letters in both cases. */
+    (length: Int, alphabet: String = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"): Codes ->
+        Codes { length: length, alphabet: alphabet }
+}.
+
+/** Sample each position independently, retaining repeated characters as weights.
+ * These values are reproducible test fixtures and can repeat across rows. */
+pub (codes: Codes) sample(seed: Int): Factory[String] ->
+    when { [first | rest] <- codes.alphabet.characters() } else { _ -> failed[String](EmptyAlphabet) };
+    sampled_letters(first, rest, seed).join(codes.length, "").
+
+/** Preserve the concrete character type across the generic selection boundary. */
+sampled_letters(first: String, rest: List[String], seed: Int): Factory[String] ->
+    Choices(first).including(rest).sample(seed).
+
+/** Check capacity without computing a power that could exceed the integer range. */
+fits_code(offset: Int, width: Int, radix: Int): Bool ->
+    if {
+        offset == 0 -> true;
+        width == 0 or radix == 1 -> false;
+        _ -> fits_code(offset div radix, width - 1, radix)
+    }.
+
+/** Encode the zero-based sequence position, preserving all leading digits. */
+code_at(first: String, rest: List[String], radix: Int, offset: Int, width: Int, digits: List[String]): String ->
+    when { true <- width > 0 } else { _ -> String.join(digits, "") };
+    let digit = choice_at(first, rest, offset rem radix);
+    code_at(first, rest, radix, offset div radix, width - 1, [digit | digits]).
+
+/** Enumerate fixed-width codes in alphabet order. Duplicate characters keep
+ * their first position. Exhaustion fails before generating any row. */
+pub (codes: Codes) unique(): Factory[String] ->
+    when { true <- codes.length >= 0 and codes.length <= 1000 } else { _ -> failed[String](InvalidCount) };
+    when { [first | rest] <- codes.alphabet.characters() } else { _ -> failed[String](EmptyAlphabet) };
+    let digits = distinct_tail[String](first, rest);
+    let radix = digits.length() + 1;
+    provider[String]((fake: Fake, index: Int) -> Ok(code_at(first, digits, radix, fake.sequence - 1, codes.length, [])),
+        (last: Int) -> if {
+            fits_code(last - 1, codes.length, radix) -> Ok(Unit);
+            _ -> Err(UniqueExhausted)
+        }).
+
+/** An inclusive integer range with deterministic sequence-based sampling. */
+pub struct Numbers { low: Int, high: Int }.
+
+/** Set both endpoints. A reversed range fails on a nonempty request. */
+pub constructor Numbers {
+    /** Sequence one selects low. */
+    (low: Int, high: Int): Numbers -> Numbers { low: low, high: high }
+}.
+
+/** A range wider than the largest sequence number cannot wrap. */
+number_at(numbers: Numbers, sequence: Int): Int ->
+    let offset = sequence - 1;
+    when { Some(span) <- numbers.high.checked_sub(numbers.low); true <- span < offset }
+    else { _ -> numbers.low + offset };
+    numbers.low + (offset rem (span + 1)).
+
+/** Repeat the inclusive range in ascending order. InvalidRange rejects reversed bounds. */
+pub (numbers: Numbers) cycle(): Factory[Int] ->
+    provider[Int]((fake: Fake, index: Int) -> Ok(number_at(numbers, fake.sequence)),
+        (last: Int) -> if { numbers.low > numbers.high -> Err(InvalidRange); _ -> Ok(Unit) }).
+
+/** Sample the inclusive range with replacement using std.random.Random.
+ * A nonnegative seed selects a reproducible series. Use a separate seed
+ * for each independently sampled field. Empty batches skip validation. */
+pub (numbers: Numbers) sample(seed: Int): Factory[Int] ->
+    provider[Int]((fake: Fake, index: Int) -> draw_number(numbers, seed, fake.sequence),
+        (last: Int) -> if {
+            seed < 0 -> Err(InvalidSeed);
+            numbers.low > numbers.high -> Err(InvalidRange);
+            _ -> Ok(Unit)
+        }).
+
+/** Expand the seed before adding the position so adjacent user seeds do
+ * not produce shifted copies of the same series. Wrap in the nonnegative
+ * seed space without overflowing a signed integer. */
+position_seed(raw: Int, sequence: Int): Int ->
+    let base = if { raw < 0 -> 0 - (raw + 1); _ -> raw };
+    let offset = sequence - 1;
+    let room = 9223372036854775807 - base;
+    if { offset > room -> offset - room - 1; _ -> base + offset }.
+
+/** Derive the same independent generator for each absolute row position. */
+generator_at(seed: Int, sequence: Int): Result[Generator, FactoryError] ->
+    when {
+        Ok(root) <- Random.seed(seed);
+        {_, raw} <- Random.int(root);
+        Ok(generator) <- Random.seed(position_seed(raw, sequence))
+    } else { _ -> Err(InvalidSeed) };
+    Ok(generator).
+
+/** Use an exclusive upper bound when representable. At the largest Int
+ * shift both bounds down one, or use the whole signed draw for a full range. */
+draw_number(numbers: Numbers, seed: Int, sequence: Int): Result[Int, FactoryError] ->
+    when { Ok(generator) <- generator_at(seed, sequence) } else { Err(reason) -> Err(reason) };
+    if {
+        numbers.high < 9223372036854775807 ->
+            when { Ok({_, value}) <- Random.bounded_int(generator, numbers.low, numbers.high + 1) }
+            else { _ -> Err(InvalidRange) };
+            Ok(value);
+        _ -> case numbers.low.checked_sub(1) {
+            Some(lower) ->
+                when { Ok({_, value}) <- Random.bounded_int(generator, lower, numbers.high) }
+                else { _ -> Err(InvalidRange) };
+                Ok(value + 1);
+            None -> let {_, value} = Random.int(generator); Ok(value)
+        }
+    }.
+
+/** Select consecutive integers without wrapping. Check the final sequence
+ * before creating values, even at the signed integer limits. */
+pub (numbers: Numbers) unique(): Factory[Int] ->
+    provider[Int]((fake: Fake, index: Int) -> Ok(numbers.low + (fake.sequence - 1)),
+        (last: Int) -> check_number(numbers, last)).
+
+/** Distinguish an invalid range from an exhausted valid one. */
+check_number(numbers: Numbers, last: Int): Result[Unit, FactoryError] ->
+    when { true <- numbers.low <= numbers.high } else { _ -> Err(InvalidRange) };
+    when { Some(value) <- numbers.low.checked_add(last - 1); true <- value <= numbers.high }
+    else { _ -> Err(UniqueExhausted) };
+    Ok(Unit).
+
+/** An exact decimal stored as signed units multiplied by ten to the negative scale. */
+pub struct Decimal { units: Int, scale: Int }.
+
+/** Construct from already scaled integer units. */
+pub constructor Decimal {
+    /** For example, 125 units at scale two represent 1.25. */
+    (units: Int, scale: Int): Result[Decimal, FactoryError] ->
+        if {
+            scale < 0 or scale > 18 -> Err(InvalidScale);
+            _ -> Ok(Decimal { units: units, scale: scale })
+        }
+}.
+
+/** Render the exact value with its trailing decimal places, including the
+ * most negative integer whose magnitude cannot be stored in a signed Int. */
+pub (value: Decimal) text(): String ->
+    let raw = value.units.to_string();
+    when { true <- value.scale > 0 } else { _ -> raw };
+    let sign = if { value.units < 0 -> "-"; _ -> "" };
+    let digits = raw.utf8_slice(sign.length(), raw.length() - sign.length());
+    let padding = (value.scale + 1 - digits.length()).max(0);
+    let padded = "000000000000000000".utf8_slice(0, padding) + digits;
+    let point = padded.length() - value.scale;
+    sign + padded.utf8_slice(0, point) + "." + padded.utf8_slice(point, value.scale).
+
+/** An inclusive range of whole-number bounds with fixed fractional precision. */
+pub struct Decimals { low: Int, high: Int, scale: Int }.
+
+/** Specify endpoints before scaling. For example, Decimals(1, 2, 2)
+ * can draw all 101 values from 1.00 through 2.00. */
+pub constructor Decimals {
+    /** Validate the range and precision on the first nonempty batch. */
+    (low: Int, high: Int, scale: Int): Decimals -> Decimals { low: low, high: high, scale: scale }
+}.
+
+/** Compute a power of ten only after verifying the scale fits an Int. */
+factor(scale: Int): Int -> if { scale == 0 -> 1; _ -> 10 * factor(scale - 1) }.
+
+/** Preserve typed provider failures through map and combine without running callbacks. */
+failed[T](reason: FactoryError): Factory[T] ->
+    provider[T]((fake: Fake, index: Int) -> Err(reason), (last: Int) -> Err(reason)).
+
+/** Draw integer units directly so all decimal places remain exact.
+ * Reversed bounds, invalid scales and overflow fail before any row is built. */
+pub (range: Decimals) sample(seed: Int): Factory[Decimal] ->
+    when { true <- range.scale >= 0 and range.scale <= 18 } else { _ -> failed[Decimal](InvalidScale) };
+    when { true <- range.low <= range.high } else { _ -> failed[Decimal](InvalidRange) };
+    let multiplier = factor(range.scale);
+    when {
+        Some(low) <- range.low.checked_mul(multiplier);
+        Some(high) <- range.high.checked_mul(multiplier)
+    } else { _ -> failed[Decimal](ScaleOverflow) };
+    Numbers(low, high).sample(seed).map((fake: Fake, units: Int) -> Decimal { units: units, scale: range.scale }).
+
+/** A floating-point interval with an inclusive lower and exclusive upper bound. */
+pub struct Floats { low: Float, high: Float }.
+
+/** Equal endpoints select a constant. Reversed bounds fail on a nonempty draw. */
+pub constructor Floats {
+    /** Supply finite Terlan floating-point bounds. */
+    (low: Float, high: Float): Floats -> Floats { low: low, high: high }
+}.
+
+/** Avoid overflowing the width of intervals crossing zero. If rounding
+ * reaches the excluded endpoint, fall back to the included endpoint. */
+interpolate(range: Floats, fraction: Float): Float ->
+    let value = if {
+        range.low < 0.0 and range.high > 0.0 -> range.low * (1.0 - fraction) + range.high * fraction;
+        range.low >= 0.0 -> range.high - (range.high - range.low) * (1.0 - fraction);
+        _ -> range.low + (range.high - range.low) * fraction
+    };
+    if { value >= range.low and value < range.high -> value; _ -> range.low }.
+
+/** Sample a reproducible fraction per absolute position and scale to the interval. */
+pub (range: Floats) sample(seed: Int): Factory[Float] ->
+    when { true <- seed >= 0 } else { _ -> failed[Float](InvalidSeed) };
+    when { true <- range.low <= range.high } else { _ -> failed[Float](InvalidRange) };
+    provider[Float]((fake: Fake, index: Int) ->
+        when { Ok(generator) <- generator_at(seed, fake.sequence) } else { Err(reason) -> Err(reason) };
+        let {_, fraction} = Random.float(generator);
+        Ok(interpolate(range, fraction)), (last: Int) -> Ok(Unit)).
+
+/** A nonempty, ordered list of persisted parents reusable by nested factories.
+ * Repeated entries intentionally give a parent more turns in the rotation. */
+pub struct Parents[P] { first: P, others: List[P] }.
+
+/** Supply one shared parent or a rotation of parents of the same type. */
+pub constructor Parents[P] {
+    /** Keep the supplied order. No storage access or global registration occurs. */
+    (first: P, ...others: P): Parents[P] -> Parents { first: first, others: others }
+}.
+
+/** Append a dynamically loaded list without changing the original rotation.
+ * For a nonempty query result [first | rest], use Parents(first).including(rest). */
+pub (parents: Parents[P]) including[P](records: List[P]): Parents[P] ->
+    Parents { first: parents.first, others: parents.others.concat(records) }.
+
+/** Return every candidate, including those outside the current batch. */
+pub (parents: Parents[P]) values[P](): List[P] -> [parents.first | parents.others].
+
+/** Advance once to the starting position, then consume the rotation in order. */
+rotate[P, T](parents: Parents[P], remaining: List[P], skip: Int, rows: List[T]): List[{parent: P, draft: T}] ->
+    when { [row | rest] <- rows } else { _ -> [] };
+    when { [parent | tail] <- remaining }
+    else { _ -> rotate[P, T](parents, parents.values(), skip, rows) };
+    if {
+        skip > 0 -> rotate[P, T](parents, tail, skip - 1, rows);
+        _ -> [{parent: parent, draft: row} | rotate[P, T](parents, tail, 0, rest)]
+    }.
+
+/** Pair each completed draft with its parent. Sequence one uses the first
+ * parent. Splitting a batch at a later start preserves the same assignments.
+ * Invalid counts and sequence bounds fail before invoking the factory. */
+pub (parents: Parents[P]) drafts[P, T](factory: Factory[T], count: Int = 1,
+    start: Int = 1): Result[List[{parent: P, draft: T}], FactoryError] ->
+    when { Ok(rows) <- factory.drafts(count, start) } else { Err(reason) -> Err(reason) };
+    let values = parents.values();
+    Ok(rotate[P, T](parents, values, (start - 1) rem values.length(), rows)).
+
+/** Persist the generated drafts with a custom batch writer.
+ * A zero count skips the database. A borrowed session shares the caller's transaction. */
+pub (factory: Factory[T]) insert[T, Storage, Scope, Stored](write: (Storage, Scope, List[T]) -> Result[List[Stored], Error],
+    storage: Storage, scope: Scope, count: Int = 1, start: Int = 1): Result[List[Stored], FactoryError | Error] ->
+    case factory.drafts(count, start) {
+        Err(error) -> Err(error);
+        Ok([]) -> Ok([]);
+        Ok(rows) -> case write(storage, scope, rows) { Err(error) -> Err(error); Ok(values) -> Ok(values) }
+    }.

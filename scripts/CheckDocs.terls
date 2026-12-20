@@ -1,0 +1,181 @@
+#!/usr/bin/env -S terlc run
+/** Check compiler-visible API docs and member comments omitted from the model. */
+import std.collections.List.
+import std.core.Option.
+import std.core.Option.{None, Some}.
+import std.core.Result.Ok.
+import std.data.Json.
+import std.io.Console.{println, eprintln}.
+import std.io.File.
+
+/** Print a diagnostic and signal failure to the enclosing check. */
+failure(message: String): Bool -> let _printed = eprintln(message); false.
+
+/** Flatten the leading documentation block for the index. Missing blocks produce empty text. */
+description(item: Json): String ->
+    when { Ok(docs) <- item.get("docs"); Ok(first) <- docs.at(0); Ok(text) <- first.as_string() }
+    else { _ -> "" };
+    text.trim().replace("\n", " ").
+
+/** Require documentation for every declaration exported in the compiler's JSON model. */
+declarations(items: Json, index: Int, size: Int, name: String): Bool ->
+    if {
+        index >= size -> true;
+        _ -> when {
+            Ok(item) <- items.at(index);
+            Ok(key) <- item.get("name");
+            Ok(label) <- key.as_string()
+        } else { _ -> failure("Cannot read declaration in " + name) };
+        if {
+            description(item) == "" -> failure("Missing public documentation for " + name + "." + label);
+            _ -> declarations(items, index + 1, size, name)
+        }
+    }.
+
+/** Distinguish a member signature from a lambda returned by a function. */
+member_signature(line: String): Bool ->
+    line.starts_with("    (") and line.contains("): ").
+
+/** Top-level helper declarations and member signatures follow Turlo source layout. */
+declaration(line: String): Bool ->
+    line.starts_with("pub ") or line.starts_with("module ") or line.starts_with("type ")
+        or line.starts_with("struct ") or line.starts_with("trait ") or line.starts_with("impl ")
+        or line.starts_with("constructor ") or member_signature(line)
+        or (line.trim_start() == line and line.contains("(") and not line.starts_with("/")
+            and not line.starts_with("import ") and not line.starts_with(")")).
+
+/** Render the nested signature and its prose without copying the implementation body. */
+member(line: String, comment: String): String ->
+    let signature = case line.split_once("): ") {
+        Some({parameters, result}) -> case result.split_once(" ->") {
+            Some({value, _}) -> parameters + "): " + value;
+            None -> line
+        };
+        None -> line
+    };
+    let prose = comment.replace("/**", "").replace("*/", "").replace("\n* ", " ").trim();
+    "\n\n`" + signature + "`\n\n" + prose.
+
+/** Check adjacent documentation blocks and collect member contracts in source order. */
+source(lines: List[String], path: String, number: Int, comment: String, members: String): Option[String] ->
+    case lines {
+        [] -> Some(members);
+        [line | rest] -> let text = line.trim();
+        if {
+            declaration(line) and (not comment.ends_with("*/") or comment.replace("/**", "").replace("*/", "").replace("*", "").trim() == "") ->
+                let _printed = eprintln(path + ":" + number.to_string() + " needs a documentation comment for " + text);
+                None;
+            text.starts_with("/**") -> source(rest, path, number + 1, text, members);
+            comment != "" and not comment.ends_with("*/") -> source(rest, path, number + 1, comment + "\n" + text, members);
+            line.starts_with("pub constructor ") or line.starts_with("pub trait ") or line.starts_with("pub impl ") ->
+                source(rest, path, number + 1, "", members + "\n\n### `" + text.replace(" {", "") + "`");
+            member_signature(line) -> source(rest, path, number + 1, "", members + member(text, comment));
+            _ -> source(rest, path, number + 1, "", members)
+        }
+    }.
+
+/** Restore an optional argument on a single-line signature when the compiler
+ * omits its default. Match the complete declaration to preserve overloads.
+ */
+default_argument(line: String, markdown: String): String ->
+    when {
+        Some({signature, _}) <- line.split_once(" ->");
+        Some({prefix, tail}) <- signature.split_once(" = ");
+        Some({_, suffix}) <- tail.split_once("): ")
+    } else { _ -> markdown };
+    markdown.replace("\n" + prefix + "): " + suffix + ".", "\n" + signature + ".").
+
+/** Restore source struct signatures so private fields retain their # marker and
+ * generic owners declare their type parameters. Leave other sections intact.
+ */
+signatures(lines: List[String], source_text: String, markdown: String): String ->
+    case lines {
+        [] -> markdown;
+        [line | rest] -> if {
+            line.starts_with("pub struct ") -> when {
+                Some({head, _}) <- line.split_once(" {");
+                Some({_, body}) <- source_text.split_once(head + " {");
+                Some({fields, _}) <- body.split_once("}.")
+            } else { _ -> signatures(rest, source_text, markdown) };
+            let owner = case head.split_once("[") { Some({base, _}) -> base; None -> head };
+            let updated = case markdown.split_once("\n" + owner + " {") {
+                Some({before, tail}) -> case tail.split_once("}.") {
+                    Some({_, suffix}) -> before + "\n" + head + " {" + fields + "}." + suffix;
+                    None -> markdown
+                };
+                None -> markdown
+            };
+            signatures(rest, source_text, updated);
+            line.starts_with("pub ") -> signatures(rest, source_text, default_argument(line, markdown));
+            _ -> signatures(rest, source_text, markdown)
+        }
+    }.
+
+/** Supplement the compiler reference with source signatures and member comments. */
+reference(name: String, text: String, path: String): Bool ->
+    let target = "_build/docs/" + name + ".md";
+    let heading = "\n## Member contracts";
+    when {
+        Some(members) <- source(text.split("\n"), path, 1, "", "");
+        Ok(markdown) <- File.read_text(target)
+    } else { _ -> false };
+    let original = case markdown.split_once(heading) { Some({body, _}) -> body; None -> markdown };
+    let body = signatures(text.split("\n"), text, original);
+    let extra = if { members == "" -> ""; _ -> heading + members + "\n" };
+    case File.write_text(target, body + extra) {
+        Ok(_) -> true;
+        _ -> false
+    }.
+
+/** Validate modules and write the linked index only after every module succeeds. */
+modules(items: Json, index: Int, size: Int, total: Int, links: String): Bool ->
+    if {
+        index >= size -> when { Ok(_) <- File.write_text("_build/docs/README.md", links) }
+            else { _ -> failure("Could not write documentation index") };
+            let _printed = println("Documented " + total.to_string() + " public declarations across "
+                + size.to_string() + " Turlo modules");
+            true;
+        _ -> when {
+            Ok(item) <- items.at(index);
+            Ok(key) <- item.get("module");
+            Ok(name) <- key.as_string();
+            Ok(api) <- item.get("declarations");
+            Ok(count) <- api.length()
+        } else { _ -> failure("Invalid compiler documentation model") };
+        when { true <- not name.starts_with("turlo.") or name.split(".").length() >= 3 }
+        else { _ -> failure("Place " + name + " in a Turlo feature namespace") };
+        let path = "src/" + name.replace(".", "/") + ".terl";
+        when {
+            true <- description(item) != "";
+            true <- declarations(api, 0, count, name);
+            Ok(text) <- File.read_text(path);
+            true <- reference(name, text, path)
+        } else { _ -> failure("Documentation check failed for " + name) };
+        let entry = "- [" + name + "](" + name + ".md) · [Source](../../" + path + ") — " + description(item) + "\n";
+        modules(items, index + 1, size, total + count, links + entry)
+    }.
+
+/** Load the documentation generated by make docs and reject an empty project model. */
+check(): Bool ->
+    when {
+        Ok(model) <- File.read_text("_build/docs/model.json");
+        Ok(project) <- Json.parse(model);
+        Ok(items) <- project.get("modules");
+        Ok(size) <- items.length();
+        true <- size > 0
+    } else { _ -> failure("Expected nonempty terlc doc output") };
+    modules(items, 0, size, 0, "# Turlo API reference\n\nConstructor and trait member contracts follow each module reference.\n\n").
+
+assert(member("(describe: () -> Json): Route -> Route {}", "/** Bind. */") == "\n\n`(describe: () -> Json): Route`\n\nBind.");
+let overloads = ["pub (q: Q) read(): Int ->", "pub (q: Q) read[T](v: T): T ->", "pub (q: Q) read[A, B](a: A, b: B): B ->"];
+let plain = "\npub (q: Q) read(): Int.\npub (q: Q) read(v: T): T.\npub (q: Q) read(a: A, b: B): B.";
+let typed = "\npub (q: Q) read(): Int.\npub (q: Q) read[T](v: T): T.\npub (q: Q) read[A, B](a: A, b: B): B.";
+assert(signatures(overloads, "", plain) == plain);
+assert(signatures(overloads, "", typed) == typed);
+assert(default_argument("pub (p: Problem) describe(codes: List[String] = []): Json ->",
+    "\npub (p: Problem) describe(codes: List[String]): Json.") ==
+    "\npub (p: Problem) describe(codes: List[String] = []): Json.");
+let sample = "pub struct Box[T] { #value: T }.";
+assert(signatures([sample], sample, "\npub struct Box { value: T }.") == "\n" + sample);
+assert(check());
+Unit.

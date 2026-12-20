@@ -1,0 +1,34 @@
+#!/usr/bin/env -S terlc run
+/** Inspect a real HTTP response, including streamed package asset bytes. */
+import std.core.Option.Some.
+import std.core.Result.Ok.
+import std.io.Console.println.
+import std.system.{Arguments, Process}.
+
+/** Preserve the response media type and status alongside the text body. */
+read(url: String): String ->
+    when {
+        Ok(result) <- Process.command("curl").with_arguments(["-qsS", "--noproxy", "*", "--max-time", "10",
+            "-w", "\n%{content_type}\n%{http_code}", url]).with_timeout_ms(15000).run();
+        0 <- result.status
+    } else { _ -> "" };
+    result.stdout.
+
+/** The application override must retain the package URL and HTML escaping. */
+verify(): Bool ->
+    when { Some(base) <- Arguments.get(0); Some(mode) <- Arguments.get(1) } else { _ -> false };
+    let html = read(base + "/about");
+    let css = read(base + "/vendor/release/release.css");
+    assert(html.contains("href=\"/vendor/release/release.css\"") and html.contains("text/html") and html.ends_with("200"));
+    assert(css.ends_with("text/css; charset=utf-8\n200"));
+    assert(read(base + "/vendor/release/absent.css").ends_with("404"));
+    assert(read(base + "/vendor/status/release.css").ends_with("404"));
+    if {
+        mode == "default" -> html.contains("Version 0.1.0") and css.starts_with(".release { font-weight: 600; }");
+        mode == "custom" -> html.contains("Edition &lt;nightly&gt;") and not html.contains("<nightly>")
+            and css.starts_with(".edition { color: navy; }");
+        _ -> false
+    }.
+
+assert(verify());
+println("Package HTML, stylesheet, content types and asset isolation passed").

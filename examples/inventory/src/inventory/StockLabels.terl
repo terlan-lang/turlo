@@ -1,0 +1,20 @@
+/** Normalize inventory labels using the same operations as the product mapper. */
+module inventory.StockLabels.
+
+import std.collections.List.
+import std.core.{Error, Result}.
+
+/** A product's normalized display text and its PostgreSQL character count. */
+pub struct Label { code: String, label: String, letters: Int }.
+
+/** Preserve empty descriptions and replace only missing text before measuring it. */
+pub labels(project: String, fallback: String, minimum: Int): Result[List[Label], Error] ->
+    sql[Label] {
+        SELECT code,
+               LOWER(BTRIM(COALESCE(product_description, ${fallback}))) AS label,
+               CHAR_LENGTH(LOWER(BTRIM(COALESCE(product_description, ${fallback})))) AS letters
+        FROM products
+        WHERE project = ${project}
+          AND CHAR_LENGTH(LOWER(BTRIM(COALESCE(product_description, ${fallback})))) >= ${minimum}
+        ORDER BY code
+    }.

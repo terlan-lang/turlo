@@ -1,0 +1,199 @@
+#!/usr/bin/env -S terlc run
+/** Check numeric arithmetic before transport and exact decimal decoding. */
+import inventory.Measurement.
+import inventory.Measurement.{NewMeasurement, MeasurementChange}.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.Option.{None, Some}.
+import std.core.Result.{Err, Ok}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.db.Postgres.{Pool, batch_execute}.
+import std.http.{Request, Router}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.auth.Members.BearerScope.
+import turlo.database.PostgresSessions.{PooledSession, Session}.
+import turlo.orm.Numerics.{Numeric, InvalidNumber}.
+import turlo.orm.Pagination.Pagination.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.RouteSet.
+import turlo.testing.TestClient.TestClient.
+
+/** Exercise typed draft inputs, nullable reads and batch snapshots. */
+prepare(pool: Pool): Bool ->
+    when {
+        Err(InvalidNumber) <- Numeric("NaN");
+        Err(InvalidNumber) <- Numeric("1.2.3");
+        Ok(large) <- Numeric("9007199254740993.1250");
+        Ok(small) <- Numeric("0.8750")
+    } else { _ -> false };
+    let first = NewMeasurement("a", "full").with_amount(Some(large)).with_reading(Some(1.5)).with_weight(Some(2.25));
+    let second = NewMeasurement("b", "full").with_amount(Some(small)).with_reading(Some(-0.25)).with_weight(Some(0.75));
+    when {
+        Some(Some(amount)) <- first.amount();
+        true <- amount.text() == large.text();
+        Some(Some(1.5)) <- first.reading();
+        Ok([a, b, c]) <- Measurement.create_many_in(PooledSession(pool), "meter", [first, second, NewMeasurement("c", "empty")]);
+        true <- a.value.amount == Some(large) and a.value.reading == Some(1.5) and b.value.weight == Some(0.75);
+        true <- c.value.amount == None and c.value.reading == None;
+        Ok(raw) <- Measurement.public_json(a).get("amount");
+        Ok("9007199254740993.1250") <- raw.as_string();
+        Ok(_) <- Measurement.bind(pool, "other-meter").create(first)
+    } else { _ -> false };
+    true.
+
+/** The scoped total exceeds binary64 precision. Null inputs stay absent. */
+totals(pool: Pool): Bool ->
+    let all = Measurement.bind(pool, "meter").query();
+    let empty = all.filter(Measurement.by_bucket("empty"));
+    when {
+        Ok(Some(total)) <- all.sum_amount();
+        true <- total.text() == "9007199254740994.0000";
+        Ok(Some(mean)) <- all.avg_amount();
+        true <- mean.text() == "4503599627370497.0000";
+        Ok(Some(low)) <- all.min_amount();
+        true <- low.text() == "0.8750";
+        Ok(Some(1.25)) <- all.sum_reading();
+        Ok(Some(0.625)) <- all.avg_reading();
+        Ok(Some(3.0)) <- all.sum_weight();
+        Ok(Some(1.5)) <- all.avg_weight();
+        Ok(None) <- empty.avg_amount();
+        Ok(None) <- empty.sum_reading();
+        Ok([absent, full]) <- all.group_by(Measurement.column_bucket()).sum_amount();
+        true <- absent.key == "empty" and absent.count == 1 and absent.value == None;
+        true <- full.key == "full" and full.count == 2 and full.value == Some(total);
+        Ok([_, group]) <- all.group_by(Measurement.column_bucket()).avg_reading();
+        true <- group.value == Some(0.625)
+    } else { _ -> false };
+    true.
+
+/** A joined summary carries decimal text or an absent value inside a present group. */
+derived(pool: Pool): Bool ->
+    let query = Measurement.bind(pool, "meter").query();
+    let key = Measurement.field_bucket();
+    when {
+        Ok(page) <- Pagination().read(Request());
+        Ok(report) <- query.join(page, key, key.grouped().sum_amount());
+        [a, b, c] <- report.body().data;
+        Some(first) <- a.related;
+        Some(second) <- b.related;
+        Some(empty) <- c.related;
+        Some(total) <- first.value;
+        true <- total.text() == "9007199254740994.0000" and first == second;
+        true <- empty.value == None and empty.count == 1;
+        Ok(averages) <- query.join(page, key, key.grouped().avg_weight());
+        [row, _, _] <- averages.body().data;
+        Some(stats) <- row.related
+    } else { _ -> false };
+    stats.value == Some(1.5).
+
+/** Nonfinite PostgreSQL data must fail decoding instead of becoming SQL NULL. */
+nonfinite(pool: Pool): Bool ->
+    let invalid = Measurement.bind(pool, "nonfinite").query();
+    when {
+        Ok(_) <- batch_execute(pool, "INSERT INTO measurements(project, code, bucket, amount, reading) VALUES ('nonfinite', 'a', 'bad', 'NaN', 'Infinity')");
+        Err(_) <- invalid.sum_amount();
+        Err(_) <- invalid.avg_reading();
+        Err(_) <- invalid.select(Measurement.column_reading());
+        Err(_) <- invalid.select(Measurement.column_amount())
+    } else { _ -> false };
+    true.
+
+/** Keep candidates typed and compare in the column's storage domain. */
+operands(pool: Pool): Bool ->
+    let rows = Measurement.bind(pool, "meter").query();
+    let amount = Measurement.field_amount();
+    let reading = Measurement.field_reading();
+    let weight = Measurement.field_weight();
+    let codes = Measurement.column_code();
+    when {
+        Ok(large) <- Numeric("9007199254740993.125");
+        Ok(nearby) <- Numeric("9007199254740993.1249");
+        Ok([{"c", {None, Some(exact)}}]) <- rows.filter(Measurement.by_bucket("empty")).select(codes, reading.and_select(amount.coalesce(nearby)));
+        true <- exact.text() == nearby.text();
+        Ok(["c"]) <- rows.filter(amount.when_matching(Measurement.by_bucket("full"), otherwise = nearby).equal_to(nearby)).select(codes);
+        Ok(["c"]) <- rows.filter(amount.coalesce(nearby).equal_to(nearby)).select(codes);
+        Ok([{"c", Some(replacement)}]) <- rows.filter(Measurement.by_bucket("empty")).select(codes, amount.coalesce(nearby));
+        true <- replacement.text() == nearby.text();
+        Ok(["a", "c"]) <- rows.filter(reading.coalesce(1.5).equal_to(1.5)).select(codes);
+        Ok(["a"]) <- rows.filter(amount.in_set([large, large, nearby])).select(codes);
+        Ok([]) <- rows.filter(amount.in_set([nearby])).select(codes);
+        Ok(["b"]) <- rows.filter(amount.not_in_set([large])).select(codes);
+        Ok(["b", "c"]) <- rows.filter(amount.is_distinct_from(large)).select(codes);
+        Ok(["a"]) <- rows.filter(amount.is_not_distinct_from(large)).select(codes);
+        Ok(0) <- rows.filter(amount.in_set(List[Numeric]())).count();
+        Ok(3) <- rows.filter(amount.not_in_set(List[Numeric]())).count();
+        Ok(["a", "b"]) <- rows.filter(reading.less_than(weight)).select(codes);
+        Ok(["c"]) <- rows.filter(reading.is_not_distinct_from(weight)).select(codes);
+        Ok(["b"]) <- rows.filter(reading.in_set([-0.25, 0.75])).select(codes);
+        Ok(["a"]) <- rows.filter(weight.not_in_set([0.75])).select(codes);
+        Ok([{"a", Some(saved)}, {"b", Some(_)}, {"c", None}]) <- rows.select(codes, amount);
+        true <- saved.text() == "9007199254740993.1250";
+        Ok([{"a", Some(1.5)}, {"b", Some(low)}, {"c", None}]) <- rows.select(codes, reading);
+        true <- low == -0.25;
+        Ok(_) <- Measurement.bind(pool, "precision").create(NewMeasurement("real", "width").with_weight(Some(0.1)));
+        Ok(1) <- Measurement.bind(pool, "precision").query().filter(weight.in_set([0.1])).count()
+    } else { _ -> false };
+    let plan = rows.filter(Measurement.by_bucket("full")).filter(amount.in_set([large, nearby])).filter(reading.greater_than(0.0)).statement();
+    plan.params.length() == 4 and plan.sql.contains("$3::jsonb") and plan.sql.contains("$4")
+        and not plan.sql.contains("9007199254740993").
+
+/** Compare numerically with alternate scales and preserve NULL on writes. */
+edits(pool: Pool): Bool ->
+    let all = Measurement.bind(pool, "meter").query();
+    when {
+        Ok(bound) <- Numeric("10");
+        Ok(equal) <- Numeric("0.875");
+        Ok(["b"]) <- all.filter(Measurement.by_amount(Some(equal))).select(Measurement.column_code());
+        Ok(["a"]) <- all.filter(Measurement.field_amount().greater_than(bound)).select(Measurement.column_code());
+        Ok([Some(equal_value)]) <- all.filter(Measurement.field_reading().less_than(0.0)).select(Measurement.column_amount());
+        true <- equal_value.text() == "0.8750";
+        Ok([saved]) <- all.filter(Measurement.by_code("b")).update_returning(MeasurementChange().set_amount(Some(bound)).set_reading(None));
+        true <- saved.value.amount == Some(bound) and saved.value.reading == None and saved.revision == 2
+    } else { _ -> false };
+    true.
+
+/** Reject lossy decimal input and keep the decimal text and Float JSON types distinct. */
+resource(url: String): Bool ->
+    let guard = BearerScope(Some("web"), Some(Hash.sha256("token")));
+    let routes = RouteSet().resource("/projects/:project/measurements",
+        Measurement.crud("projects.measurements", "Measurement", guard, Session(Some(url))));
+    let client = TestClient(routes.mount(Router()));
+    let headers = [{"authorization", "Bearer token"}];
+    let path = "/projects/web/measurements";
+    let input = Json.encode({code: "http", bucket: "public", amount: "-9007199254740993.1250", reading: 0.25, weight: 2});
+    let invalid = client.send(Request(path = path, method = "POST", headers = headers,
+        body = Json.encode({code: "nan", bucket: "public", amount: "NaN"}).to_string()));
+    let lossy = client.send(Request(path = path, method = "POST", headers = headers,
+        body = Json.encode({code: "lossy", bucket: "public", amount: 1.25}).to_string()));
+    let wrong = client.send(Request(path = path, method = "POST", headers = headers,
+        body = Json.encode({code: "wrong", bucket: "public", reading: "1.25"}).to_string()));
+    let created = client.send(Request(path = path, method = "POST", headers = headers, body = input.to_string()));
+    assert(invalid.status_code() == 422 and lossy.status_code() == 422 and wrong.status_code() == 422);
+    assert(created.status_code() == 201);
+    when {
+        Some(body) <- created.body_text();
+        Ok(data) <- Json.parse(body);
+        Ok(amount) <- data.get("amount");
+        Ok("-9007199254740993.1250") <- amount.as_string();
+        Ok(reading) <- data.get("reading");
+        Ok(0.25) <- reading.as_float();
+        Ok(weight) <- data.get("weight");
+        Ok(2.0) <- weight.as_float()
+    } else { _ -> false };
+    true.
+
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    assert(prepare(pool));
+    assert(totals(pool));
+    assert(derived(pool));
+    assert(nonfinite(pool));
+    assert(operands(pool));
+    assert(edits(pool));
+    resource(url).
+
+assert(run());
+println("Decimal, real and double precision projections, grouped aggregates and edits passed").

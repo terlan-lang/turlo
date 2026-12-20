@@ -1,0 +1,79 @@
+#!/usr/bin/env -S terlc run
+import turlo.http.Output.{JsonObject, JsonSuccess}.
+import std.core.Result.{Ok, Err}.
+import std.core.Option.{Some, None}.
+import std.http.Request.
+import turlo.http.Endpoints.JsonEndpoint.
+import turlo.http.Output.
+import turlo.routing.Routes.Post.
+import std.collections.List.
+import std.data.Json.
+import std.io.Console.println.
+import turlo.validation.JsonRules.{IntegerRule, Rule, TextRule}.
+import turlo.validation.JsonRules.
+import turlo.validation.Validation.FieldError.
+
+type Line = {sku: String, count: Int}.
+
+line(sku: String, count: Int): Line -> {sku: sku, count: count}.
+
+let lines = TextRule().required("sku").combine(IntegerRule(1).required("count"), line).list().required("lines");
+let data = Json.encode({lines: [{sku: "a", count: 2}, {sku: "b", count: 3}]});
+assert(lines.read(data) == Ok([line("a", 2), line("b", 3)]));
+assert(lines.read(Json.object().put("lines", Json.array())) == Ok([]));
+assert(case lines.read(Json.encode({lines: [1]})) {
+    Err(report) -> report.errors == [FieldError(field = "lines.0", code = "object")];
+    _ -> false
+});
+assert(case lines.read(Json.encode({lines: [{count: "2"}]})) {
+    Err(report) -> report.errors == [FieldError(field = "lines.0.sku", code = "required"),
+        FieldError(field = "lines.0.count", code = "integer")];
+    _ -> false
+});
+let bad = Json.encode({lines: [{sku: " ", count: 0}, {sku: "b", count: -1}]});
+assert(case lines.read(bad) {
+    Err(report) -> report.errors == [FieldError(field = "lines.0.sku", code = "blank"),
+        FieldError(field = "lines.0.count", code = "minimum"), FieldError(field = "lines.1.count", code = "minimum")];
+    _ -> false
+});
+println("Typed nested lines and ordered indexed errors passed");
+
+let note = TextRule().nullable().optional("note");
+assert(note.read(Json.object()) == Ok(None));
+assert(note.read(Json.object().put("note", Json.null())) == Ok(Some(None)));
+assert(note.read(Json.encode({note: "x"})) == Ok(Some(Some("x"))));
+let address = TextRule().required_if("address", "mode", "ship").message("required", "Enter a delivery address");
+assert(address.read(Json.object()) == Ok(None));
+assert(address.read(Json.encode({mode: "collect"})) == Ok(None));
+assert(address.read(Json.encode({mode: "ship", address: "Main"})) == Ok(Some("Main")));
+assert(case address.read(Json.encode({mode: "collect", address: 1})) { Err(_) -> true; _ -> false });
+assert(case address.read(Json.encode({mode: "ship"})) {
+    Err(report) -> report.error_body().to_string() == Json.encode({error: "invalid_fields", errors: [
+        {field: "address", code: "required", message: "Enter a delivery address"}
+    ]}).to_string();
+    _ -> false
+});
+assert(address.schema().to_string().contains("\"then\":{\"required\":[\"address\"]}"));
+assert(case address.list().read(Json.encode([{mode: "collect"}, {mode: "ship"}])) {
+    Err(report) -> report.errors == [FieldError(field = "1.address", code = "required", message = "Enter a delivery address")];
+    _ -> false
+});
+println("Omission, null, conditional siblings and custom messages passed");
+
+let endpoint = JsonEndpoint[List[Line], Int](
+    input = lines.input(),
+    output = JsonObject[Int]().integer("total", (total: Int) -> total),
+    success = JsonSuccess(status = 201, description = "Accepted"),
+    operation = (responses: Json) -> Json.encode({operationId: "order", responses: responses})
+);
+let route = endpoint.route(Post, "/orders", (items: List[Line]) -> Ok(items.length()));
+let handle = route.handler;
+let describe = route.describe;
+let spec = describe().to_string();
+assert(spec.contains(lines.schema().to_string()) and spec.contains("\"422\"") and spec.contains("\"400\""));
+assert(handle(Request(body = data.to_string())).body_text() == Some("{\"total\":2}"));
+assert(handle(Request(body = "{")).status_code() == 400);
+let invalid = handle(Request(body = bad.to_string()));
+assert(invalid.status_code() == 422);
+assert(case invalid.body_text() { Some(body) -> body.contains("lines.1.count"); _ -> false });
+println("Nested endpoint rejects invalid requests and exports the same contract").

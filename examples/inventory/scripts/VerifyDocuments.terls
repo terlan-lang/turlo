@@ -1,0 +1,394 @@
+#!/usr/bin/env -S terlc run
+/** Check document writes and SQL null semantics through the generated PostgreSQL mapper. */
+import inventory.Profile.
+import inventory.Profile.{NewProfile, ProfileChange}.
+import turlo.orm.Subqueries.{BinaryOperator, UnaryFunction, SqlJsonb, SqlText}.
+import postgres.Driver.connect.
+import std.collections.List.
+import std.core.Option.{Some, None}.
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Ok, Err}.
+import std.crypto.Hash.
+import std.data.Json.
+import std.db.Postgres.{Connection, Pool, query_one}.
+import std.http.{Request, Router}.
+import std.io.Console.println.
+import std.system.Environment.
+import turlo.auth.Members.BearerScope.
+import turlo.orm.Pagination.Pagination.
+import turlo.orm.Patterns.IgnoreCase.
+import turlo.database.PostgresSessions.{Session, PooledSession, transaction}.
+import turlo.routing.Resources.ResourceRoutes.
+import turlo.routing.Routes.RouteSet.
+import turlo.testing.TestClient.TestClient.
+
+/** Roll back only after observing a successful edit on the borrowed connection. */
+type UndoMember.
+
+undo(connection: Connection): Result[Unit, Error] ->
+    let query = Profile.bind(connection, "member").query();
+    assert(query.put_settings("a", "label", Json.string("temporary")) == Ok(true));
+    assert(query.remove_settings_member("a", "size", ["layout"]) == Ok(true));
+    assert(query.replace_settings_at("a", 0, Json.null(), ["tags"]) == Ok(true));
+    Err(Error(UndoMember, "Undo member write")).
+
+/** Check root and nested edits, quoted names, revisions and scope on JSON and JSONB. */
+members(pool: Pool): Bool ->
+    let profiles = Profile.bind(pool, "member");
+    let other = Profile.bind(pool, "member-other");
+    let initial = Json.encode({label: "original", layout: {size: 5}, tags: ["hello"]});
+    let query = profiles.query();
+    let first = query.filter(Profile.by_revision(1));
+    let name = "Sam's, {key}";
+    when {
+        Ok(_) <- profiles.create(NewProfile("a", initial).with_notes(Some(Json.object())));
+        Ok(_) <- profiles.create(NewProfile("b", initial));
+        Ok(_) <- other.create(NewProfile("a", initial));
+        Ok(false) <- query.put_notes("b", "title", Json.null());
+        Ok(false) <- first.put_settings("a", "size", Json.int(1), ["missing"]);
+        Ok(false) <- first.put_settings("a", "0", Json.int(1), ["tags"]);
+        Ok(false) <- first.put_settings("a", "x", Json.int(1), ["label"]);
+        Ok(true) <- first.put_settings("a", "size", Json.int(7), ["layout"]);
+        Ok(false) <- first.put_settings("a", "size", Json.int(8), ["layout"]);
+        Ok(true) <- query.put_notes("a", name, Json.null());
+        Err(reason) <- transaction[Unit](pool, undo);
+        true <- reason.code == UndoMember;
+        Ok(Some(saved)) <- profiles.find("a");
+        true <- saved.revision == 3;
+        Some(notes) <- saved.value.notes;
+        Ok(literal) <- notes.get(name);
+        true <- literal.is_null();
+        Ok(false) <- query.remove_notes_member("b", name);
+        Ok(false) <- query.remove_settings_member("a", "0", ["tags"]);
+        Ok(false) <- query.remove_settings_member("a", "absent", ["layout"]);
+        Ok(false) <- first.remove_notes_member("a", name);
+        Ok(false) <- first.replace_settings_at("a", 0, Json.null(), ["tags"]);
+        Ok(false) <- query.replace_settings_at("a", 0, Json.null(), ["layout"]);
+        Ok(false) <- query.replace_settings_at("a", -1, Json.null(), ["tags"]);
+        Ok(false) <- query.replace_settings_at("a", 1, Json.null(), ["tags"]);
+        Ok(false) <- query.replace_settings_at("a", 9223372036854775807, Json.null(), ["tags"]);
+        Ok(1) <- query.filter(Profile.by_settings(Json.encode({label: "original", layout: {size: 7}, tags: ["hello"]}))).count();
+        Ok(true) <- query.filter(Profile.by_revision(3)).remove_notes_member("a", name);
+        Ok(false) <- query.remove_notes_member("a", name);
+        Ok(true) <- query.remove_settings_member("a", "size", ["layout"]);
+        Ok(true) <- query.replace_settings_at("a", 0, Json.null(), ["tags"]);
+        Ok(true) <- query.replace_settings_at("a", 0, Json.string("new"), ["tags"]);
+        Ok(1) <- query.filter(Profile.by_revision(7)).filter(Profile.by_notes(Some(Json.object())))
+            .filter(Profile.by_settings(Json.encode({label: "original", layout: Json.object(), tags: ["new"]}))).count();
+        Ok(1) <- query.filter(Profile.by_settings(initial)).filter(Profile.by_revision(1)).count();
+        Ok(1) <- other.query().filter(Profile.by_settings(initial)).filter(Profile.by_revision(1)).count()
+    } else { _ -> false };
+    true.
+
+/** A string containing JSON syntax is still a string. A quoted apostrophe remains data. */
+single(pool: Pool): Bool ->
+    let profiles = Profile.bind(pool, "documents");
+    let settings = Json.encode({title: "Sam's", flags: [true, false]});
+    let literal = Json.string("[1,2]");
+    when {
+        None <- Profile.visibility("TEAM");
+        Some(team) <- Profile.visibility("team");
+        Ok(created) <- profiles.create(NewProfile("first", settings).with_notes(Some(literal)));
+        true <- created.value.visibility == "private";
+        Some(note) <- created.value.notes;
+        Ok("[1,2]") <- note.as_string();
+        Ok(title) <- created.value.settings.get("title");
+        Ok("Sam's") <- title.as_string();
+        Ok(updated) <- created.update(ProfileChange().set_visibility(team).set_notes(Some(Json.null())).set_settings(Json.null()), profiles);
+        Some(document) <- updated.value.notes;
+        true <- document.is_null() and updated.value.settings.is_null();
+        Ok(cleared) <- updated.update(ProfileChange().set_notes(None), profiles);
+        None <- cleared.value.notes;
+        Ok(Some(saved)) <- profiles.reload(created);
+        true <- saved.value.visibility == "team";
+        None <- saved.value.notes;
+        Ok(None) <- Profile.bind(pool, "other").find("first")
+    } else { _ -> false };
+    saved.value.settings.is_null() and saved.revision == 3.
+
+/** Batch, reload, query and count SQL null and JSON null independently. */
+batch(pool: Pool): Bool ->
+    let profiles = Profile.bind(pool, "batch");
+    let imported = Profile.bind(pool, "ignore-documents");
+    let nested = Json.encode({items: [1, 2]});
+    when {
+        Some(everyone) <- Profile.visibility("public");
+        Ok([a, b, c]) <- Profile.create_many_in(PooledSession(pool), "batch", [
+            NewProfile("a", nested).with_notes(None),
+            NewProfile("b", Json.null()).with_visibility(everyone).with_notes(Some(Json.null())),
+            NewProfile("c", Json.string("null")).with_notes(Some(nested))]);
+        true <- a.value.visibility == "private" and b.value.visibility == "public";
+        None <- a.value.notes;
+        Some(doc) <- b.value.notes;
+        true <- doc.is_null() and b.value.settings.is_null();
+        Ok("null") <- c.value.settings.as_string();
+        Some(array_doc) <- c.value.notes;
+        Ok(items) <- array_doc.get("items");
+        true <- items.to_string() == "[1,2]";
+        Ok(Some(check)) <- query_one(pool, "SELECT count(*) FILTER (WHERE notes IS NULL) AS absent, count(*) FILTER (WHERE notes::jsonb = 'null'::jsonb) AS literal FROM profiles WHERE project = 'batch'", []);
+        Ok(1) <- check.int("absent");
+        Ok(1) <- check.int("literal");
+        Ok(2) <- imported.create_many_or_ignore([
+            NewProfile("a", nested).with_notes(None),
+            NewProfile("b", Json.null()).with_notes(Some(Json.null())).with_visibility(everyone),
+            NewProfile("b", nested).with_notes(None)]);
+        Ok(Some(plain)) <- imported.find("a");
+        Ok(Some(explicit)) <- imported.find("b");
+        true <- plain.value.visibility == "private" and plain.value.notes == None;
+        Some(literal) <- explicit.value.notes;
+        true <- literal.is_null() and explicit.value.settings.is_null() and explicit.value.visibility == "public";
+        Ok(page) <- Pagination().read(Request());
+        Ok(visible) <- profiles.query().filter(Profile.by_visibility("public")).fetch(page);
+        [entry] <- visible.body().data;
+        true <- entry.key.slug == "b";
+        Ok(absent) <- profiles.query().filter(Profile.by_notes(None)).fetch(page);
+        Ok(present) <- profiles.query().filter(Profile.by_notes(Some(Json.null()))).fetch(page);
+        Ok(found) <- profiles.query().filter(Profile.by_settings(nested)).fetch(page);
+        [empty] <- absent.body().data;
+        [stored] <- present.body().data;
+        [matched] <- found.body().data;
+        Some(value) <- stored.value.notes
+    } else { _ -> false };
+    empty.key.slug == "a" and stored.key.slug == "b" and value.is_null() and matched.key.slug == "a".
+
+/** Verify arbitrary JSON request and response shapes through the generated HTTP resource. */
+resource(pool: Pool, url: String): Bool ->
+    let guard = BearerScope(Some("http"), Some(Hash.sha256("token")));
+    let routes = RouteSet().resource("/projects/:tenant/profiles",
+        Profile.crud("projects.profiles", "Profile", guard, Session(Some(url))));
+    let client = TestClient(routes.mount(Router()));
+    let headers = [{"authorization", "Bearer token"}];
+    let path = "/projects/http/profiles";
+    let missing = client.send(Request(path = path, method = "POST", headers = headers, body = Json.encode({slug: "x"}).to_string()));
+    let invalid = Json.encode({slug: "x", visibility: "TEAM", settings: true});
+    let rejected = client.send(Request(path = path, method = "POST", headers = headers, body = invalid.to_string()));
+    let input = Json.encode({slug: "x", visibility: "team", settings: {enabled: true}, notes: [1, 2]});
+    let physical = Json.encode({code: "x", settings: true});
+    let wrong_key = client.send(Request(path = path, method = "POST", headers = headers, body = physical.to_string()));
+    let foreign = client.send(Request(path = "/projects/other/profiles", method = "POST", headers = headers, body = input.to_string()));
+    let created = client.send(Request(path = path, method = "POST", headers = headers, body = input.to_string()));
+    when {
+        true <- rejected.status_code() == 422 and wrong_key.status_code() == 422 and foreign.status_code() == 403;
+        true <- missing.status_code() == 422 and created.status_code() == 201;
+        Some(body) <- created.body_text();
+        Ok(value) <- Json.parse(body);
+        Ok(slug) <- value.get("slug");
+        Ok("x") <- slug.as_string();
+        Ok(label) <- value.get("visibility");
+        Ok("team") <- label.as_string();
+        Ok(settings) <- value.get("settings");
+        Ok(enabled) <- settings.get("enabled");
+        Ok(true) <- enabled.as_bool();
+        Ok(notes) <- value.get("notes");
+        true <- notes.to_string() == "[1,2]";
+        Ok(properties) <- Profile.public_schema().get("properties");
+        Ok(prop) <- properties.get("settings");
+        Ok(0) <- prop.object_length()
+    } else { _ -> false };
+    let patch = Json.encode({revision: 1, notes: Json.null(), settings: Json.null()});
+    let updated = client.send(Request(path = path + "/x", method = "PATCH", headers = headers, body = patch.to_string()));
+    when {
+        true <- updated.status_code() == 200;
+        Ok(Some(saved)) <- Profile.bind(pool, "http").find("x");
+        None <- saved.value.notes
+    } else { _ -> false };
+    let removed = client.send(Request(path = path + "/x", method = "DELETE", headers = headers, body = Json.encode({revision: 2}).to_string()));
+    when { Ok(None) <- Profile.bind(pool, "http").find("x") } else { _ -> false };
+    saved.value.settings.is_null() and removed.status_code() == 200.
+
+/** Missing keys, SQL NULL and JSON null have different matching rules. */
+paths(pool: Pool): Bool ->
+    let profiles = Profile.bind(pool, "batch").query();
+    let notes = Profile.notes_path();
+    let items = Profile.notes_path(["items"]);
+    let key = "a,b'{}";
+    let nested = Json.object().put(key, Json.null());
+    let probe = Profile.bind(pool, "paths");
+    let literal = Profile.settings_path([key]);
+    when {
+        Ok(2) <- profiles.filter(notes.exists()).count();
+        Ok([{"a", None}, {"b", Some(stored)}]) <- profiles.filter(Profile.field_slug().in_set(["a", "b"])).select(Profile.column_slug(), notes.value());
+        true <- stored.is_null();
+        Ok(0) <- profiles.filter(notes.is_missing()).count();
+        Ok(1) <- profiles.filter(notes.equal_to(Json.null())).count();
+        Ok(1) <- profiles.filter(Profile.field_notes().is_null()).count();
+        Ok(["b"]) <- profiles.filter(items.is_missing()).select(Profile.column_slug());
+        Ok(["c"]) <- profiles.filter(items.exists()).select(Profile.column_slug());
+        Ok(1) <- profiles.filter(items.has_length(2)).count();
+        Ok(0) <- profiles.filter(notes.has_length(2)).count();
+        Ok(1) <- profiles.filter(Profile.notes_path(["items", "1"]).equal_to(Json.int(2))).count();
+        Ok(1) <- profiles.filter(items.contains(Json.encode([1]))).count();
+        Ok(1) <- profiles.filter(Profile.settings_path().contains(Json.encode({items: [2]}))).count();
+        Ok(1) <- profiles.filter(Profile.by_slug("c")).filter(items.exists().and_where(items.has_length(2))).count();
+        Ok(_) <- probe.create(NewProfile("first", nested));
+        Ok(_) <- probe.create(NewProfile("second", Json.object()));
+        Ok(["first"]) <- probe.query().filter(literal.equal_to(Json.null())).select(Profile.column_slug());
+        Ok(["first"]) <- probe.query().filter(literal.exists()).select(Profile.column_slug());
+        Ok(["second"]) <- probe.query().filter(literal.is_missing()).select(Profile.column_slug())
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Negative containment includes unknown results. Require presence explicitly
+ * when excluding absent paths and SQL NULL. JSON null remains a JSON value. */
+negative(pool: Pool): Bool ->
+    let rows = Profile.bind(pool, "batch").query();
+    let notes = Profile.notes_path();
+    let items = Profile.notes_path(["items"]);
+    let absent = items.does_not_contain(Json.encode([1]));
+    let slug = Profile.column_slug();
+    when {
+        Ok(["a", "b"]) <- rows.filter(absent).select(slug);
+        Ok([]) <- rows.filter(items.exists().and_where(absent)).select(slug);
+        Ok(["c"]) <- rows.filter(items.exists().and_where(items.does_not_contain(Json.encode([3])))).select(slug);
+        Ok(["a", "c"]) <- rows.filter(notes.does_not_contain(Json.null())).select(slug);
+        Ok(["c"]) <- rows.filter(notes.exists()).filter(notes.does_not_contain(Json.null())).select(slug);
+        Ok(["b", "c"]) <- rows.filter(Profile.settings_path().does_not_contain(Json.encode({items: [1]}))).select(slug);
+        Ok(3) <- rows.filter(absent.or_where(items.contains(Json.encode([1])))).count()
+    } else { _ -> false };
+    true.
+
+/** A numeric object key is distinct from an array position. Check both
+ * directions of presence, including empty paths, wrong shapes and SQL NULL. */
+segments(pool: Pool): Bool ->
+    let mapper = Profile.bind(pool, "segments");
+    let rows = mapper.query();
+    let slug = Profile.column_slug();
+    let key = "price.\"[$]*' ? (@ == 1)";
+    let nested = Json.object().put(key, Json.null());
+    let data = Json.array().push(nested);
+    let root = Profile.notes_path();
+    let items = root.key("items");
+    let position = items.index(0);
+    let literal = items.key("0");
+    let present = position.key(key).exists();
+    let either = present.or_where(literal.exists());
+    when {
+        Ok(6) <- mapper.create_many_or_ignore([
+            NewProfile("a", Json.object()).with_notes(Some(Json.object().put("items", data))),
+            NewProfile("b", Json.object()).with_notes(Some(Json.object().put("items", Json.object().put("0", Json.null())))),
+            NewProfile("c", Json.object()).with_notes(Some(Json.encode({items: 3}))),
+            NewProfile("d", Json.object()).with_notes(Some(Json.null())),
+            NewProfile("e", Json.object()),
+            NewProfile("f", Json.object()).with_notes(Some(Json.object().put("items", Json.array().push(Json.null()))))]);
+        Ok(["a", "f"]) <- rows.filter(position.exists()).select(slug);
+        Ok(["b"]) <- rows.filter(literal.exists()).select(slug);
+        Ok(["a"]) <- rows.filter(present).select(slug);
+        Ok(["a"]) <- rows.filter(Profile.notes_path(["items"]).index(0).key(key).equal_to(Json.null())).select(slug);
+        Ok(["f"]) <- rows.filter(position.equal_to(Json.null())).select(slug);
+        Ok([]) <- rows.filter(items.index(1).exists()).select(slug);
+        Ok([]) <- rows.filter(items.index(-1).exists()).select(slug);
+        Ok(["b", "c", "d"]) <- rows.filter(position.is_missing()).select(slug);
+        Ok(["b", "c", "d", "e"]) <- rows.filter(position.exists().negate()).select(slug);
+        Ok(["e"]) <- rows.filter(root.exists().negate()).select(slug);
+        Ok(["c", "d", "e", "f"]) <- rows.filter(either.negate()).select(slug);
+        Ok(["a", "b"]) <- rows.filter(either.negate().negate()).select(slug);
+        Ok(["a"]) <- rows.filter(position.equal_to(Json.null()).negate()).select(slug);
+        Ok(["a", "f"]) <- rows.filter(items.length().equal_to(1)).select(slug)
+    } else { _ -> false };
+    let plan = rows.filter(Profile.by_revision(1)).filter(either.negate()).filter(Profile.by_slug("c")).statement();
+    plan.params.length() == 5 and plan.sql.contains("NOT (") and not plan.sql.contains("price")
+        and plan.sql.contains("$3::text::jsonpath") and plan.sql.contains("$4::text::jsonpath")
+        and plan.sql.contains("code IS NOT DISTINCT FROM $5").
+
+/** Exercise every length comparison on arrays mixed with other document types. */
+lengths(pool: Pool): Bool ->
+    let mapper = Profile.bind(pool, "array-lengths");
+    let rows = mapper.query();
+    let key = "a,b'{}";
+    let items = Profile.settings_path([key]);
+    let size = items.length();
+    let slug = Profile.column_slug();
+    when {
+        Ok(6) <- mapper.create_many_or_ignore([
+            NewProfile("a", Json.object().put(key, Json.array())),
+            NewProfile("b", Json.object().put(key, [1])),
+            NewProfile("c", Json.object().put(key, [1, 2])),
+            NewProfile("d", Json.object().put(key, Json.null())),
+            NewProfile("e", Json.object().put(key, "[]")),
+            NewProfile("f", Json.array())]);
+        Ok(["a"]) <- rows.filter(size.equal_to(0)).select(slug);
+        Ok([{"c", Some(2)}, {"b", Some(1)}, {"a", Some(0)}]) <- rows.filter(size.is_not_null()).order_by(size, descending = true).select(slug, size);
+        Ok(["d", "e", "f"]) <- rows.filter(size.is_null()).select(slug);
+        Ok(["a", "c"]) <- rows.filter(size.not_equal_to(1)).select(slug);
+        Ok(["a"]) <- rows.filter(size.less_than(1)).select(slug);
+        Ok(["a", "b"]) <- rows.filter(size.at_most(1)).select(slug);
+        Ok(["c"]) <- rows.filter(size.greater_than(1)).select(slug);
+        Ok(["b", "c"]) <- rows.filter(size.at_least(1)).select(slug);
+        Ok(["f"]) <- rows.filter(Profile.settings_path().length().at_most(0)).select(slug);
+        Ok(0) <- rows.filter(Profile.notes_path().length().not_equal_to(0)).count();
+        Ok(["a", "b"]) <- rows.filter(Profile.by_revision(1)).filter(size.at_most(2))
+            .filter(items.does_not_contain(Json.encode([2]))).select(slug);
+        Ok(["a", "c"]) <- rows.filter(items.has_length(0).or_where(size.at_least(2))).select(slug)
+    } else { _ -> false };
+    true.
+
+/** Preserve JSON types across ordered comparisons, patterns and nested alternatives. */
+comparisons(pool: Pool): Bool ->
+    let mapper = Profile.bind(pool, "json-comparisons");
+    let slug = Profile.column_slug();
+    let price = Profile.settings_path().key("items").index(0).key("price");
+    let label = Profile.settings_path(["label"]);
+    let active = Profile.settings_path().key("active");
+    when {
+        Ok(_) <- mapper.create(NewProfile("a", Json.encode({items: [{price: 2}], label: "Mug", active: true})));
+        Ok(_) <- mapper.create(NewProfile("b", Json.encode({items: [{price: 10.5}], label: "Cup", active: false})));
+        Ok(_) <- mapper.create(NewProfile("c", Json.encode({items: [{price: "20"}], label: 5, active: "true"})));
+        Ok(_) <- mapper.create(NewProfile("d", Json.encode({items: [{price: Json.null()}], label: Json.null()})));
+        Ok(_) <- mapper.create(NewProfile("e", Json.object()));
+        Ok(["b"]) <- mapper.query([price.greater_than(2)]).select(slug);
+        Ok(["b"]) <- mapper.query().filter(price.greater_than(2)).select(slug);
+        Ok(["b"]) <- mapper.query([price.at_least(10.5)]).select(slug);
+        Ok(["a"]) <- mapper.query([price.less_than(10)]).select(slug);
+        Ok(["a"]) <- mapper.query([price.at_most(2.0)]).select(slug);
+        Ok(["c"]) <- mapper.query([price.greater_than("10")]).select(slug);
+        Ok(["a"]) <- mapper.query([active.greater_than(false)]).select(slug);
+        Ok(["a"]) <- mapper.query([active.equal_to(true)]).select(slug);
+        Ok(["c"]) <- mapper.query([price.equal_to("20")]).select(slug);
+        Ok(["b", "c", "d"]) <- mapper.query([price.not_equal_to(2)]).select(slug);
+        Ok(["a"]) <- mapper.query([label.like("m_g", IgnoreCase)]).select(slug);
+        Ok(["b"]) <- mapper.query([label.not_like("M%")]).select(slug);
+        Ok(["a"]) <- mapper.query([Profile.by_slug("a").or_where(Profile.by_slug("c")),
+            price.at_most(2).or_where(label.like("C%"))]).select(slug)
+    } else { _ -> false };
+    true.
+
+/** Project the same path used in the filter, keeping the model and its scope. */
+projections(pool: Pool): Bool ->
+    let rows = Profile.bind(pool, "json-comparisons").query();
+    let slug = Profile.column_slug();
+    let price = Profile.settings_path(["items"]).index(0).key("price");
+    let name = Profile.settings_path().key("label").text();
+    when {
+        Ok(kind) <- UnaryFunction("jsonb_typeof", SqlJsonb(), SqlText());
+        Ok(merge) <- BinaryOperator("||", SqlJsonb(), SqlJsonb(), SqlJsonb());
+        Ok([{"b", Some("Cup")}, {"a", Some("Mug")}]) <- rows.filter(name.is_not_null()).order_by(name).select(slug, name);
+        Ok(["c", "d", "e"]) <- rows.filter(name.is_null()).select(slug);
+        Ok([{"b", Some("CUP")}]) <- rows.filter(price.greater_than(2)).select(slug, name.uppercase());
+        Ok([{"b", {Some("Cup"), Some(cost)}}]) <- rows.filter(price.greater_than(2)).order_by(name).select(slug, name.and_select(price.value()));
+        true <- cost.to_string() == "10.5";
+        Ok([{"a", Some(number)}, {"b", Some(decimal)}, {"c", Some(text)}, {"d", Some(explicit)}, {"e", None}]) <- rows.select(slug, price.value());
+        true <- number.to_string() == "2" and decimal.to_string() == "10.5" and text.to_string() == "\"20\"" and explicit.to_string() == "null";
+        Ok(["a", "b"]) <- rows.filter(price.value().apply_unary(kind).equal_to("number")).select(slug);
+        Ok([{"e", Some(merged)}]) <- rows.filter(Profile.by_slug("e")).select(slug, Profile.field_settings().apply_operator(merge, Json.encode({enabled: true})));
+        true <- merged.to_string() == Json.encode({enabled: true}).to_string();
+        Ok([]) <- Profile.bind(pool, "missing").query().select(slug, name)
+    } else { Err(reason) -> _ <- println(reason.message); false; _ -> false };
+    true.
+
+/** Use the pool locally and open a separate connection in each request actor. */
+run(): Bool ->
+    when { Some(url) <- Environment.get("TERLAN_DATABASE_URL"); Ok(pool) <- connect(url) }
+    else { _ -> false };
+    assert(single(pool));
+    assert(members(pool));
+    assert(batch(pool));
+    assert(paths(pool));
+    assert(negative(pool));
+    assert(segments(pool));
+    assert(lengths(pool));
+    assert(comparisons(pool));
+    assert(projections(pool));
+    resource(pool, url).
+
+assert(run());
+println("JSON member writes and removals, array replacements, rollback, path projections, ordering, patterns, typed segments, grouped negation, containment, lengths, enum, JSON and JSONB writes, nulls and HTTP checks passed").

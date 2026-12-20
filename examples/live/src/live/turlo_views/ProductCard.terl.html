@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Product</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/css/static/index.css">
+  <script defer src="/static/js/static/index.js"></script>
+</head>
+<body>
+<article ng-app="turloLive" ng-controller="TurloLive as turlo" data-turlo-live={turlo_stream} data-turlo-initial={turlo_initial}>
+  <h1 ng-non-bindable>{product.title}</h1>
+  <p>In stock: <span ng-bind="turlo.record.quantity"><span ng-non-bindable>{product.quantity}</span></span></p>
+  <label ng-cloak><input type="checkbox" ng-model="compact"> Compact view</label>
+  <p ng-hide="compact"><span ng-non-bindable>{product.description}</span></p>
+  <div ng-cloak>
+    <button ng-get={turlo_url_0} on-success="result = $res" on-error="result = $res">Check stock</button>
+    <button ng-post={turlo_url_1} on-success="result = $res" on-error="result = $res">Reserve one</button>
+    <output aria-live="polite">
+      <span ng-if="result.quantity != null">Available: <span ng-bind="result.quantity"></span></span>
+      <span ng-if="result.reserved">Reserved one</span>
+      <span ng-if="result.error == 'sold_out'">Sold out</span>
+      <span ng-if="result.error != null && result.error != 'sold_out'">Request failed. Reload to refresh stock links.</span>
+    </output>
+  </div>
+</article>
+</body>
+</html>

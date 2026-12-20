@@ -1,0 +1,64 @@
+#!/usr/bin/env -S terlc run
+/** Check file-backed delivery and cleanup through the packaged server. */
+import std.core.Option.Some.
+import std.core.Result.{Ok, Err}.
+import std.collections.List.
+import std.data.Json.
+import std.encoding.Base64.
+import std.io.{Directory, File}.
+import std.io.Console.println.
+import std.system.{Arguments, Process}.
+import std.vm.Bytes.
+
+request(url: String, args: List[String], status: String, body: Json, suffix: String = ""): Bool ->
+    let command = Process.command("curl").with_arguments([
+        "--disable", "--noproxy", "*", "--silent", "--show-error", "--max-time", "30",
+        "--write-out", "\n%{http_code}", url + "/uploads" + suffix
+    ].concat(args)).with_timeout_ms(35000);
+    when {
+        Ok(output) <- command.run();
+        Some({text, code}) <- output.stdout.split_once("\n")
+    } else { _ -> false };
+    if {
+        output.status == 0 and code == status and body.to_string() == text -> true;
+        _ -> println(output.stdout + output.stderr); false
+    }.
+
+large(payload: Bytes, count: Int): Bytes ->
+    if { count == 0 -> payload; _ -> large(Bytes.concat(payload, payload), count - 1) }.
+
+run(): Bool ->
+    when {
+        Some(url) <- Arguments.get(0);
+        Some(root) <- Arguments.get(1)
+    } else { _ -> false };
+    let path = root + "/tiny.bin";
+    let payload = Bytes.from_list([0, 255, 128, 65, 13, 10]);
+    let file = "attachment=@" + path + ";type=application/octet-stream";
+    assert(case File.write_bytes(path, payload) { Ok(_) -> true; _ -> false });
+    assert(request(url, ["-F", "label=first", "-F", file], "200",
+        Json.encode({id: 7, label: "first", payload: Base64.encode_bytes(payload)}), "/7"));
+    assert(request(url, ["-F", "label=first", "-F", "label=again"], "422",
+        Json.encode({error: "invalid_fields", errors: [
+            {field: "path.id", code: "minimum"}, {field: "multipart.label", code: "multiple"},
+            {field: "file.attachment", code: "required"}
+        ]}), "/0"));
+    assert(request(url, ["-F", "title=one", "-F", "title=two", "-F", "attachment=separate", "-F", file],
+        "200", Json.encode({filename: "tiny.bin", media: "application/octet-stream", size: 6,
+        payload: Base64.encode_bytes(payload), title: ["one", "two"], text: ["separate"]})));
+    assert(request(url, ["-F", "attachment=text"], "422",
+        Json.encode({error: "invalid_fields", errors: [{field: "attachment", code: "required"}]})));
+    assert(request(url, ["-F", file, "-F", file], "422",
+        Json.encode({error: "invalid_fields", errors: [{field: "attachment", code: "multiple"}]})));
+    assert(request(url, ["-H", "Content-Type: multipart/form-data; boundary=abc", "--data-binary", "truncated"],
+        "400", Json.encode({error: "invalid_multipart"})));
+    assert(request(url, ["-H", "Content-Type: application/json", "--data-binary", "{}"],
+        "415", Json.encode({error: "expected_multipart"})));
+    assert(case File.write_bytes(path, large(payload, 11)) { Ok(_) -> true; _ -> false });
+    assert(request(url, ["-F", file], "413", Json.encode({error: "multipart_too_large"})));
+    assert(case File.write_bytes(path, large(payload, 12)) { Ok(_) -> true; _ -> false });
+    assert(request(url, ["-F", file], "413", Json.encode({error: "multipart_too_large"})));
+    Directory.entries(root + "/uploads") == Ok([]).
+
+assert(run());
+println("Binary HTTP upload, duplicate names, malformed bodies, limits and temporary file cleanup passed").

@@ -1,0 +1,56 @@
+/** Dispatch typed application events with explicit listener and queue dependencies. */
+module turlo.events.Events.
+
+import std.collections.List.
+import std.core.{Error, Result, Unit}.
+import std.core.Result.{Err, Ok}.
+
+/** A synchronous consumer of one event type. */
+pub trait Listener[Target, T] {
+    /** Complete this delivery or return the cause that stops dispatch. */
+    (target: Target) handle(event: T): Result[Unit, Error].
+}.
+
+/** A queue adapter for one event type. The adapter owns encoding and queue selection. */
+pub trait EventQueue[Store, T] {
+    /** Accept the event for later processing. Report handoff failures to the dispatcher. */
+    (store: Store) enqueue(event: T): Result[Unit, Error].
+}.
+
+/** An immutable ordered set of registrations for one event type. Repeated entries run repeatedly. */
+pub struct Dispatcher[T] { #entries: List[(T) -> Result[Unit, Error]] }.
+
+/** Build a dispatcher for a specific application event. */
+pub constructor Dispatcher[T] {
+    /** Dispatching without registrations succeeds without side effects. */
+    (): Dispatcher[T] -> Dispatcher { #entries: List[(T) -> Result[Unit, Error]]() }
+}.
+
+/** Append every registration in the next dispatcher without changing either input.
+ * Dispatch stops at the first error across the combined sequence. */
+pub (events: Dispatcher[T]) then(next: Dispatcher[T]): Dispatcher[T] ->
+    Dispatcher { #entries: events.#entries.concat(next.#entries) }.
+
+/** Append a synchronous listener and leave earlier dispatchers unchanged. */
+pub (events: Dispatcher[T]) listen[Target](target: Listener[Target, T]): Dispatcher[T] ->
+    Dispatcher { #entries: events.#entries.concat([(event: T) -> target.handle(event)]) }.
+
+/** Append a queue handoff in registration order. Worker execution and retries belong to the queue. */
+pub (events: Dispatcher[T]) queued[Store](store: EventQueue[Store, T]): Dispatcher[T] ->
+    Dispatcher { #entries: events.#entries.concat([(event: T) -> store.enqueue(event)]) }.
+
+/** Stop at the first error and leave completed deliveries intact. */
+send_all[T](entries: List[(T) -> Result[Unit, Error]], event: T): Result[Unit, Error] ->
+    case entries {
+        [] -> Ok(Unit);
+        [notify | rest] -> case notify(event) {
+            Err(reason) -> Err(reason);
+            Ok(_) -> send_all[T](rest, event)
+        }
+    }.
+
+/** Invoke each registration immediately, once per dispatch. Use Commit.emit for deferred dispatch.
+ * A retry starts at the first registration, so consumers of replayed events must be idempotent.
+ */
+pub (events: Dispatcher[T]) dispatch(event: T): Result[Unit, Error] ->
+    send_all[T](events.#entries, event).

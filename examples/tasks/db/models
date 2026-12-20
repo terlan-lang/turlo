@@ -1,0 +1,1 @@
+tasks.TaskRow tasks project id title --write-selected --public id,project,title,revision --rules title=nonblank

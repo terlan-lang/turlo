@@ -1,0 +1,36 @@
+/** Carry sampled request identity into messages and durable application work. */
+module turlo.observability.Tracing.
+
+import std.core.Option.
+import std.core.Option.{None, Some}.
+import std.service.Context.
+import std.service.Context.RequestContext.
+
+/** An immutable link to the caller. The trace and upstream span IDs come from the
+ * validated host trace. Request and sender IDs are local to the originating host.
+ * This value carries no credentials, cancellation authority or live deadline.
+ */
+pub struct Origin {
+    trace_id: String,
+    parent_span_id: String,
+    request_id: String,
+    actor_id: Option[String],
+}.
+
+/** Capture the current sender before handing work to another actor or persisting it.
+ * Outside a request, or without a sampled trace, return None. Consumers must never
+ * use these caller-influenced identifiers to authorize an operation.
+ */
+pub current(): Option[Origin] ->
+    case Context.current() {
+        Some(context) -> capture(context);
+        None -> None
+    }.
+
+/** Project the correlation fields of a host snapshot. Missing and unsampled traces
+ * both suppress recording. A snapshot taken before actor dispatch may lack a sender ID.
+ */
+pub capture(context: RequestContext): Option[Origin] ->
+    when { Some(trace) <- context.trace; true <- trace.sampled } else { _ -> None };
+    Some(Origin(trace_id = trace.trace_id, parent_span_id = trace.parent_span_id,
+        request_id = context.request_id, actor_id = context.actor_id)).

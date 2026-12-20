@@ -1,0 +1,69 @@
+/** Deliver application events through explicit channels with recipient preferences. */
+module turlo_notifications.Notifications.
+
+import std.collections.List.
+import std.crypto.Hash.
+import turlo.queue.PostgresJobs.Jobs.
+import std.core.{Error, Result}.
+import std.core.Result.{Err, Ok}.
+
+/** A recipient identifier, preference topic and stable event ID plus display text.
+ * Resolve addresses inside the channel. Use the event ID for deduplication on retry.
+ */
+pub struct Notice { recipient: String, topic: String, event_id: String, title: String, body: String }.
+
+/** The chosen channel accepted the event. Delivery may still be asynchronous. */
+pub type NoticeAccepted.
+/** The recipient's preference prevented any call to the channel. */
+pub type NoticeSuppressed.
+/** Successful dispatch distinguishes an opt-out from an accepted submission. */
+pub type Outcome = NoticeAccepted | NoticeSuppressed.
+/** The recipient, topic or event identifier is blank. */
+pub type InvalidNotice.
+
+/** Resolve consent for the exact recipient and topic in the current application scope. */
+pub trait Preferences[Source] {
+    /** Return false to suppress delivery. An unavailable source must return Err. */
+    (source: Source) subscribed(recipient: String, topic: String): Result[Bool, Error].
+}.
+
+/** A delivery mechanism selected by the application for one dispatch. */
+pub trait Channel[Driver] {
+    /** Accept one authorized event or return a failure. Handle duplicate IDs in the backend. */
+    (driver: Driver) publish(notice: Notice): Result[Unit, Error].
+}.
+
+/** Consult preferences once before dispatch. Invalid identifiers or lookup failures
+ * prevent delivery. A channel error propagates without an automatic retry.
+ */
+pub (notice: Notice) dispatch(preferences: Preferences, channel: Channel): Result[Outcome, Error] ->
+    if {
+        notice.recipient.trim() == "" or notice.topic.trim() == "" or notice.event_id.trim() == "" ->
+            Err(Error(InvalidNotice, "Missing notification identity"));
+        _ -> case preferences.subscribed(notice.recipient, notice.topic) {
+            Err(reason) -> Err(reason);
+            Ok(false) -> Ok(NoticeSuppressed);
+            Ok(true) -> case channel.publish(notice) {
+                Err(reason) -> Err(reason);
+                Ok(_) -> Ok(NoticeAccepted)
+            }
+        }
+    }.
+
+/** Atomically queue independent channel jobs and return the batch ID for progress or cancellation.
+ * Pass trusted channel names and a stable event ID scoped to the recipient and topic.
+ * Delay all deliveries by the supplied nonnegative milliseconds from enqueue.
+ */
+pub (notice: Notice) queue(jobs: Jobs, channels: List[String], delay_ms: Int = 0): Result[Int, Error] ->
+    when {
+        true <- notice.recipient.trim() != "" and notice.topic.trim() != "" and notice.event_id.trim() != "";
+        true <- channels.length() > 0;
+        [] <- [name | name <- channels, name == "" or name.trim() != name]
+    } else { _ -> Err(Error(InvalidNotice, "Missing notification identity or channel")) };
+    when { Ok(dest) <- jobs.destination("turlo.notification", 1, delay_ms) } else { Err(reason) -> Err(reason) };
+    jobs.batch([dest.job({recipient: notice.recipient, topic: notice.topic, event_id: notice.event_id,
+        title: notice.title, body: notice.body, channel: name}) | name <- channels]).
+
+/** Derive the same provider identity for retries, replays and duplicate queue submissions. */
+pub (notice: Notice) delivery_key(channel: String): String ->
+    Hash.sha256_domain_framed("turlo.notification.v1", [notice.recipient, notice.topic, notice.event_id, channel]).

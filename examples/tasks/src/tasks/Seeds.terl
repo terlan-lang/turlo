@@ -1,0 +1,28 @@
+module tasks.Seeds.
+
+import std.collections.List.
+import std.core.{Error, Int, Option, Result}.
+import std.core.Option.{None, Some}.
+import std.core.Result.Err.
+import tasks.Store.
+import tasks.Store.{NewTask, Task}.
+import turlo.orm.Factories.{ValueFactory, BatchWriter}.
+
+pub struct TaskFactory { project: String, prefix: String }.
+pub constructor TaskFactory {
+    (project: String, prefix: String = "Task "): TaskFactory -> TaskFactory {project: project, prefix: prefix}
+}.
+pub impl ValueFactory[NewTask] for TaskFactory {
+    (factory: TaskFactory) build(sequence: Int): NewTask ->
+        {project: factory.project, title: factory.prefix + sequence.to_string()}.
+}.
+
+pub struct TaskSeeds { url: Option[String] }.
+type StorageUnconfigured.
+pub impl BatchWriter[NewTask, Task] for TaskSeeds {
+    (writer: TaskSeeds) persist_batch(values: List[NewTask]): Result[List[Task], Error] ->
+        case writer.url {
+            None -> Err(Error(StorageUnconfigured, "Task storage is not configured"));
+            Some(url) -> Store.create_batch(url, values)
+        }.
+}.
